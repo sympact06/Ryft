@@ -96,9 +96,9 @@ Submodules, worktrees, Git LFS status, verifying signed commits, file history ac
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, checks and code style, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how Ryft is put together.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, checks and code style, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how Ryft is put together. Report security problems privately as described in [SECURITY.md](SECURITY.md).
 
-The app icon is the Icon Composer document `assets/Ryft.icon`, with `assets/Ryft.icns` as a fallback. `assets/ryft-logo-dark.svg`, `assets/ryft-logo-light.svg` and `assets/ryft-icon.svg` are the logo and a flat icon for documentation.
+The app icon is the Icon Composer document `assets/Ryft.icon`, with `assets/Ryft.icns` as a fallback and `assets/Ryft.ico` for Windows. `assets/ryft-logo-dark.svg`, `assets/ryft-logo-light.svg` and `assets/ryft-icon.svg` are the logo and a flat icon for documentation.
 
 ## License
 
