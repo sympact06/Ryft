@@ -26,7 +26,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
 
@@ -57,7 +57,7 @@ jobs:
           $hash = (Get-FileHash "dist\$name" -Algorithm SHA256).Hash.ToLower()
           Set-Content -Path "dist\$name.sha256" -Value "$hash  $name" -NoNewline
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: Ryft-${{ env.VERSION }}-windows-x86_64-setup
           path: dist/Ryft-*
