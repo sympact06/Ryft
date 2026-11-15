@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Ryft</title>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="#14151C"/>
+  <rect x="101" y="101" width="822" height="822" rx="184" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="2"/>
+  <g transform="translate(100 100) scale(0.8047)">
+    <path d="M372 574 V 312" fill="none" stroke="#2EC4B6" stroke-width="72" stroke-linecap="round"/>
+    <circle cx="372" cy="300" r="80" fill="#2EC4B6"/>
+    <path d="M372 650 V 574 C 372 440 652 456 652 312" fill="none" stroke="#8B73FF" stroke-width="72"/>
+    <circle cx="652" cy="300" r="80" fill="#8B73FF"/>
+    <circle cx="372" cy="716" r="66" fill="none" stroke="#FFFFFF" stroke-width="36"/>
+  </g>
+</svg>

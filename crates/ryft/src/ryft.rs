@@ -1,0 +1,325 @@
+extern crate gpui_kit as gpui;
+
+pub mod about;
+pub mod brand;
+pub mod detail_panel;
+pub mod dialogs;
+pub mod diff_view;
+pub mod file_view;
+pub mod git_helpers;
+pub mod github;
+#[cfg(test)]
+mod github_tests;
+pub mod github_view;
+pub mod graph_view;
+pub mod onboarding;
+pub mod profile;
+pub mod rebase_editor;
+pub mod repository;
+pub mod repository_settings;
+pub mod repository_switcher;
+pub mod settings_window;
+pub mod shortcuts;
+pub mod sidebar;
+pub mod theme;
+pub mod ui;
+pub mod updater;
+pub mod workspace;
+
+use std::{
+    fmt::Display,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
+};
+
+use gpui_kit::{ElementId, SharedString};
+
+gpui_kit::actions!(
+    ryft,
+    [
+        OpenRepository,
+        CloneRepository,
+        InitRepository,
+        CommandPalette,
+        FocusSearch,
+        Refresh,
+        Fetch,
+        Pull,
+        Push,
+        NewBranch,
+        StashChanges,
+        PopStash,
+        StageAll,
+        SwitchProfile,
+        OpenSettings,
+        RepositorySettings,
+        ManageProfiles,
+        SignInToGitHub,
+        SwitchRepository,
+        UndoLastCommit,
+        ToggleSidebar,
+        Quit,
+        About,
+        CheckForUpdates,
+        RestartToUpdate,
+        ShowOnboarding,
+        ShowShortcuts,
+        HideRyft,
+        HideOthers,
+        ShowAll,
+        Minimize,
+        Zoom,
+        ToggleFullScreen,
+    ]
+);
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct CheckoutBranch {
+    pub name: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct SwitchToProfile {
+    pub id: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct CheckoutRemoteBranch {
+    pub remote: SharedString,
+    pub branch: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct CheckoutCommit {
+    pub oid: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct NewBranchAt {
+    pub reference: SharedString,
+    pub label: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct RenameBranchPrompt {
+    pub name: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct DeleteBranchPrompt {
+    pub name: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct DeleteRemoteBranchPrompt {
+    pub remote: SharedString,
+    pub branch: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct CopyText {
+    pub text: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct PushBranch {
+    pub name: SharedString,
+}
+
+/// Opens the tag dialog at `oid`, or at the selected commit (else HEAD) when empty.
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct CreateTagAt {
+    pub oid: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct PushTag {
+    pub name: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct DeleteTagPrompt {
+    pub name: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct DeleteRemoteTagPrompt {
+    pub name: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct ResetTo {
+    pub oid: SharedString,
+    pub mode: ryft_git::ResetMode,
+}
+
+/// Opens the File History / Blame view for `path`.
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct InspectFile {
+    pub path: SharedString,
+    pub blame: bool,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct OpenRecentRepository {
+    pub path: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct OpenUrl {
+    pub url: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct CheckoutPullRequest {
+    pub number: u64,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct CreateBranchForIssue {
+    pub number: u64,
+}
+
+/// Opens the pull request dialog for `branch`, or the current branch when empty.
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct CreatePullRequest {
+    pub branch: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct ControlWorkflowRun {
+    pub id: u64,
+    pub control: github::RunControl,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct PullWithMode {
+    pub mode: ryft_config::PullMode,
+}
+
+/// Applies, pops or drops the stash at `index` (`stash@{index}`).
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct StashAt {
+    pub index: usize,
+    pub kind: StashActionKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StashActionKind {
+    Apply,
+    Pop,
+    Drop,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct MergeBranch {
+    pub name: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct RebaseOntoBranch {
+    pub name: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct CherryPickCommit {
+    pub oid: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct RevertCommit {
+    pub oid: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct InteractiveRebaseFrom {
+    pub oid: SharedString,
+}
+
+pub trait ResultExt<T> {
+    fn log_err(self) -> Option<T>;
+}
+
+impl<T, E: Display> ResultExt<T> for Result<T, E> {
+    #[track_caller]
+    fn log_err(self) -> Option<T> {
+        match self {
+            Ok(value) => Some(value),
+            Err(error) => {
+                let location = std::panic::Location::caller();
+                tracing::error!("{}:{}: {error}", location.file(), location.line());
+                None
+            }
+        }
+    }
+}
+
+/// Element id for a repeated element keyed by a domain value, such as
+/// `("commit-row", oid)` or `("stage-file", path)`.
+pub fn keyed_id(name: &'static str, key: impl Into<SharedString>) -> ElementId {
+    ElementId::NamedChild(Arc::new(ElementId::from(name)), key.into())
+}
+
+/// Ryft's binary doubles as git's askpass helper and rebase editors; those
+/// modes must run before any GPUI initialization.
+pub fn main_entry() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().collect();
+    match arguments.get(1).map(String::as_str) {
+        Some("--ryft-sequence-editor") => {
+            return match arguments.get(2) {
+                Some(path) => git_helpers::run_sequence_editor(Path::new(path)),
+                None => ExitCode::FAILURE,
+            };
+        }
+        Some("--ryft-message-editor") => {
+            return match arguments.get(2) {
+                Some(path) => git_helpers::run_message_editor(Path::new(path)),
+                None => ExitCode::FAILURE,
+            };
+        }
+        _ => {}
+    }
+    if std::env::var_os("RYFT_ASKPASS_SESSION").is_some() {
+        return git_helpers::run_askpass_client(arguments.get(1..).unwrap_or_default().join(" "));
+    }
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("RYFT_LOG")
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+    let path = arguments.get(1).map(PathBuf::from);
+    workspace::run_app(path);
+    ExitCode::SUCCESS
+}

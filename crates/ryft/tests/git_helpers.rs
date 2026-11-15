@@ -1,0 +1,287 @@
+use std::{
+    io::Write as _,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    sync::mpsc,
+    time::Duration,
+};
+
+use ryft::git_helpers::{
+    AskpassServer, PendingToken, PromptKind, PromptReply, SessionContext, helper_commands,
+};
+use ryft_git::{
+    CommandErrorKind, GitError, Oid, Operation, OperationOutcome, RebaseAction, RebaseEntry,
+    RunOptions, SequenceKind, SequenceState, load_snapshot, test_support::TestRepo,
+};
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+fn askpass_program() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_ryft"))
+}
+
+/// A HOME whose credential store holds other identities for example.com, so a
+/// `password=s3cret` answer proves the stored helper was bypassed.
+fn home_with_stored_credentials() -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join(".gitconfig"), "").unwrap();
+    std::fs::write(
+        home.path().join(".git-credentials"),
+        "https://alice:alice-password@example.com\nhttps://bob:stored-password@example.com\n",
+    )
+    .unwrap();
+    home
+}
+
+fn credential_fill(home: &Path, env: Vec<(String, String)>) -> Output {
+    let mut child = Command::new("git")
+        .args([
+            "-c",
+            "credential.helper=store",
+            "-c",
+            "credential.https://example.com.helper=",
+            "-c",
+            "credential.https://example.com.username=bob",
+            "credential",
+            "fill",
+        ])
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .envs(env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"protocol=https\nhost=example.com\n\n")
+        .unwrap();
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || sender.send(child.wait_with_output()));
+    receiver
+        .recv_timeout(TIMEOUT)
+        .expect("git credential fill timed out")
+        .unwrap()
+}
+
+fn session(tokens: Vec<(String, String, String)>) -> SessionContext {
+    SessionContext {
+        profile_id: "work".into(),
+        profile_name: "Work".into(),
+        remote_url: Some("https://example.com/acme/app.git".into()),
+        accounts: vec![("example.com".into(), "bob".into())],
+        tokens,
+        interactive: true,
+    }
+}
+
+#[test]
+fn stored_token_is_answered_without_other_helpers() {
+    let home = home_with_stored_credentials();
+    let (server, _prompts) = AskpassServer::start(askpass_program()).unwrap();
+    let handle = server.register(session(vec![(
+        "example.com".into(),
+        "bob".into(),
+        "s3cret".into(),
+    )]));
+    let output = credential_fill(home.path(), server.env(&handle));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(stdout.contains("username=bob\n"), "{stdout}");
+    assert!(stdout.contains("password=s3cret\n"), "{stdout}");
+}
+
+#[test]
+fn interactive_prompt_is_answered_and_saved() {
+    let home = home_with_stored_credentials();
+    let (server, prompts) = AskpassServer::start(askpass_program()).unwrap();
+    let handle = server.register(session(Vec::new()));
+    let responder = std::thread::spawn(move || {
+        let request = prompts.recv_blocking().unwrap();
+        assert!(request.session.tokens.is_empty());
+        request
+            .reply
+            .send(PromptReply {
+                answer: Some("typed".into()),
+                save_token: true,
+            })
+            .unwrap();
+        request.kind
+    });
+    let output = credential_fill(home.path(), server.env(&handle));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(stdout.contains("password=typed\n"), "{stdout}");
+    assert_eq!(
+        responder.join().unwrap(),
+        PromptKind::Password {
+            username: "bob".into(),
+            host: "example.com".into()
+        }
+    );
+    assert_eq!(
+        handle.take_pending_tokens(),
+        vec![PendingToken {
+            profile_id: "work".into(),
+            host: "example.com".into(),
+            username: "bob".into(),
+            token: "typed".into(),
+        }]
+    );
+}
+
+#[test]
+fn unknown_session_fails_without_hanging() {
+    let home = home_with_stored_credentials();
+    let (server, _prompts) = AskpassServer::start(askpass_program()).unwrap();
+    let handle = server.register(session(Vec::new()));
+    let env = server
+        .env(&handle)
+        .into_iter()
+        .map(|(key, value)| {
+            if key == "RYFT_ASKPASS_SESSION" {
+                (key, "unknown".to_string())
+            } else {
+                (key, value)
+            }
+        })
+        .collect();
+    let output = credential_fill(home.path(), env);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("could not read Password"), "{stderr}");
+}
+
+fn rebase(repo: &TestRepo, operation: Operation) -> Result<OperationOutcome, GitError> {
+    operation.run(
+        &repo.git,
+        &repo.location,
+        &repo.context(),
+        RunOptions::default(),
+    )
+}
+
+fn entry(action: RebaseAction, oid: Oid, summary: &str, message: Option<&str>) -> RebaseEntry {
+    RebaseEntry {
+        action,
+        oid,
+        summary: summary.to_string(),
+        new_message: message.map(str::to_string),
+    }
+}
+
+fn subjects(repo: &TestRepo) -> Vec<String> {
+    repo.git(&["log", "--format=%s"])
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn interactive_rebase_follows_the_plan_through_the_editors() {
+    let repo = TestRepo::new().unwrap();
+    repo.write("base.txt", "base\n").unwrap();
+    let base = repo.commit_all("Base").unwrap();
+    let mut commits = Vec::new();
+    for (file, summary) in [
+        ("one.txt", "One"),
+        ("two.txt", "Two"),
+        ("three.txt", "Three"),
+        ("four.txt", "Four"),
+    ] {
+        repo.write(file, &format!("{summary}\n")).unwrap();
+        commits.push(repo.commit_all(summary).unwrap());
+    }
+    let [one, two, three, four] = commits[..] else {
+        panic!("expected four commits");
+    };
+    rebase(
+        &repo,
+        Operation::InteractiveRebase {
+            base,
+            entries: vec![
+                entry(
+                    RebaseAction::Reword,
+                    three,
+                    "Three",
+                    Some("Three reworded\n\nWith a body\n"),
+                ),
+                entry(RebaseAction::Squash, one, "One", None),
+                entry(RebaseAction::Fixup, two, "Two", None),
+                entry(RebaseAction::Drop, four, "Four", None),
+            ],
+            helpers: helper_commands(&askpass_program()),
+        },
+    )
+    .unwrap();
+    assert_eq!(subjects(&repo), vec!["Three reworded", "Base"]);
+    assert_eq!(
+        repo.git(&["log", "-1", "--format=%B"]).unwrap().trim_end(),
+        "Three reworded\n\nWith a body\n\nOne"
+    );
+    assert!(repo.read("one.txt").is_ok());
+    assert!(repo.read("two.txt").is_ok());
+    assert!(repo.read("three.txt").is_ok());
+    assert!(repo.read("four.txt").is_err());
+}
+
+#[test]
+fn reword_still_applies_after_resolving_a_conflict() {
+    let repo = TestRepo::new().unwrap();
+    repo.write("f.txt", "base\n").unwrap();
+    let base = repo.commit_all("Base").unwrap();
+    repo.write("f.txt", "one\n").unwrap();
+    let one = repo.commit_all("One").unwrap();
+    repo.write("f.txt", "two\n").unwrap();
+    let two = repo.commit_all("Two").unwrap();
+    repo.write("g.txt", "g\n").unwrap();
+    let three = repo.commit_all("Three").unwrap();
+    let helpers = helper_commands(&askpass_program());
+    let result = rebase(
+        &repo,
+        Operation::InteractiveRebase {
+            base,
+            entries: vec![
+                entry(RebaseAction::Drop, one, "One", None),
+                entry(RebaseAction::Pick, two, "Two", None),
+                entry(
+                    RebaseAction::Reword,
+                    three,
+                    "Three",
+                    Some("Three after the conflict"),
+                ),
+            ],
+            helpers: helpers.clone(),
+        },
+    );
+    match result {
+        Err(GitError::Command(error)) => assert_eq!(error.kind, CommandErrorKind::Conflict),
+        other => panic!("expected a conflict, got {other:?}"),
+    }
+    assert_eq!(
+        load_snapshot(repo.workdir()).unwrap().state,
+        SequenceState::Rebase
+    );
+    repo.write("f.txt", "two\n").unwrap();
+    rebase(&repo, Operation::MarkResolved(vec!["f.txt".into()])).unwrap();
+    rebase(
+        &repo,
+        Operation::Continue(SequenceKind::Rebase, Some(helpers)),
+    )
+    .unwrap();
+    assert_eq!(
+        subjects(&repo),
+        vec!["Three after the conflict", "Two", "Base"]
+    );
+    assert_eq!(
+        load_snapshot(repo.workdir()).unwrap().state,
+        SequenceState::Clean
+    );
+}

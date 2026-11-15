@@ -1,0 +1,12 @@
+[package]
+name = "ryft_graph"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish = false
+
+[lib]
+path = "src/ryft_graph.rs"
+
+[dependencies]
+smallvec.workspace = true

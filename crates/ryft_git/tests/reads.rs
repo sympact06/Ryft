@@ -1,0 +1,381 @@
+use std::{sync::atomic::AtomicBool, time::Instant};
+
+use ryft_git::{
+    ChangeKind, HeadState, RefKind, SequenceState, blame_file, file_history, load_commit_details,
+    load_commit_summaries, load_snapshot, load_topology, search_commits, test_support::TestRepo,
+};
+
+#[test]
+fn detected_git_reports_its_version_number() {
+    let repo = TestRepo::new().unwrap();
+    let version = repo.git.version();
+    assert!(
+        version.starts_with(|first: char| first.is_ascii_digit()),
+        "unexpected version {version:?}"
+    );
+}
+
+#[test]
+fn file_history_and_blame_follow_the_commits_that_touched_a_file() {
+    let repo = TestRepo::new().unwrap();
+    repo.write("a.txt", "one\ntwo\n").unwrap();
+    let first = repo.commit_all("Add a").unwrap();
+    repo.write("b.txt", "other\n").unwrap();
+    repo.commit_all("Add b").unwrap();
+    repo.write("a.txt", "one\nTWO\nthree\n").unwrap();
+    let third = repo.commit_all("Change a").unwrap();
+
+    let history = file_history(repo.workdir(), "a.txt", 100).unwrap();
+    let subjects: Vec<_> = history
+        .iter()
+        .map(|commit| commit.summary.as_str())
+        .collect();
+    assert_eq!(subjects, ["Change a", "Add a"]);
+    assert_eq!(file_history(repo.workdir(), "a.txt", 1).unwrap().len(), 1);
+    assert!(
+        file_history(repo.workdir(), "missing.txt", 100)
+            .unwrap()
+            .is_empty()
+    );
+
+    let blame = blame_file(repo.workdir(), "a.txt").unwrap();
+    let owners: Vec<_> = blame
+        .iter()
+        .map(|line| (line.text.as_str(), line.oid, line.starts_block))
+        .collect();
+    assert_eq!(
+        owners,
+        [
+            ("one", first, true),
+            ("TWO", third, true),
+            ("three", third, false),
+        ]
+    );
+    assert_eq!(blame[1].summary, "Change a");
+    assert_eq!(blame[1].author_name, "Ryft Test");
+}
+
+#[test]
+fn linear_history_topology_and_summaries() {
+    let repo = TestRepo::new().unwrap();
+    let mut oids = Vec::new();
+    for ix in 1..=3 {
+        repo.write("notes.txt", &format!("line {ix}\n")).unwrap();
+        oids.push(repo.commit_all(&format!("Add line {ix}")).unwrap());
+    }
+    let topology = load_topology(repo.workdir(), true).unwrap();
+    assert_eq!(topology.oids, vec![oids[2], oids[1], oids[0]]);
+    assert_eq!(topology.parents[0].as_slice(), &[1]);
+    assert_eq!(topology.parents[1].as_slice(), &[2]);
+    assert!(topology.parents[2].is_empty());
+    assert_eq!(topology.row_by_oid[&oids[0]], 2);
+
+    let summaries = load_commit_summaries(repo.workdir(), &topology.oids).unwrap();
+    assert_eq!(summaries[0].summary, "Add line 3");
+    assert_eq!(summaries[0].author_name, "Ryft Test");
+    assert_eq!(summaries[0].author_email, "test@ryft.dev");
+    assert!(summaries[0].author_time > summaries[2].author_time);
+
+    let snapshot = load_snapshot(repo.workdir()).unwrap();
+    match &snapshot.head {
+        HeadState::Branch {
+            name,
+            oid,
+            upstream,
+        } => {
+            assert_eq!(name, "main");
+            assert_eq!(*oid, oids[2]);
+            assert!(upstream.is_none());
+        }
+        other => panic!("unexpected head {other:?}"),
+    }
+    assert_eq!(snapshot.state, SequenceState::Clean);
+    assert_eq!(snapshot.local_branches.len(), 1);
+    assert!(snapshot.local_branches[0].is_head);
+}
+
+#[test]
+fn branch_and_merge_commit() {
+    let repo = TestRepo::new().unwrap();
+    repo.write("a.txt", "a\n").unwrap();
+    let base = repo.commit_all("Base").unwrap();
+    repo.git(&["switch", "-q", "-c", "feature/login"]).unwrap();
+    repo.write("login.rs", "login\n").unwrap();
+    let feature = repo.commit_all("Add login").unwrap();
+    repo.git(&["switch", "-q", "main"]).unwrap();
+    repo.write("README.md", "readme\n").unwrap();
+    let readme = repo.commit_all("Add readme").unwrap();
+    repo.git(&[
+        "merge",
+        "-q",
+        "--no-ff",
+        "feature/login",
+        "-m",
+        "Merge feature/login",
+    ])
+    .unwrap();
+    let merge = repo.head().unwrap();
+
+    let topology = load_topology(repo.workdir(), true).unwrap();
+    assert_eq!(topology.oids[0], merge);
+    let merge_parents: Vec<_> = topology.parents[0]
+        .iter()
+        .map(|row| topology.oids[*row as usize])
+        .collect();
+    assert_eq!(merge_parents, vec![readme, feature]);
+    assert_eq!(*topology.oids.last().unwrap(), base);
+
+    let details = load_commit_details(repo.workdir(), merge).unwrap();
+    assert_eq!(details.parents, vec![readme, feature]);
+    assert_eq!(details.files.len(), 1);
+    assert_eq!(details.files[0].path, "login.rs");
+
+    let snapshot = load_snapshot(repo.workdir()).unwrap();
+    let names: Vec<_> = snapshot
+        .local_branches
+        .iter()
+        .map(|branch| branch.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["feature/login", "main"]);
+}
+
+#[test]
+fn tags_annotated_and_lightweight_peel_to_commits() {
+    let repo = TestRepo::new().unwrap();
+    repo.write("a.txt", "a\n").unwrap();
+    let first = repo.commit_all("First").unwrap();
+    repo.git(&["tag", "light"]).unwrap();
+    repo.write("a.txt", "b\n").unwrap();
+    let second = repo.commit_all("Second").unwrap();
+    repo.git(&["tag", "-a", "v1.0", "-m", "Release"]).unwrap();
+    let snapshot = load_snapshot(repo.workdir()).unwrap();
+    let tags: Vec<_> = snapshot
+        .tags
+        .iter()
+        .map(|tag| (tag.name.as_str(), tag.oid))
+        .collect();
+    assert_eq!(tags, vec![("light", first), ("v1.0", second)]);
+    let labels = &snapshot.labels_by_oid[&second];
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.kind == RefKind::Tag && label.name == "v1.0")
+    );
+    assert!(
+        labels.iter().any(|label| label.kind == RefKind::LocalBranch
+            && label.name == "main"
+            && label.is_head)
+    );
+}
+
+#[test]
+fn detached_head() {
+    let repo = TestRepo::new().unwrap();
+    repo.write("a.txt", "a\n").unwrap();
+    let first = repo.commit_all("First").unwrap();
+    repo.write("a.txt", "b\n").unwrap();
+    repo.commit_all("Second").unwrap();
+    repo.git(&["switch", "-q", "--detach", &first.to_string()])
+        .unwrap();
+    let snapshot = load_snapshot(repo.workdir()).unwrap();
+    assert_eq!(snapshot.head, HeadState::Detached { oid: first });
+    assert!(
+        snapshot.labels_by_oid[&first]
+            .iter()
+            .any(|label| { label.kind == RefKind::DetachedHead && label.name == "HEAD" })
+    );
+    assert!(snapshot.local_branches.iter().all(|branch| !branch.is_head));
+    let topology = load_topology(repo.workdir(), true).unwrap();
+    assert_eq!(topology.oids.len(), 2);
+}
+
+#[test]
+fn unborn_repository() {
+    let repo = TestRepo::new().unwrap();
+    let topology = load_topology(repo.workdir(), true).unwrap();
+    assert!(topology.oids.is_empty());
+    let snapshot = load_snapshot(repo.workdir()).unwrap();
+    assert_eq!(
+        snapshot.head,
+        HeadState::Unborn {
+            name: "main".to_string()
+        }
+    );
+    assert!(snapshot.local_branches.is_empty());
+}
+
+#[test]
+fn remote_branches_and_upstream_tracking() {
+    let repo = TestRepo::new().unwrap();
+    repo.write("a.txt", "a\n").unwrap();
+    let first = repo.commit_all("First").unwrap();
+    let remote = repo.bare_remote().unwrap();
+    repo.git(&["push", "-q", "-u", "origin", "main"]).unwrap();
+    repo.git(&["fetch", "-q", "origin"]).unwrap();
+    repo.write("a.txt", "b\n").unwrap();
+    let second = repo.commit_all("Second").unwrap();
+
+    let snapshot = load_snapshot(repo.workdir()).unwrap();
+    assert_eq!(snapshot.remotes.len(), 1);
+    assert_eq!(snapshot.remotes[0].name, "origin");
+    assert_eq!(snapshot.remotes[0].url, remote.remote_url());
+    assert_eq!(snapshot.remote_branches.len(), 1);
+    assert_eq!(snapshot.remote_branches[0].remote, "origin");
+    assert_eq!(snapshot.remote_branches[0].name, "main");
+    assert_eq!(snapshot.remote_branches[0].oid, first);
+    let upstream = snapshot.head_upstream().unwrap();
+    assert_eq!(upstream.remote, "origin");
+    assert_eq!(upstream.branch, "main");
+    assert_eq!((upstream.ahead, upstream.behind), (1, 0));
+    assert!(!snapshot.head_is_published);
+    assert!(
+        snapshot.labels_by_oid[&first]
+            .iter()
+            .any(|label| { label.kind == RefKind::RemoteBranch && label.name == "origin/main" })
+    );
+    assert_eq!(snapshot.head_oid(), Some(second));
+
+    let without_remotes = load_topology(repo.workdir(), false).unwrap();
+    assert_eq!(without_remotes.oids.len(), 2);
+
+    repo.git(&["push", "-q"]).unwrap();
+    let snapshot = load_snapshot(repo.workdir()).unwrap();
+    assert!(snapshot.head_is_published);
+}
+
+#[test]
+fn stash_list_is_newest_first() {
+    let repo = TestRepo::new().unwrap();
+    repo.write("a.txt", "a\n").unwrap();
+    repo.commit_all("First").unwrap();
+    repo.write("a.txt", "one\n").unwrap();
+    repo.git(&["stash", "push", "-q", "-m", "first stash"])
+        .unwrap();
+    repo.write("a.txt", "two\n").unwrap();
+    repo.git(&["stash", "push", "-q", "-m", "second stash"])
+        .unwrap();
+    let snapshot = load_snapshot(repo.workdir()).unwrap();
+    assert_eq!(snapshot.stashes.len(), 2);
+    assert_eq!(snapshot.stashes[0].index, 0);
+    assert!(snapshot.stashes[0].message.contains("second stash"));
+    assert!(snapshot.stashes[1].message.contains("first stash"));
+    let stash_details = load_commit_details(repo.workdir(), snapshot.stashes[0].oid).unwrap();
+    assert_eq!(stash_details.files[0].path, "a.txt");
+}
+
+#[test]
+fn rename_detection_in_commit_details() {
+    let repo = TestRepo::new().unwrap();
+    let content = (0..40).map(|ix| format!("line {ix}\n")).collect::<String>();
+    repo.write("old_name.txt", &content).unwrap();
+    repo.commit_all("Add file").unwrap();
+    repo.git(&["mv", "old_name.txt", "new_name.txt"]).unwrap();
+    let renamed = repo.commit_all("Rename file").unwrap();
+    let details = load_commit_details(repo.workdir(), renamed).unwrap();
+    assert_eq!(details.files.len(), 1);
+    let file = &details.files[0];
+    assert_eq!(file.kind, ChangeKind::Renamed);
+    assert_eq!(file.path, "new_name.txt");
+    assert_eq!(file.old_path.as_deref(), Some("old_name.txt"));
+    assert_eq!(details.summary, "Rename file");
+}
+
+#[test]
+fn non_utf8_author_is_decoded_lossily() {
+    let repo = TestRepo::new().unwrap();
+    let stream = b"commit refs/heads/main\nauthor J\xe9r\xf4me <jerome@example.com> 1700000000 +0100\ncommitter J\xe9r\xf4me <jerome@example.com> 1700000000 +0100\ndata 12\nCaf\xe9 commit\n\n";
+    let mut context = repo.context();
+    context.env.push((
+        "GIT_DIR".to_string(),
+        repo.location.git_dir.display().to_string(),
+    ));
+    repo.git
+        .run(
+            repo.workdir(),
+            &[
+                std::ffi::OsStr::new("fast-import"),
+                std::ffi::OsStr::new("--quiet"),
+            ],
+            &context,
+            ryft_git::RunOptions {
+                stdin: Some(stream.to_vec()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let topology = load_topology(repo.workdir(), true).unwrap();
+    let summaries = load_commit_summaries(repo.workdir(), &topology.oids).unwrap();
+    assert_eq!(summaries[0].author_name, "J\u{FFFD}r\u{FFFD}me");
+    assert_eq!(summaries[0].summary, "Caf\u{FFFD} commit");
+    assert_eq!(summaries[0].author_offset_minutes, 60);
+    let details = load_commit_details(repo.workdir(), topology.oids[0]).unwrap();
+    assert_eq!(details.author.name, "J\u{FFFD}r\u{FFFD}me");
+}
+
+#[test]
+fn search_matches_message_author_and_oid_prefix() {
+    let repo = TestRepo::new().unwrap();
+    repo.write("a.txt", "a\n").unwrap();
+    let first = repo.commit_all("Initial import").unwrap();
+    repo.write("a.txt", "b\n").unwrap();
+    repo.commit_all("Fix login bug").unwrap();
+    let topology = load_topology(repo.workdir(), true).unwrap();
+    let cancel = AtomicBool::new(false);
+    assert_eq!(
+        search_commits(repo.workdir(), &topology, "LOGIN", &cancel, 10).unwrap(),
+        vec![0]
+    );
+    assert_eq!(
+        search_commits(repo.workdir(), &topology, "ryft.dev", &cancel, 10).unwrap(),
+        vec![0, 1]
+    );
+    let prefix = &first.to_string()[..7];
+    assert_eq!(
+        search_commits(repo.workdir(), &topology, prefix, &cancel, 10).unwrap(),
+        vec![1]
+    );
+    assert!(
+        search_commits(repo.workdir(), &topology, "nothing-matches", &cancel, 10)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+#[ignore = "generates a 100k-commit repository; run with --release -- --ignored"]
+fn large_history_layout_performance() {
+    let keep = std::env::var_os("RYFT_KEEP_LARGE_REPO");
+    let temporary = tempfile::tempdir().unwrap();
+    let directory = keep
+        .as_ref()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| temporary.path().join("large"));
+    let start = Instant::now();
+    if !directory.join(".git").exists() {
+        ryft_git::test_support::generate_large_history(&directory, 100_000).unwrap();
+    }
+    let generated = start.elapsed();
+
+    let start = Instant::now();
+    let topology = load_topology(&directory, true).unwrap();
+    let topology_time = start.elapsed();
+    assert_eq!(topology.oids.len(), 100_000);
+
+    let start = Instant::now();
+    let summaries = load_commit_summaries(&directory, &topology.oids[..2000]).unwrap();
+    let summaries_time = start.elapsed();
+    assert_eq!(summaries.len(), 2000);
+
+    let start = Instant::now();
+    let mut builder = ryft_graph::GraphBuilder::new();
+    let mut max_lanes = 0;
+    for (row, parents) in topology.parents.iter().enumerate() {
+        let graph_row = builder.push(row as u32, parents);
+        max_lanes = max_lanes.max(graph_row.lane_count);
+    }
+    let layout_time = start.elapsed();
+    println!(
+        "generate {generated:?}, topology {topology_time:?}, 2000 summaries {summaries_time:?}, layout {layout_time:?}, max lanes {max_lanes}"
+    );
+    assert!(topology_time + summaries_time + layout_time < std::time::Duration::from_secs(20));
+}

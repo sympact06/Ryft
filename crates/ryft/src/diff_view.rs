@@ -1,0 +1,1020 @@
+use std::{rc::Rc, sync::Arc};
+
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
+    button::{Button, ButtonGroup, ButtonVariants as _},
+    diff::{
+        Diff, DiffFile, DiffGutterMarker, DiffLinePosition, DiffLineRange, DiffMode, DiffSide,
+        DiffState,
+    },
+    h_flex,
+    spinner::Spinner,
+    v_flex,
+};
+use gpui_kit::{
+    App, AppContext as _, Context, ElementId, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyBinding, ParentElement as _, Render, SharedString, Styled as _, Subscription,
+    Task, Window, div, prelude::FluentBuilder as _,
+};
+use ryft_config::DiffLayout;
+use ryft_git::{
+    ConflictSide, FilePatch, Operation, ParsedPatch, PatchKind, PatchLine, commit_file_patch,
+    parse_patch, partial_patch, staged_file_patch, unstaged_file_patch,
+};
+
+use crate::{
+    ResultExt as _, keyed_id,
+    repository::{FileSource, OpenFile, Repository, RepositoryEvent},
+    workspace::AppServices,
+};
+
+gpui_kit::actions!(
+    ryft,
+    [
+        CloseDiff,
+        NextFile,
+        PreviousFile,
+        NextChange,
+        PreviousChange
+    ]
+);
+
+pub fn init(cx: &mut App) {
+    let context = Some("DiffView");
+    cx.bind_keys([
+        KeyBinding::new("escape", CloseDiff, context),
+        KeyBinding::new("]", NextFile, context),
+        KeyBinding::new("[", PreviousFile, context),
+        KeyBinding::new("n", NextChange, context),
+        KeyBinding::new("shift-n", PreviousChange, context),
+    ]);
+}
+
+enum Content {
+    Loading,
+    Ready,
+    Empty,
+    TooLarge(usize),
+    Error(SharedString),
+}
+
+enum Loaded {
+    Patch(FilePatch),
+    Conflict(String),
+}
+
+/// The position of a patch line in display order, counting every line of
+/// every hunk.
+fn line_order(patch: &ParsedPatch, hunk: usize, line: &PatchLine) -> Option<usize> {
+    let before: usize = patch.hunks[..hunk]
+        .iter()
+        .map(|hunk| hunk.lines.len())
+        .sum();
+    patch.hunks[hunk]
+        .lines
+        .iter()
+        .position(|candidate| std::ptr::eq(candidate, line))
+        .map(|index| before + index)
+}
+
+fn matches_position(line: &PatchLine, side: DiffSide, number: usize) -> bool {
+    let number = u32::try_from(number).ok();
+    match side {
+        DiffSide::Original => line.old_line == number,
+        DiffSide::Modified => line.new_line == number,
+    }
+}
+
+/// The display-order span from the first to the last selected line.
+fn selected_line_span(
+    patch: &ParsedPatch,
+    range: &DiffLineRange,
+) -> Option<std::ops::RangeInclusive<usize>> {
+    let lines: Vec<&PatchLine> = patch.hunks.iter().flat_map(|hunk| &hunk.lines).collect();
+    let start = lines
+        .iter()
+        .position(|line| matches_position(line, range.side(), range.start()))?;
+    let end = lines
+        .iter()
+        .rposition(|line| matches_position(line, range.end_side(), range.end()))?;
+    Some(start.min(end)..=start.max(end))
+}
+
+/// One gutter button at the first changed line of every hunk.
+fn hunk_markers(
+    patch: &ParsedPatch,
+    path: &SharedString,
+    kind: PatchKind,
+) -> Vec<(DiffGutterMarker, usize)> {
+    let label = match kind {
+        PatchKind::Stage => "Stage hunk",
+        _ => "Unstage hunk",
+    };
+    patch
+        .hunks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, hunk)| {
+            let change = hunk.first_change()?;
+            let position = match (change.origin, change.old_line, change.new_line) {
+                ('-', Some(old), _) => {
+                    DiffLinePosition::new(path.clone(), DiffSide::Original, old as usize)
+                }
+                (_, _, Some(new)) => {
+                    DiffLinePosition::new(path.clone(), DiffSide::Modified, new as usize)
+                }
+                _ => return None,
+            };
+            Some((
+                DiffGutterMarker::new(keyed_id("hunk-marker", index.to_string()), position)
+                    .with_label(label),
+                index,
+            ))
+        })
+        .collect()
+}
+
+pub struct DiffView {
+    repository: Entity<Repository>,
+    state: Entity<DiffState>,
+    focus_handle: FocusHandle,
+    loaded_for: Option<OpenFile>,
+    loaded_status: usize,
+    content: Content,
+    generation: u64,
+    /// The loaded patch, for staging hunks and lines.
+    patch: Option<Rc<ParsedPatch>>,
+    diff_path: SharedString,
+    load_task: Task<()>,
+    _subscriptions: Vec<Subscription>,
+}
+
+fn diff_mode(layout: DiffLayout) -> DiffMode {
+    match layout {
+        DiffLayout::Unified => DiffMode::Unified,
+        DiffLayout::Split => DiffMode::Split,
+    }
+}
+
+impl DiffView {
+    pub fn new(repository: Entity<Repository>, cx: &mut Context<Self>) -> Self {
+        let layout = cx
+            .try_global::<AppServices>()
+            .map_or(DiffLayout::Split, |services| services.settings.diff_layout);
+        let state = cx.new(|cx| DiffState::new([], cx).with_mode(diff_mode(layout)));
+        let subscriptions = vec![
+            cx.observe(&repository, |this, _, cx| this.sync(cx)),
+            cx.observe(&state, |_, _, cx| cx.notify()),
+        ];
+        let mut view = Self {
+            repository,
+            state,
+            focus_handle: cx.focus_handle().tab_stop(true),
+            loaded_for: None,
+            loaded_status: 0,
+            content: Content::Empty,
+            generation: 0,
+            patch: None,
+            diff_path: SharedString::default(),
+            load_task: Task::ready(()),
+            _subscriptions: subscriptions,
+        };
+        view.sync(cx);
+        view
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
+    }
+
+    pub fn diff_state(&self) -> &Entity<DiffState> {
+        &self.state
+    }
+
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        let repository = self.repository.read(cx);
+        let open = repository.open_file().cloned();
+        let status = Arc::as_ptr(repository.status()) as usize;
+        let working_tree_source = matches!(
+            open.as_ref().map(|open| open.source),
+            Some(FileSource::Staged | FileSource::Unstaged | FileSource::Conflict)
+        );
+        let stale =
+            open != self.loaded_for || (working_tree_source && status != self.loaded_status);
+        if !stale {
+            return;
+        }
+        self.loaded_status = status;
+        match open {
+            Some(open) => self.load(open, cx),
+            None => {
+                self.loaded_for = None;
+                self.generation += 1;
+                self.load_task = Task::ready(());
+                self.content = Content::Empty;
+                self.state.update(cx, |state, cx| state.set_files([], cx));
+                cx.notify();
+            }
+        }
+    }
+
+    fn load(&mut self, open: OpenFile, cx: &mut Context<Self>) {
+        let refresh_same_file = self.loaded_for.as_ref() == Some(&open);
+        self.loaded_for = Some(open.clone());
+        self.generation += 1;
+        let generation = self.generation;
+        if !refresh_same_file {
+            self.content = Content::Loading;
+            self.state.update(cx, |state, cx| state.set_files([], cx));
+        }
+        let workdir = self.repository.read(cx).workdir().to_path_buf();
+        let task = cx.background_spawn(async move {
+            let path = open.path.as_str();
+            let loaded = match open.source {
+                FileSource::Commit(oid) | FileSource::Stash(oid) => {
+                    Loaded::Patch(commit_file_patch(&workdir, oid, path, open.force)?)
+                }
+                FileSource::Staged => Loaded::Patch(staged_file_patch(&workdir, path, open.force)?),
+                FileSource::Unstaged => {
+                    Loaded::Patch(unstaged_file_patch(&workdir, path, open.force)?)
+                }
+                FileSource::Conflict => {
+                    let bytes = std::fs::read(workdir.join(path))?;
+                    Loaded::Conflict(String::from_utf8_lossy(&bytes).into_owned())
+                }
+            };
+            Ok::<_, ryft_git::GitError>((open, loaded))
+        });
+        self.load_task = cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                match result {
+                    Ok((open, loaded)) => this.install(open, loaded, cx),
+                    Err(error) => this.content = Content::Error(error.to_string().into()),
+                }
+                cx.notify();
+            })
+            .log_err();
+        });
+        cx.notify();
+    }
+
+    fn install(&mut self, open: OpenFile, loaded: Loaded, cx: &mut Context<Self>) {
+        self.patch = None;
+        let parsed = match loaded {
+            Loaded::Patch(FilePatch::TooLarge { bytes }) => {
+                self.content = Content::TooLarge(bytes);
+                return;
+            }
+            Loaded::Patch(FilePatch::Text(text)) if text.trim().is_empty() => {
+                self.content = Content::Empty;
+                self.state.update(cx, |state, cx| state.set_files([], cx));
+                return;
+            }
+            Loaded::Patch(FilePatch::Text(text)) => {
+                let parsed = DiffFile::parse(&text);
+                self.patch = Some(Rc::new(parse_patch(&text)));
+                parsed
+            }
+            Loaded::Conflict(text) => {
+                DiffFile::parse_conflicts(open.path.clone(), &text).map(|file| vec![file])
+            }
+        };
+        match parsed {
+            Ok(files) => {
+                self.content = Content::Ready;
+                self.diff_path = files
+                    .first()
+                    .map(|file| file.path().clone())
+                    .unwrap_or_default();
+                self.state
+                    .update(cx, |state, cx| state.set_files(files, cx));
+            }
+            Err(error) => self.content = Content::Error(error.to_string().into()),
+        }
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.repository
+            .update(cx, |repository, cx| repository.set_open_file(None, cx));
+        window.dispatch_action(Box::new(crate::graph_view::FocusGraph), cx);
+    }
+
+    fn sibling_paths(&self, cx: &App) -> Vec<String> {
+        let repository = self.repository.read(cx);
+        let Some(open) = repository.open_file() else {
+            return Vec::new();
+        };
+        let entries = |entries: &[ryft_git::StatusEntry]| {
+            entries.iter().map(|entry| entry.path.clone()).collect()
+        };
+        match open.source {
+            FileSource::Commit(_) | FileSource::Stash(_) => repository
+                .details()
+                .details
+                .as_ref()
+                .map(|details| details.files.iter().map(|file| file.path.clone()).collect())
+                .unwrap_or_default(),
+            FileSource::Staged => entries(&repository.status().staged),
+            FileSource::Unstaged => entries(&repository.status().unstaged),
+            FileSource::Conflict => entries(&repository.status().conflicted),
+        }
+    }
+
+    fn step_file(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let paths = self.sibling_paths(cx);
+        let Some(open) = self.repository.read(cx).open_file().cloned() else {
+            return;
+        };
+        let Some(current) = paths.iter().position(|path| *path == open.path) else {
+            return;
+        };
+        let Some(next) = current
+            .checked_add_signed(delta)
+            .and_then(|next| paths.get(next))
+        else {
+            return;
+        };
+        let next = OpenFile {
+            source: open.source,
+            path: next.clone(),
+            force: false,
+        };
+        self.repository.update(cx, |repository, cx| {
+            repository.set_open_file(Some(next), cx)
+        });
+    }
+
+    fn set_layout(&mut self, layout: DiffLayout, cx: &mut Context<Self>) {
+        self.state
+            .update(cx, |state, cx| state.set_mode(diff_mode(layout), cx));
+        AppServices::update_settings(cx, |settings| settings.diff_layout = layout);
+    }
+
+    fn stage_toggle(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.repository.read(cx).open_file().cloned() else {
+            return;
+        };
+        let (operation, source) = match open.source {
+            FileSource::Unstaged => (
+                Operation::Stage(vec![open.path.clone()]),
+                FileSource::Staged,
+            ),
+            FileSource::Staged => (
+                Operation::Unstage(vec![open.path.clone()]),
+                FileSource::Unstaged,
+            ),
+            _ => return,
+        };
+        self.repository.update(cx, |repository, cx| {
+            repository.run(operation, cx);
+            repository.set_open_file(
+                Some(OpenFile {
+                    source,
+                    path: open.path,
+                    force: false,
+                }),
+                cx,
+            );
+        });
+    }
+
+    fn show_anyway(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut open) = self.repository.read(cx).open_file().cloned() {
+            open.force = true;
+            self.repository.update(cx, |repository, cx| {
+                repository.set_open_file(Some(open), cx)
+            });
+        }
+    }
+
+    /// Shows the staged result after a conflict is resolved, since the file
+    /// leaves the conflicted list.
+    fn resolved(&self, path: String, operation: Operation, cx: &mut Context<Self>) {
+        self.repository.update(cx, |repository, cx| {
+            repository.run(operation, cx);
+            repository.set_open_file(
+                Some(OpenFile {
+                    source: FileSource::Staged,
+                    path,
+                    force: false,
+                }),
+                cx,
+            );
+        });
+    }
+
+    fn take_side(&mut self, side: ConflictSide, cx: &mut Context<Self>) {
+        let Some(open) = self.repository.read(cx).open_file().cloned() else {
+            return;
+        };
+        let operation = Operation::TakeSide {
+            path: open.path.clone(),
+            side,
+        };
+        self.resolved(open.path, operation, cx);
+    }
+
+    /// Writes the resolutions chosen with the Accept buttons, then stages the
+    /// file. A file the resolver can't parse is staged as it is on disk.
+    fn mark_resolved(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.repository.read(cx).open_file().cloned() else {
+            return;
+        };
+        let resolved = match &self.content {
+            Content::Ready => match self.state.read(cx).resolved_text(&open.path) {
+                Some(text) => Some(text),
+                None => return,
+            },
+            _ => None,
+        };
+        let full_path = self.repository.read(cx).workdir().join(&open.path);
+        let write = cx.background_spawn(async move {
+            match resolved {
+                Some(text) => std::fs::write(full_path, text),
+                None => Ok(()),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let written = write.await;
+            this.update(cx, |this, cx| match written {
+                Ok(()) => {
+                    let operation = Operation::MarkResolved(vec![open.path.clone()]);
+                    this.resolved(open.path, operation, cx);
+                }
+                Err(error) => {
+                    this.content =
+                        Content::Error(format!("Couldn't write {}: {error}", open.path).into());
+                    cx.notify();
+                }
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    /// Stages, unstages or discards one hunk, or the selected lines when
+    /// `hunk` is `None`.
+    fn apply_patch(&mut self, kind: PatchKind, hunk: Option<usize>, cx: &mut Context<Self>) {
+        let Some(patch) = self.patch.clone() else {
+            return;
+        };
+        let reverse = kind != PatchKind::Stage;
+        let text = match hunk {
+            Some(hunk) => partial_patch(&patch, reverse, |index, _| index == hunk),
+            None => {
+                let Some(range) = self.state.read(cx).selected_lines() else {
+                    return;
+                };
+                let selected = selected_line_span(&patch, &range);
+                partial_patch(&patch, reverse, |hunk, line| {
+                    selected.as_ref().is_some_and(|span| {
+                        line_order(&patch, hunk, line).is_some_and(|order| span.contains(&order))
+                    })
+                })
+            }
+        };
+        let Some(text) = text else {
+            self.repository.update(cx, |_, cx| {
+                cx.emit(RepositoryEvent::Warning(
+                    "Select changed lines first. Part of a new or deleted file can't be unstaged or discarded."
+                        .into(),
+                ))
+            });
+            return;
+        };
+        let operation = Operation::ApplyPatch { patch: text, kind };
+        self.repository
+            .update(cx, |repository, cx| repository.run(operation, cx));
+    }
+
+    fn confirm_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        crate::dialogs::confirm(
+            crate::dialogs::Confirmation::new("Discard the selected lines?", "Discard")
+                .description(
+                    "The selected changes are removed from the working tree. This can't be undone.",
+                )
+                .danger(),
+            move |_, cx| {
+                view.update(cx, |view, cx| {
+                    view.apply_patch(PatchKind::Discard, None, cx)
+                })
+                .log_err();
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let repository = self.repository.read(cx);
+        let open = repository.open_file().cloned();
+        let path: SharedString = open
+            .as_ref()
+            .map(|open| open.path.clone())
+            .unwrap_or_default()
+            .into();
+        let paths = self.sibling_paths(cx);
+        let position = open
+            .as_ref()
+            .and_then(|open| paths.iter().position(|path| *path == open.path));
+        let mode = self.state.read(cx).mode();
+        let source = open.as_ref().map(|open| open.source);
+        let has_selection = self.patch.is_some() && self.state.read(cx).selected_lines().is_some();
+        h_flex()
+            .flex_none()
+            .h_10()
+            .px_2()
+            .gap_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().list_head)
+            .child(
+                Button::new("diff-back")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ArrowLeft)
+                    .tooltip_with_action("Back to graph", &CloseDiff, Some("DiffView"))
+                    .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .child(path.clone()),
+            )
+            .when(source != Some(FileSource::Conflict), |this| {
+                let history_path = path.clone();
+                let blame_path = path.clone();
+                this.child(
+                    Button::new("diff-file-history")
+                        .ghost()
+                        .small()
+                        .label("History")
+                        .tooltip("Commits that changed this file")
+                        .on_click(move |_, window, cx| {
+                            window.dispatch_action(
+                                Box::new(crate::InspectFile {
+                                    path: history_path.clone(),
+                                    blame: false,
+                                }),
+                                cx,
+                            )
+                        }),
+                )
+                .child(
+                    Button::new("diff-file-blame")
+                        .ghost()
+                        .small()
+                        .label("Blame")
+                        .tooltip("Who last changed each line")
+                        .on_click(move |_, window, cx| {
+                            window.dispatch_action(
+                                Box::new(crate::InspectFile {
+                                    path: blame_path.clone(),
+                                    blame: true,
+                                }),
+                                cx,
+                            )
+                        }),
+                )
+            })
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("diff-previous-change")
+                            .ghost()
+                            .small()
+                            .icon(IconName::ArrowUp)
+                            .tooltip_with_action(
+                                "Previous change",
+                                &PreviousChange,
+                                Some("DiffView"),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |state, cx| state.previous_change(cx))
+                            })),
+                    )
+                    .child(
+                        Button::new("diff-next-change")
+                            .ghost()
+                            .small()
+                            .icon(IconName::ArrowDown)
+                            .tooltip_with_action("Next change", &NextChange, Some("DiffView"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |state, cx| state.next_change(cx))
+                            })),
+                    )
+                    .child(
+                        Button::new("diff-previous-file")
+                            .ghost()
+                            .small()
+                            .icon(IconName::ChevronLeft)
+                            .tooltip_with_action("Previous file", &PreviousFile, Some("DiffView"))
+                            .disabled(position.is_none_or(|position| position == 0))
+                            .on_click(cx.listener(|this, _, _, cx| this.step_file(-1, cx))),
+                    )
+                    .child(
+                        Button::new("diff-next-file")
+                            .ghost()
+                            .small()
+                            .icon(IconName::ChevronRight)
+                            .tooltip_with_action("Next file", &NextFile, Some("DiffView"))
+                            .disabled(position.is_none_or(|position| position + 1 >= paths.len()))
+                            .on_click(cx.listener(|this, _, _, cx| this.step_file(1, cx))),
+                    ),
+            )
+            .child(
+                ButtonGroup::new("diff-layout")
+                    .small()
+                    .outline()
+                    .child(
+                        Button::new("diff-unified")
+                            .label("Unified")
+                            .selected(mode == DiffMode::Unified),
+                    )
+                    .child(
+                        Button::new("diff-split")
+                            .label("Split")
+                            .selected(mode == DiffMode::Split),
+                    )
+                    .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
+                        let layout = if selected.first() == Some(&0) {
+                            DiffLayout::Unified
+                        } else {
+                            DiffLayout::Split
+                        };
+                        this.set_layout(layout, cx);
+                    })),
+            )
+            .when(source == Some(FileSource::Unstaged), |this| {
+                this.child(
+                    Button::new("diff-discard-lines")
+                        .small()
+                        .ghost()
+                        .label("Discard Lines…")
+                        .disabled(!has_selection)
+                        .tooltip("Discard the selected lines from the working tree")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.confirm_discard(window, cx)),
+                        ),
+                )
+                .child(
+                    Button::new("diff-stage-lines")
+                        .small()
+                        .outline()
+                        .label("Stage Lines")
+                        .disabled(!has_selection)
+                        .tooltip("Stage the selected lines")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.apply_patch(PatchKind::Stage, None, cx)
+                        })),
+                )
+                .child(
+                    Button::new("diff-stage-file")
+                        .small()
+                        .primary()
+                        .label("Stage File")
+                        .on_click(cx.listener(|this, _, _, cx| this.stage_toggle(cx))),
+                )
+            })
+            .when(source == Some(FileSource::Staged), |this| {
+                this.child(
+                    Button::new("diff-unstage-lines")
+                        .small()
+                        .outline()
+                        .label("Unstage Lines")
+                        .disabled(!has_selection)
+                        .tooltip("Unstage the selected lines")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.apply_patch(PatchKind::Unstage, None, cx)
+                        })),
+                )
+                .child(
+                    Button::new("diff-unstage-file")
+                        .small()
+                        .outline()
+                        .label("Unstage File")
+                        .on_click(cx.listener(|this, _, _, cx| this.stage_toggle(cx))),
+                )
+            })
+            .when(source == Some(FileSource::Conflict), |this| {
+                let resolvable = match &self.content {
+                    Content::Ready => open.as_ref().is_some_and(|open| {
+                        self.state.read(cx).resolved_text(&open.path).is_some()
+                    }),
+                    Content::Error(_) => true,
+                    _ => false,
+                };
+                this.child(
+                    Button::new("conflict-use-ours")
+                        .small()
+                        .outline()
+                        .label("Use Ours")
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.take_side(ConflictSide::Ours, cx)),
+                        ),
+                )
+                .child(
+                    Button::new("conflict-use-theirs")
+                        .small()
+                        .outline()
+                        .label("Use Theirs")
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.take_side(ConflictSide::Theirs, cx)),
+                        ),
+                )
+                .child(
+                    Button::new("conflict-mark-resolved")
+                        .small()
+                        .primary()
+                        .label("Mark Resolved")
+                        .disabled(!resolvable)
+                        .tooltip("Resolve every conflict with the Accept buttons first")
+                        .on_click(cx.listener(|this, _, _, cx| this.mark_resolved(cx))),
+                )
+            })
+    }
+
+    fn render_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let centered = || v_flex().size_full().items_center().justify_center().gap_3();
+        match &self.content {
+            Content::Loading => centered().child(Spinner::new()).into_any_element(),
+            Content::Empty => crate::ui::empty_state(
+                gpui_kit::assets::IconName::Check,
+                "No changes",
+                "This file has no differences.",
+            )
+            .into_any_element(),
+            Content::TooLarge(bytes) => centered()
+                .child(format!(
+                    "This diff is {:.1} MB.",
+                    *bytes as f64 / (1024. * 1024.)
+                ))
+                .child(
+                    Button::new("diff-show-anyway")
+                        .outline()
+                        .label("Show anyway")
+                        .on_click(cx.listener(|this, _, _, cx| this.show_anyway(cx))),
+                )
+                .into_any_element(),
+            Content::Error(message) => {
+                let open = self.repository.read(cx).open_file();
+                let is_conflict = open.is_some_and(|open| open.source == FileSource::Conflict);
+                let path = open.map(|open| self.repository.read(cx).workdir().join(&open.path));
+                centered()
+                    .child(div().font_semibold().child("Couldn't show this diff"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(message.clone()),
+                    )
+                    .when_some(path, |this, path| {
+                        this.child(
+                            Button::new("diff-open-file")
+                                .outline()
+                                .label(if is_conflict {
+                                    "Open in Editor"
+                                } else {
+                                    "Open file"
+                                })
+                                .on_click(move |_, _, cx| cx.open_with_system(&path)),
+                        )
+                    })
+                    .into_any_element()
+            }
+            Content::Ready => {
+                let wrap = cx
+                    .try_global::<AppServices>()
+                    .is_some_and(|services| services.settings.diff_wrap);
+                let source = self.repository.read(cx).open_file().map(|open| open.source);
+                let patch_kind = match source {
+                    Some(FileSource::Unstaged) => Some(PatchKind::Stage),
+                    Some(FileSource::Staged) => Some(PatchKind::Unstage),
+                    _ => None,
+                };
+                let diff = Diff::new(&self.state).line_number(true).soft_wrap(wrap);
+                let diff = match (patch_kind, &self.patch) {
+                    (Some(kind), Some(patch)) => {
+                        let markers = hunk_markers(patch, &self.diff_path, kind);
+                        let hunk_of: Rc<Vec<(ElementId, usize)>> = Rc::new(
+                            markers
+                                .iter()
+                                .map(|(marker, hunk)| (marker.id().clone(), *hunk))
+                                .collect(),
+                        );
+                        let view = cx.entity().downgrade();
+                        let (icon, tooltip) = match kind {
+                            PatchKind::Stage => (IconName::Plus, "Stage hunk"),
+                            _ => (IconName::Minus, "Unstage hunk"),
+                        };
+                        diff.gutter_markers(markers.into_iter().map(|(marker, _)| marker))
+                            .render_gutter_marker(move |marker, _, _| {
+                                let hunk = hunk_of
+                                    .iter()
+                                    .find(|(id, _)| id == marker.id())
+                                    .map(|(_, hunk)| *hunk);
+                                let view = view.clone();
+                                Button::new(marker.id().clone())
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(icon.clone())
+                                    .tooltip(tooltip)
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(hunk) = hunk {
+                                            view.update(cx, |view, cx| {
+                                                view.apply_patch(kind, Some(hunk), cx)
+                                            })
+                                            .log_err();
+                                        }
+                                    })
+                            })
+                    }
+                    _ => diff,
+                };
+                div().size_full().child(diff).into_any_element()
+            }
+        }
+    }
+}
+
+impl Render for DiffView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .id("diff-view")
+            .key_context("DiffView")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .min_w_0()
+            .bg(cx.theme().background)
+            .on_action(cx.listener(|this, _: &CloseDiff, window, cx| this.close(window, cx)))
+            .on_action(cx.listener(|this, _: &NextFile, _, cx| this.step_file(1, cx)))
+            .on_action(cx.listener(|this, _: &PreviousFile, _, cx| this.step_file(-1, cx)))
+            .on_action(cx.listener(|this, _: &NextChange, _, cx| {
+                this.state.update(cx, |state, cx| state.next_change(cx))
+            }))
+            .on_action(cx.listener(|this, _: &PreviousChange, _, cx| {
+                this.state.update(cx, |state, cx| state.previous_change(cx))
+            }))
+            .child(self.render_header(cx))
+            .child(div().flex_1().min_h_0().p_2().child(self.render_body(cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::diff::{DiffFile, DiffFileStatus};
+    use ryft_git::{
+        FilePatch, commit_file_patch, staged_file_patch, test_support::TestRepo,
+        unstaged_file_patch,
+    };
+
+    fn parse_one(patch: FilePatch) -> DiffFile {
+        let FilePatch::Text(text) = patch else {
+            panic!("patch unexpectedly too large");
+        };
+        let mut files = DiffFile::parse(&text).unwrap_or_else(|error| {
+            panic!("DiffFile::parse rejected:\n{text}\n{error}");
+        });
+        assert_eq!(files.len(), 1, "{text}");
+        files.remove(0)
+    }
+
+    #[test]
+    fn git2_patches_are_accepted_by_the_diff_parser() {
+        let repo = TestRepo::new().unwrap();
+        let body = (0..30).map(|ix| format!("line {ix}\n")).collect::<String>();
+        repo.write("modified.txt", "one\ntwo\n").unwrap();
+        repo.write("deleted.txt", "bye\n").unwrap();
+        repo.write("renamed_old.txt", &body).unwrap();
+        repo.write("crlf.txt", "one\r\ntwo\r\n").unwrap();
+        repo.write("no-newline.txt", "one\ntwo").unwrap();
+        std::fs::write(repo.workdir().join("binary.bin"), [0u8, 1, 2, 3, 255, 0]).unwrap();
+        let base = repo.commit_all("Base").unwrap();
+
+        repo.write("modified.txt", "one\nTWO\n").unwrap();
+        std::fs::remove_file(repo.workdir().join("deleted.txt")).unwrap();
+        repo.write("new.txt", "fresh\n").unwrap();
+        repo.write("crlf.txt", "one\r\nTWO\r\n").unwrap();
+        repo.write("no-newline.txt", "one\nTWO").unwrap();
+        std::fs::write(repo.workdir().join("binary.bin"), [0u8, 9, 9, 9, 255, 0]).unwrap();
+        repo.git(&["mv", "renamed_old.txt", "renamed_new.txt"])
+            .unwrap();
+
+        let workdir = repo.workdir();
+        let cases = [
+            ("new.txt", DiffFileStatus::Added),
+            ("modified.txt", DiffFileStatus::Modified),
+            ("deleted.txt", DiffFileStatus::Deleted),
+            ("crlf.txt", DiffFileStatus::Modified),
+            ("no-newline.txt", DiffFileStatus::Modified),
+        ];
+        for (path, status) in cases {
+            let file = parse_one(unstaged_file_patch(workdir, path, false).unwrap());
+            assert_eq!(file.status(), status, "{path}");
+        }
+        let binary = parse_one(unstaged_file_patch(workdir, "binary.bin", false).unwrap());
+        assert!(binary.is_binary());
+
+        let renamed = parse_one(staged_file_patch(workdir, "renamed_new.txt", false).unwrap());
+        assert_eq!(renamed.status(), DiffFileStatus::Renamed);
+
+        repo.git(&["add", "-A"]).unwrap();
+        let commit = repo.commit_all("Change everything").unwrap();
+        let commit_cases = [
+            ("new.txt", DiffFileStatus::Added),
+            ("modified.txt", DiffFileStatus::Modified),
+            ("deleted.txt", DiffFileStatus::Deleted),
+            ("renamed_new.txt", DiffFileStatus::Renamed),
+            ("crlf.txt", DiffFileStatus::Modified),
+            ("no-newline.txt", DiffFileStatus::Modified),
+        ];
+        for (path, status) in commit_cases {
+            let file = parse_one(commit_file_patch(workdir, commit, path, false).unwrap());
+            assert_eq!(file.status(), status, "{path}");
+        }
+        let binary = parse_one(commit_file_patch(workdir, commit, "binary.bin", false).unwrap());
+        assert!(binary.is_binary());
+        let root = parse_one(commit_file_patch(workdir, base, "modified.txt", false).unwrap());
+        assert_eq!(root.status(), DiffFileStatus::Added);
+    }
+
+    #[gpui_kit::test]
+    async fn hunk_marker_stages_only_that_hunk(cx: &mut gpui_kit::TestAppContext) {
+        use std::time::Duration;
+
+        use gpui_kit::{
+            AppContext as _,
+            test::{TestAppContextExt as _, TestWindowExt as _},
+        };
+
+        use crate::{
+            keyed_id,
+            repository::{FileSource, OpenFile},
+            workspace::tests::{init_test_app, open_workspace},
+        };
+
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_app(config_dir.path(), cx));
+        let repo = TestRepo::new().unwrap();
+        let original: String = (1..=20).map(|ix| format!("line {ix}\n")).collect();
+        repo.write("f.txt", &original).unwrap();
+        repo.commit_all("Twenty lines").unwrap();
+        repo.write(
+            "f.txt",
+            &original
+                .replace("line 2\n", "line two\n")
+                .replace("line 19\n", "line nineteen\n"),
+        )
+        .unwrap();
+
+        let (handle, workspace) = open_workspace(&repo, cx);
+        let timeout = Duration::from_secs(30);
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find(keyed_id("stage-file", "f.txt")).is_some()
+        })
+        .await;
+        let repository = cx.update(|cx| workspace.read(cx).repository().cloned().unwrap());
+        cx.update(|cx| {
+            repository.update(cx, |repository, cx| {
+                repository.set_open_file(
+                    Some(OpenFile {
+                        source: FileSource::Unstaged,
+                        path: "f.txt".into(),
+                        force: false,
+                    }),
+                    cx,
+                )
+            })
+        });
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find(keyed_id("hunk-marker", "1")).is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.click(keyed_id("hunk-marker", "1"), cx)
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |_, _| {
+            repo.git(&["diff", "--cached", "--name-only"])
+                .unwrap()
+                .contains("f.txt")
+        })
+        .await;
+        let staged = repo.git(&["diff", "--cached"]).unwrap();
+        assert!(staged.contains("+line nineteen"), "{staged}");
+        assert!(!staged.contains("line two"), "{staged}");
+        let unstaged = repo.git(&["diff"]).unwrap();
+        assert!(unstaged.contains("+line two"), "{unstaged}");
+    }
+}

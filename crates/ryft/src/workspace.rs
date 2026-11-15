@@ -1,0 +1,3510 @@
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    rc::Rc,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, ResizablePanelEvent, ResizableState, Sizable as _,
+    StyledExt as _, TitleBar, WindowExt as _,
+    avatar::Avatar,
+    button::{Button, ButtonVariants as _},
+    command::{Command as PaletteCommand, CommandItem, CommandState},
+    dialog::{DialogClose, DialogFooter},
+    h_flex, h_resizable,
+    kbd::Kbd,
+    label::Label,
+    list::{List, ListItem, ListState},
+    menu::{DropdownMenu as _, PopupMenu},
+    notification::Notification,
+    popover::Popover,
+    progress::Progress as ProgressBar,
+    resizable_panel,
+    separator::Separator,
+    spinner::Spinner,
+    status_bar::StatusBar,
+    tooltip::Tooltip,
+    v_flex,
+};
+use gpui_kit::{
+    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, Context, Entity,
+    FocusHandle, Focusable as _, Global, InteractiveElement as _, IntoElement, KeyBinding, Menu,
+    MenuItem, ParentElement as _, PathPromptOptions, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, SystemMenuType, Task,
+    TestSupportExt as _, WeakEntity, Window, WindowBounds, WindowOptions, div, point,
+    prelude::FluentBuilder as _, px, size,
+};
+use ryft_config::{
+    AppState, CachedSecretStore, ConfigError, ConfigStore, HttpsAccount, KeyringSecretStore,
+    Loaded, Profile, ProfilesFile, PullMode, SecretKey, SecretStore, Settings, WindowPlacement,
+};
+use ryft_git::{
+    CommandErrorKind, GitCli, GitError, HeadState, Oid, Operation, Progress, PullStrategy,
+    RepoLocation, ResetMode, RunOptions, SequenceState, SwitchTarget,
+};
+
+use crate::{
+    CloneRepository, InitRepository, OpenRepository, OpenSettings, Quit, ResultExt as _,
+    ToggleSidebar, brand,
+    detail_panel::DetailPanel,
+    dialogs::{self, BranchChoice, BranchPicker, BranchStart},
+    diff_view::DiffView,
+    file_view::FileView,
+    git_helpers::{AskpassServer, PendingToken, PromptRequest},
+    github::{self, GitHubEvent, GitHubRepository, GitHubServices},
+    github_view::{self, LogView},
+    graph_view::{FocusGraph, GraphView, GraphViewEvent, relative_date},
+    keyed_id,
+    onboarding::{FinishAction, Onboarding, OnboardingEvent},
+    profile, rebase_editor,
+    repository::{
+        Decision, FileInspection, OperationError, RefreshScope, Repository, RepositoryEvent,
+        Selection, short_sha,
+    },
+    repository_settings,
+    repository_switcher::{RepositoryChoice, RepositorySwitcher, repository_name},
+    settings_window::{SettingsPage, open_settings, switch_profile},
+    sidebar::Sidebar,
+    theme::{self, lane_color},
+    ui,
+};
+
+const DEFAULT_SIDEBAR_WIDTH: f32 = 260.;
+const DEFAULT_DETAIL_WIDTH: f32 = 400.;
+
+static FALLBACK_PROFILE: LazyLock<Profile> = LazyLock::new(|| Profile {
+    id: String::new(),
+    name: "Default".to_string(),
+    ..Profile::default()
+});
+
+pub struct AppServices {
+    pub config: ConfigStore,
+    pub settings: Settings,
+    pub profiles: ProfilesFile,
+    pub state: AppState,
+    pub secrets: Arc<dyn SecretStore>,
+    pub git: Option<GitCli>,
+    pub git_error: Option<String>,
+    pub main_window: Option<AnyWindowHandle>,
+    pub workspace: Option<WeakEntity<Workspace>>,
+    pub askpass: Option<AskpassServer>,
+    /// The executable git runs for prompts and rebase editing: Ryft itself in
+    /// helper mode (tests point it at the built `ryft` binary).
+    pub helper_program: Option<PathBuf>,
+    pub github: GitHubServices,
+}
+
+impl Global for AppServices {}
+
+impl AppServices {
+    pub fn global(cx: &App) -> &AppServices {
+        cx.global::<AppServices>()
+    }
+
+    pub fn active_profile(&self) -> &Profile {
+        self.profiles
+            .active(&self.state)
+            .unwrap_or(&FALLBACK_PROFILE)
+    }
+
+    pub fn update_settings(cx: &mut App, update: impl FnOnce(&mut Settings)) {
+        let services = cx.global_mut::<AppServices>();
+        update(&mut services.settings);
+        let staged = services.config.stage_settings(&services.settings);
+        Self::flush(staged, cx);
+    }
+
+    pub fn update_profiles(cx: &mut App, update: impl FnOnce(&mut ProfilesFile, &mut AppState)) {
+        let services = cx.global_mut::<AppServices>();
+        update(&mut services.profiles, &mut services.state);
+        let staged = services
+            .config
+            .stage_profiles(&services.profiles)
+            .and_then(|()| services.config.stage_state(&services.state));
+        Self::flush(staged, cx);
+    }
+
+    pub fn update_state(cx: &mut App, update: impl FnOnce(&mut AppState)) {
+        let services = cx.global_mut::<AppServices>();
+        update(&mut services.state);
+        let staged = services.config.stage_state(&services.state);
+        Self::flush(staged, cx);
+    }
+
+    fn flush(staged: Result<(), ConfigError>, cx: &mut App) {
+        if staged.log_err().is_none() {
+            return;
+        }
+        let config = cx.global::<AppServices>().config.clone();
+        cx.background_spawn(async move {
+            config.flush().log_err();
+        })
+        .detach();
+    }
+
+    pub fn load(config: ConfigStore, secrets: Arc<dyn SecretStore>) -> (AppServices, Vec<String>) {
+        let mut warnings = Vec::new();
+        let settings = take_loaded(config.load_settings(), &mut warnings);
+        let profiles = take_loaded(config.load_profiles(), &mut warnings);
+        let state = take_loaded(config.load_state(), &mut warnings);
+        let github = GitHubServices::new(config.cache_directory());
+        let services = AppServices {
+            config,
+            settings,
+            profiles,
+            state,
+            secrets,
+            git: None,
+            git_error: None,
+            main_window: None,
+            workspace: None,
+            askpass: None,
+            helper_program: std::env::current_exe().log_err(),
+            github,
+        };
+        (services, warnings)
+    }
+}
+
+/// Starts the askpass server and routes interactive prompts to the main
+/// window.
+pub fn start_askpass(cx: &mut App) {
+    let Some(program) = AppServices::global(cx).helper_program.clone() else {
+        tracing::warn!("credential prompts are unavailable: Ryft's executable path is unknown");
+        return;
+    };
+    let Some((server, prompts)) = AskpassServer::start(program).log_err() else {
+        return;
+    };
+    cx.global_mut::<AppServices>().askpass = Some(server);
+    cx.spawn(async move |cx| {
+        while let Ok(request) = prompts.recv().await {
+            cx.update(|cx| show_prompt(request, cx));
+        }
+    })
+    .detach();
+}
+
+/// Dropping the request without a window answers the prompt with "no answer".
+fn show_prompt(request: PromptRequest, cx: &mut App) {
+    let Some(window) = AppServices::global(cx).main_window else {
+        return;
+    };
+    window
+        .update(cx, |_, window, cx| {
+            dialogs::open_prompt(request, window, cx)
+        })
+        .log_err();
+}
+
+/// Stores tokens entered during a successful operation and records the HTTPS
+/// account on its profile.
+pub fn save_pending_tokens(tokens: Vec<PendingToken>, cx: &mut App) {
+    AppServices::update_profiles(cx, |profiles, _| {
+        for token in &tokens {
+            if let Some(profile) = profiles
+                .profiles
+                .iter_mut()
+                .find(|profile| profile.id == token.profile_id)
+                && !profile
+                    .https_accounts
+                    .iter()
+                    .any(|account| account.host == token.host && account.username == token.username)
+            {
+                profile.https_accounts.push(HttpsAccount {
+                    host: token.host.clone(),
+                    username: token.username.clone(),
+                });
+            }
+        }
+    });
+    let secrets = AppServices::global(cx).secrets.clone();
+    cx.background_spawn(async move {
+        for token in tokens {
+            let key = SecretKey {
+                profile_id: token.profile_id,
+                host: token.host,
+                username: token.username,
+            };
+            secrets.set(&key, &token.token).log_err();
+        }
+    })
+    .detach();
+}
+
+fn take_loaded<T: Default>(
+    result: Result<Loaded<T>, ConfigError>,
+    warnings: &mut Vec<String>,
+) -> T {
+    match result {
+        Ok(loaded) => {
+            if let Some(warning) = loaded.warning {
+                warnings.push(warning.to_string());
+            }
+            loaded.value
+        }
+        Err(error) => {
+            warnings.push(error.to_string());
+            T::default()
+        }
+    }
+}
+
+pub fn run_app(path: Option<PathBuf>) {
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            let mut startup_warnings = Vec::new();
+            let config = ConfigStore::open_default().unwrap_or_else(|error| {
+                startup_warnings.push(format!(
+                    "{error}. Settings won't be saved between sessions."
+                ));
+                ConfigStore::at(std::env::temp_dir().join("ryft-config"))
+            });
+            let secrets = Arc::new(CachedSecretStore::new(KeyringSecretStore));
+            let (services, warnings) = AppServices::load(config, secrets);
+            startup_warnings.extend(warnings);
+            init(services, cx);
+            start_askpass(cx);
+            detect_git(cx);
+            crate::updater::init(cx);
+            open_main_window(path, startup_warnings, cx).log_err();
+            cx.activate(true);
+        });
+}
+
+/// Installs app-wide state, themes and bindings. Call after `gpui_kit::init`.
+pub fn init(services: AppServices, cx: &mut App) {
+    theme::init(cx);
+    cx.set_global(services);
+    ensure_default_profile(cx);
+    let settings = AppServices::global(cx).settings.clone();
+    theme::apply(&settings, None, cx);
+    init_actions(cx);
+    crate::github::init(cx);
+}
+
+fn ensure_default_profile(cx: &mut App) {
+    if !AppServices::global(cx).profiles.profiles.is_empty() {
+        return;
+    }
+    let identity = ryft_git::global_identity();
+    AppServices::update_profiles(cx, |profiles, state| {
+        let profile = Profile {
+            name: "Default".to_string(),
+            color: 0,
+            author_name: identity
+                .as_ref()
+                .map(|identity| identity.name.clone())
+                .unwrap_or_default(),
+            author_email: identity.map(|identity| identity.email).unwrap_or_default(),
+            ..Profile::default()
+        };
+        state.active_profile_id = Some(profile.id.clone());
+        profiles.profiles.push(profile);
+    });
+}
+
+/// GUI apps launched from Finder inherit a minimal PATH, so read the PATH a
+/// login shell would see before looking for git.
+fn detect_git(cx: &mut App) {
+    let explicit = AppServices::global(cx).settings.git_executable.clone();
+    let (sender, receiver) = smol::channel::bounded(1);
+    std::thread::spawn(move || {
+        let path_env = if cfg!(any(target_os = "macos", target_os = "linux")) {
+            login_shell_path()
+        } else {
+            None
+        };
+        let result =
+            GitCli::detect(explicit.as_deref(), path_env).map_err(|error| error.to_string());
+        if sender.send_blocking(result).is_err() {
+            tracing::debug!("git detection finished after shutdown");
+        }
+    });
+    cx.spawn(async move |cx| {
+        let Ok(result) = receiver.recv().await else {
+            return;
+        };
+        cx.update(|cx| {
+            let services = cx.global_mut::<AppServices>();
+            match result {
+                Ok(git) => {
+                    tracing::info!("using git at {}", git.program().display());
+                    services.git = Some(git);
+                    services.git_error = None;
+                }
+                Err(error) => {
+                    tracing::error!("{error}");
+                    services.git = None;
+                    services.git_error = Some(error);
+                }
+            }
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+}
+
+pub fn redetect_git(cx: &mut App) {
+    detect_git(cx);
+}
+
+/// Asks for a git executable, saves it and detects git again.
+pub fn choose_git_executable(cx: &mut App) {
+    let paths = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some("Use".into()),
+    });
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(paths))) = paths.await else {
+            return;
+        };
+        let Some(path) = paths.into_iter().next() else {
+            return;
+        };
+        cx.update(|cx| {
+            AppServices::update_settings(cx, |settings| settings.git_executable = Some(path));
+            redetect_git(cx);
+        });
+    })
+    .detach();
+}
+
+fn login_shell_path() -> Option<OsString> {
+    const MARKER: &str = "__RYFT_PATH__";
+    let shell = std::env::var_os("SHELL")?;
+    let mut child = Command::new(shell)
+        .args(["-l", "-c", "printf \"__RYFT_PATH__%s\" \"$PATH\""])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .log_err()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                tracing::warn!("login shell didn't report PATH within 5 s");
+                child.kill().log_err();
+                child.wait().log_err();
+                return None;
+            }
+        }
+    }
+    let output = child.wait_with_output().log_err()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let path = text.split_once(MARKER)?.1.trim();
+    (!path.is_empty()).then(|| OsString::from(path))
+}
+
+fn init_actions(cx: &mut App) {
+    let is_mac = cx.platform_info().is_mac();
+    macro_rules! key {
+        ($keys:literal) => {
+            if is_mac {
+                concat!("cmd-", $keys)
+            } else {
+                concat!("ctrl-", $keys)
+            }
+        };
+    }
+    let context = Some("Workspace");
+    cx.bind_keys([
+        KeyBinding::new(key!("o"), OpenRepository, context),
+        KeyBinding::new(key!("shift-o"), CloneRepository, context),
+        KeyBinding::new(key!("alt-n"), InitRepository, context),
+        KeyBinding::new(key!("k"), crate::CommandPalette, context),
+        KeyBinding::new(key!("f"), crate::FocusSearch, context),
+        KeyBinding::new(key!("r"), crate::Refresh, context),
+        KeyBinding::new(key!("shift-f"), crate::Fetch, context),
+        KeyBinding::new(key!("shift-l"), crate::Pull, context),
+        KeyBinding::new(key!("shift-u"), crate::Push, context),
+        KeyBinding::new(key!("b"), crate::NewBranch, context),
+        KeyBinding::new(key!("shift-s"), crate::StashChanges, context),
+        KeyBinding::new(key!("shift-a"), crate::StageAll, context),
+        KeyBinding::new(key!("alt-p"), crate::SwitchProfile, context),
+        KeyBinding::new(key!("p"), crate::SwitchRepository, context),
+        KeyBinding::new(key!("\\"), ToggleSidebar, context),
+        KeyBinding::new(key!(","), OpenSettings, None),
+        KeyBinding::new(key!("q"), Quit, None),
+        KeyBinding::new(key!("/"), crate::ShowShortcuts, None),
+    ]);
+    if is_mac {
+        cx.bind_keys([
+            KeyBinding::new("cmd-h", crate::HideRyft, None),
+            KeyBinding::new("alt-cmd-h", crate::HideOthers, None),
+            KeyBinding::new("cmd-m", crate::Minimize, None),
+            KeyBinding::new("ctrl-cmd-f", crate::ToggleFullScreen, None),
+        ]);
+    }
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &OpenSettings, cx| open_settings(SettingsPage::General, cx));
+    cx.on_action(|_: &crate::ManageProfiles, cx| open_settings(SettingsPage::Profiles, cx));
+    cx.on_action(|_: &crate::ShowShortcuts, cx| open_settings(SettingsPage::Shortcuts, cx));
+    cx.on_action(|_: &crate::About, cx| crate::about::open_about(cx));
+    cx.on_action(|_: &crate::CheckForUpdates, cx| crate::updater::check_now(cx));
+    cx.on_action(|_: &crate::RestartToUpdate, cx| crate::updater::restart_to_update(cx));
+    cx.on_action(|_: &crate::ShowOnboarding, cx| show_onboarding(cx));
+    cx.on_action(|action: &crate::SwitchToProfile, cx| switch_profile(&action.id, cx));
+    cx.on_action(|action: &crate::OpenUrl, cx| cx.open_url(&action.url));
+    cx.on_action(|_: &crate::HideRyft, cx| cx.hide());
+    cx.on_action(|_: &crate::HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &crate::ShowAll, cx| cx.unhide_other_apps());
+    cx.on_action(|_: &crate::Minimize, cx| {
+        update_active_window(cx, |window| window.minimize_window())
+    });
+    cx.on_action(|_: &crate::Zoom, cx| update_active_window(cx, |window| window.zoom_window()));
+    cx.on_action(|_: &crate::ToggleFullScreen, cx| {
+        update_active_window(cx, |window| window.toggle_fullscreen())
+    });
+    crate::graph_view::init(cx);
+    crate::detail_panel::init(cx);
+    crate::diff_view::init(cx);
+    crate::file_view::init(cx);
+    crate::onboarding::init(cx);
+    use gpui_kit::component::input;
+    cx.set_menus(vec![
+        Menu::new("Ryft").items([
+            MenuItem::action("About Ryft", crate::About),
+            MenuItem::action("Check for Updates…", crate::CheckForUpdates),
+            MenuItem::separator(),
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::action("Set Up Ryft…", crate::ShowOnboarding),
+            MenuItem::separator(),
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Hide Ryft", crate::HideRyft),
+            MenuItem::action("Hide Others", crate::HideOthers),
+            MenuItem::action("Show All", crate::ShowAll),
+            MenuItem::separator(),
+            MenuItem::action("Quit Ryft", Quit),
+        ]),
+        Menu::new("File").items([
+            MenuItem::action("Open Repository…", OpenRepository),
+            MenuItem::action("Clone Repository…", CloneRepository),
+            MenuItem::action("New Repository…", InitRepository),
+            MenuItem::separator(),
+            MenuItem::action("Switch Repository…", crate::SwitchRepository),
+        ]),
+        Menu::new("Edit").items([
+            MenuItem::action("Undo", input::Undo),
+            MenuItem::action("Redo", input::Redo),
+            MenuItem::separator(),
+            MenuItem::action("Cut", input::Cut),
+            MenuItem::action("Copy", input::Copy),
+            MenuItem::action("Paste", input::Paste),
+            MenuItem::action("Select All", input::SelectAll),
+        ]),
+        Menu::new("View").items([
+            MenuItem::action("Command Palette…", crate::CommandPalette),
+            MenuItem::action("Search Commits", crate::FocusSearch),
+            MenuItem::separator(),
+            MenuItem::action("Toggle Sidebar", ToggleSidebar),
+            MenuItem::separator(),
+            MenuItem::action("Enter Full Screen", crate::ToggleFullScreen),
+        ]),
+        Menu::new("Repository").items([
+            MenuItem::action("Fetch", crate::Fetch),
+            MenuItem::action("Pull", crate::Pull),
+            MenuItem::action("Push", crate::Push),
+            MenuItem::separator(),
+            MenuItem::action("New Branch…", crate::NewBranch),
+            MenuItem::action("Stash Changes", crate::StashChanges),
+            MenuItem::action("Pop Stash", crate::PopStash),
+            MenuItem::separator(),
+            MenuItem::action("Refresh", crate::Refresh),
+            MenuItem::action("Repository Settings…", crate::RepositorySettings),
+            MenuItem::separator(),
+            MenuItem::action(
+                "Create Pull Request…",
+                crate::CreatePullRequest {
+                    branch: SharedString::default(),
+                },
+            ),
+            MenuItem::action(
+                "Create Tag…",
+                crate::CreateTagAt {
+                    oid: SharedString::default(),
+                },
+            ),
+            MenuItem::action("Undo Last Commit", crate::UndoLastCommit),
+            MenuItem::separator(),
+            MenuItem::action("Switch Profile…", crate::SwitchProfile),
+        ]),
+        Menu::new("Window").items([
+            MenuItem::action("Minimize", crate::Minimize),
+            MenuItem::action("Zoom", crate::Zoom),
+        ]),
+        Menu::new("Help").items([
+            MenuItem::action("Keyboard Shortcuts", crate::ShowShortcuts),
+            MenuItem::action(
+                "Git Documentation",
+                crate::OpenUrl {
+                    url: "https://git-scm.com/doc".into(),
+                },
+            ),
+        ]),
+    ]);
+}
+
+/// Brings the main window forward on the setup assistant.
+pub fn show_onboarding(cx: &mut App) {
+    let services = AppServices::global(cx);
+    let workspace = services.workspace.as_ref().and_then(WeakEntity::upgrade);
+    let (Some(workspace), Some(handle)) = (workspace, services.main_window) else {
+        return;
+    };
+    handle
+        .update(cx, |_, window, cx| {
+            window.activate_window();
+            workspace.update(cx, |workspace, cx| workspace.show_onboarding(window, cx))
+        })
+        .log_err();
+}
+
+fn update_active_window(cx: &mut App, update: impl FnOnce(&Window)) {
+    if let Some(window) = cx.active_window() {
+        window.update(cx, |_, window, _| update(window)).log_err();
+    }
+}
+
+/// The saved frame when it is still usable: large enough for the minimum
+/// size and at least partly on a connected display.
+fn restored_bounds(
+    placement: &WindowPlacement,
+    displays: &[Bounds<Pixels>],
+) -> Option<WindowBounds> {
+    if placement.width < 1100. || placement.height < 680. {
+        return None;
+    }
+    let bounds = Bounds {
+        origin: point(px(placement.x), px(placement.y)),
+        size: size(px(placement.width), px(placement.height)),
+    };
+    if !displays.iter().any(|display| display.intersects(&bounds)) {
+        return None;
+    }
+    Some(if placement.maximized {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    })
+}
+
+fn open_main_window(
+    path: Option<PathBuf>,
+    warnings: Vec<String>,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    let displays: Vec<Bounds<Pixels>> = cx
+        .displays()
+        .iter()
+        .map(|display| display.bounds())
+        .collect();
+    let window_bounds = AppServices::global(cx)
+        .state
+        .window_placement
+        .as_ref()
+        .and_then(|placement| restored_bounds(placement, &displays))
+        .unwrap_or_else(|| WindowBounds::centered(size(px(1440.), px(900.)), cx));
+    let options = WindowOptions {
+        window_bounds: Some(window_bounds),
+        window_min_size: Some(size(px(1100.), px(680.))),
+        app_id: Some("dev.ryft.Ryft".into()),
+        ..TitleBar::window_options()
+    };
+    let (handle, _) = gpui_kit::open_window(options, cx, |window, cx| {
+        cx.new(|cx| Workspace::new(path, warnings, window, cx))
+    })?;
+    cx.global_mut::<AppServices>().main_window = Some(handle);
+    Ok(())
+}
+
+struct OpenProject {
+    repository: Entity<Repository>,
+    sidebar: Entity<Sidebar>,
+    graph: Entity<GraphView>,
+    detail: Entity<DetailPanel>,
+    diff: Entity<DiffView>,
+    branch_picker: Entity<ListState<BranchPicker>>,
+    github: Entity<GitHubRepository>,
+    log_view: Entity<LogView>,
+    file_view: Entity<FileView>,
+    _subscriptions: Vec<Subscription>,
+}
+
+pub struct Workspace {
+    focus_handle: FocusHandle,
+    split: Entity<ResizableState>,
+    project: Option<OpenProject>,
+    sidebar_visible: bool,
+    cloning: Option<CloneState>,
+    _clone_task: Task<()>,
+    show_remote_branches: bool,
+    repository_switcher: Entity<ListState<RepositorySwitcher>>,
+    onboarding: Option<Entity<Onboarding>>,
+    onboarding_subscription: Option<Subscription>,
+    /// The repository to open once the first-run assistant closes.
+    pending_startup_path: Option<PathBuf>,
+    placement_task: Task<()>,
+    _subscriptions: Vec<Subscription>,
+}
+
+struct CloneState {
+    label: SharedString,
+    progress: Option<Progress>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Workspace {
+    pub fn new(
+        path: Option<PathBuf>,
+        warnings: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.global_mut::<AppServices>().workspace = Some(cx.entity().downgrade());
+        let focus_handle = cx.focus_handle().tab_stop(true);
+        focus_handle.focus(window, cx);
+        let split = cx.new(|_| ResizableState::default());
+        let subscriptions = vec![
+            cx.on_release(|_, cx| cx.quit()),
+            cx.subscribe(&split, |_, split, event: &ResizablePanelEvent, cx| {
+                let ResizablePanelEvent::Resized = event;
+                let sizes = split.read(cx).sizes().clone();
+                if sizes.len() == 3 {
+                    AppServices::update_state(cx, |state| {
+                        state.sidebar_width = Some(f32::from(sizes[0]));
+                        state.detail_width = Some(f32::from(sizes[2]));
+                    });
+                }
+            }),
+            cx.observe_global::<AppServices>(|this: &mut Self, cx| {
+                let show_remote_branches = AppServices::global(cx).settings.show_remote_branches;
+                if show_remote_branches != this.show_remote_branches {
+                    this.show_remote_branches = show_remote_branches;
+                    if let Some(repository) = this.repository() {
+                        repository.update(cx, |repository, cx| repository.reload_history(cx));
+                    }
+                }
+                cx.notify()
+            }),
+            cx.observe_window_appearance(window, |_, window, cx| {
+                let settings = AppServices::global(cx).settings.clone();
+                if settings.appearance == ryft_config::Appearance::System {
+                    theme::apply(&settings, Some(window), cx);
+                }
+            }),
+            cx.observe_window_bounds(window, |this, window, cx| this.save_placement(window, cx)),
+        ];
+        let settings = AppServices::global(cx).settings.clone();
+        theme::apply(&settings, Some(window), cx);
+        for warning in warnings {
+            window.push_notification(
+                Notification::warning(warning)
+                    .title("Configuration problem")
+                    .autohide(false),
+                cx,
+            );
+        }
+        let weak_workspace = cx.entity().downgrade();
+        let repository_switcher = cx.new(|cx| {
+            ListState::new(RepositorySwitcher::new(weak_workspace), window, cx).searchable(true)
+        });
+        let mut workspace = Self {
+            focus_handle,
+            split,
+            project: None,
+            sidebar_visible: true,
+            cloning: None,
+            _clone_task: Task::ready(()),
+            show_remote_branches: AppServices::global(cx).settings.show_remote_branches,
+            repository_switcher,
+            onboarding: None,
+            onboarding_subscription: None,
+            pending_startup_path: None,
+            placement_task: Task::ready(()),
+            _subscriptions: subscriptions,
+        };
+        let startup_path = path.or_else(|| {
+            let services = AppServices::global(cx);
+            services
+                .state
+                .recent_for(&services.active_profile().id)
+                .first()
+                .map(|recent| recent.path.clone())
+                .filter(|path| path.exists())
+        });
+        if !AppServices::global(cx).state.onboarding_completed {
+            workspace.pending_startup_path = startup_path;
+            workspace.show_onboarding(window, cx);
+        } else if let Some(path) = startup_path {
+            workspace.open_path(path, window, cx);
+        }
+        workspace
+    }
+
+    /// Shows the setup assistant in place of the workspace until it finishes.
+    pub fn show_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.onboarding.is_some() {
+            return;
+        }
+        let onboarding = cx.new(|cx| Onboarding::new(window, cx));
+        onboarding.focus_handle(cx).focus(window, cx);
+        self.onboarding_subscription = Some(cx.subscribe_in(
+            &onboarding,
+            window,
+            |this, _, event: &OnboardingEvent, window, cx| {
+                let OnboardingEvent::Finished(action) = event;
+                this.onboarding = None;
+                this.onboarding_subscription = None;
+                this.focus_handle.focus(window, cx);
+                match action.clone() {
+                    FinishAction::None => {
+                        if let Some(path) = this.pending_startup_path.take() {
+                            this.open_path(path, window, cx);
+                        }
+                    }
+                    FinishAction::Open => this.prompt_open(window, cx),
+                    FinishAction::Clone => dialogs::open_clone(cx.entity().downgrade(), window, cx),
+                    FinishAction::Init => this.prompt_init(window, cx),
+                    FinishAction::OpenRecent(path) => this.open_path(path, window, cx),
+                }
+                cx.notify();
+            },
+        ));
+        self.onboarding = Some(onboarding);
+        cx.notify();
+    }
+
+    /// Remembers the window frame for the next launch, once moving or
+    /// resizing pauses.
+    fn save_placement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (bounds, maximized) = match window.window_bounds() {
+            WindowBounds::Windowed(bounds) => (bounds, false),
+            WindowBounds::Maximized(bounds) => (bounds, true),
+            WindowBounds::Fullscreen(bounds) => (bounds, false),
+        };
+        let placement = WindowPlacement {
+            x: f32::from(bounds.origin.x),
+            y: f32::from(bounds.origin.y),
+            width: f32::from(bounds.size.width),
+            height: f32::from(bounds.size.height),
+            maximized,
+        };
+        self.placement_task = cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            cx.update(|cx| {
+                AppServices::update_state(cx, |state| state.window_placement = Some(placement))
+            });
+        });
+    }
+
+    pub fn repository(&self) -> Option<&Entity<Repository>> {
+        self.project.as_ref().map(|project| &project.repository)
+    }
+
+    pub fn github(&self) -> Option<&Entity<GitHubRepository>> {
+        self.project.as_ref().map(|project| &project.github)
+    }
+
+    pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let discovery = cx.background_spawn(async move { ryft_git::discover_repository(&path) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = discovery.await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(location) => this.install_repository(location, window, cx),
+                Err(error) => window.push_notification(
+                    Notification::error(error.to_string()).title("Couldn't open repository"),
+                    cx,
+                ),
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    fn install_repository(
+        &mut self,
+        location: RepoLocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workdir = location.workdir.clone();
+        let repository = cx.new(|cx| Repository::new(location, true, cx));
+        window.set_window_title(&format!("{} — Ryft", repository.read(cx).name()));
+        let github = cx.new(|cx| GitHubRepository::new(repository.clone(), cx));
+        let log_view = cx.new(|cx| LogView::new(github.clone(), cx));
+        let file_view = cx.new(|cx| FileView::new(repository.clone(), cx));
+        let sidebar = cx.new(|cx| Sidebar::new(repository.clone(), github.clone(), window, cx));
+        let graph = cx.new(|cx| GraphView::new(repository.clone(), github.clone(), window, cx));
+        let detail = cx.new(|cx| DetailPanel::new(repository.clone(), github.clone(), window, cx));
+        let diff = cx.new(|cx| DiffView::new(repository.clone(), cx));
+        let workspace = cx.entity().downgrade();
+        let branch_picker =
+            cx.new(|cx| ListState::new(BranchPicker::new(workspace), window, cx).searchable(true));
+        let subscriptions = vec![
+            cx.observe(&repository, |this, repository, cx| {
+                if let (Some(project), Some(snapshot)) =
+                    (&this.project, repository.read(cx).snapshot().cloned())
+                {
+                    project.branch_picker.update(cx, |picker, cx| {
+                        picker.delegate_mut().set_snapshot(&snapshot);
+                        cx.notify();
+                    });
+                }
+                cx.notify()
+            }),
+            cx.subscribe_in(
+                &graph,
+                window,
+                |this, _, event: &GraphViewEvent, window, cx| match event {
+                    GraphViewEvent::FocusDetails => {
+                        if let Some(project) = &this.project {
+                            let focus = project.detail.read(cx).focus_handle().clone();
+                            focus.focus(window, cx);
+                        }
+                    }
+                },
+            ),
+            cx.subscribe_in(&repository, window, |this, _, event, window, cx| {
+                this.on_repository_event(event, window, cx)
+            }),
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active()
+                    && let Some(repository) = this.repository()
+                {
+                    repository.update(cx, |repository, cx| {
+                        repository.refresh(RefreshScope::ALL, cx)
+                    });
+                }
+            }),
+            cx.subscribe_in(
+                &github,
+                window,
+                |_, _, event: &GitHubEvent, window, cx| match event {
+                    GitHubEvent::Notice(message) => {
+                        window.push_notification(Notification::success(message.clone()), cx)
+                    }
+                    GitHubEvent::Failed { title, message } => window.push_notification(
+                        Notification::error(message.clone())
+                            .title(title.clone())
+                            .autohide(false),
+                        cx,
+                    ),
+                },
+            ),
+        ];
+        let graph_focus = graph.read(cx).focus_handle().clone();
+        graph_focus.focus(window, cx);
+        self.project = Some(OpenProject {
+            repository,
+            sidebar,
+            graph,
+            detail,
+            diff,
+            branch_picker,
+            github,
+            log_view,
+            file_view,
+            _subscriptions: subscriptions,
+        });
+        let now = chrono::Utc::now().timestamp();
+        AppServices::update_state(cx, |state| {
+            let services_profile = state.active_profile_id.clone().unwrap_or_default();
+            state.push_recent(&services_profile, workdir, now);
+        });
+        cx.notify();
+    }
+
+    fn on_repository_event(
+        &mut self,
+        event: &RepositoryEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            RepositoryEvent::OperationSucceeded(message) => {
+                window.push_notification(Notification::success(message.clone()), cx);
+            }
+            RepositoryEvent::Warning(message) => {
+                window.push_notification(Notification::warning(message.clone()), cx);
+            }
+            RepositoryEvent::OperationFailed { label, error } => {
+                push_failure(label.clone(), error, window, cx);
+            }
+            RepositoryEvent::NeedsDecision(decision) => {
+                let Some(repository) = self.repository().cloned() else {
+                    return;
+                };
+                match decision {
+                    Decision::StashAndSwitch(target) => {
+                        dialogs::confirm_stash_and_switch(repository, target.clone(), window, cx)
+                    }
+                    Decision::ForceDeleteBranch(name) => {
+                        dialogs::confirm_force_delete_branch(repository, name.clone(), window, cx)
+                    }
+                }
+            }
+        }
+    }
+
+    fn prompt_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = paths.await else {
+                return;
+            };
+            match result {
+                Ok(Some(paths)) => {
+                    if let Some(path) = paths.into_iter().next() {
+                        this.update_in(cx, |this, window, cx| this.open_path(path, window, cx))
+                            .log_err();
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    this.update_in(cx, |_, window, cx| {
+                        window.push_notification(
+                            Notification::error(error.to_string())
+                                .title("Couldn't open repository"),
+                            cx,
+                        );
+                    })
+                    .log_err();
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn remove_recent(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        AppServices::update_state(cx, |state| {
+            if let Some(profile_id) = state.active_profile_id.clone() {
+                state.remove_recent(&profile_id, &path);
+            }
+        });
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_visible = !self.sidebar_visible;
+        cx.notify();
+    }
+
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let title: SharedString = self
+            .repository()
+            .map(|repository| repository.read(cx).name())
+            .unwrap_or_else(|| "Ryft".into());
+        let title_key = self
+            .repository()
+            .map(|repository| repository.read(cx).workdir().display().to_string())
+            .unwrap_or_default();
+        let busy = self.cloning.is_some()
+            || self
+                .repository()
+                .is_some_and(|repository| repository.read(cx).operation().is_some());
+        let repository_switcher = self
+            .render_repository_switcher(title, cx)
+            .into_any_element();
+        let branch_button = self
+            .project
+            .as_ref()
+            .map(|project| self.render_branch_button(project, cx));
+        let network_buttons = self
+            .project
+            .as_ref()
+            .map(|project| self.render_network_buttons(project, cx));
+        let search = self
+            .project
+            .as_ref()
+            .map(|project| project.graph.read(cx).render_search(cx));
+        h_flex()
+            .size_full()
+            .pr_3()
+            .gap_3()
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .child(brand::title_mark(title_key, busy, px(20.)))
+                    .child(repository_switcher)
+                    .when_some(branch_button, |this, button| this.child(button)),
+            )
+            .when_some(search, |this, search| this.child(search))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .justify_end()
+                    .gap_3()
+                    .children(network_buttons)
+                    .child(self.render_profile_switcher(cx)),
+            )
+    }
+
+    fn render_network_buttons(&self, project: &OpenProject, cx: &mut Context<Self>) -> AnyElement {
+        let repository = project.repository.read(cx);
+        let running = repository
+            .operation()
+            .map(|operation| operation.label.clone());
+        let is_running = |label: &str| running.as_ref().is_some_and(|running| running == label);
+        let busy = running.is_some();
+        let can_pull = repository
+            .snapshot()
+            .is_some_and(|snapshot| matches!(snapshot.head, HeadState::Branch { .. }));
+        let pull_mode = AppServices::global(cx).settings.pull_mode;
+        let stash_count = repository
+            .snapshot()
+            .map_or(0, |snapshot| snapshot.stashes.len());
+        let status = repository.status();
+        let has_changes = !status.staged.is_empty() || !status.unstaged.is_empty();
+        let focus = self.focus_handle.clone();
+        h_flex()
+            .gap_1()
+            .items_center()
+            .p_0p5()
+            .rounded(cx.theme().radius)
+            .bg(cx.theme().secondary)
+            .child(
+                Button::new("fetch-button")
+                    .ghost()
+                    .small()
+                    .icon(gpui_kit::assets::IconName::CloudDownload)
+                    .label("Fetch")
+                    .loading(is_running("Fetch"))
+                    .disabled(busy)
+                    .tooltip_with_action("Fetch all remotes", &crate::Fetch, Some("Workspace"))
+                    .on_click(cx.listener(|this, _, _, cx| this.fetch(cx))),
+            )
+            .child(
+                h_flex()
+                    .child(
+                        Button::new("pull-button")
+                            .ghost()
+                            .small()
+                            .icon(gpui_kit::assets::IconName::ArrowDownToLine)
+                            .label("Pull")
+                            .loading(is_running("Pull"))
+                            .disabled(!can_pull || busy)
+                            .tooltip_with_action(
+                                "Pull the current branch",
+                                &crate::Pull,
+                                Some("Workspace"),
+                            )
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.pull(None, window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("pull-mode-button")
+                            .ghost()
+                            .xsmall()
+                            .icon(gpui_kit::assets::IconName::ChevronDown)
+                            .disabled(!can_pull || busy)
+                            .tooltip("Pull mode")
+                            .dropdown_menu(move |menu, _, _| {
+                                let item =
+                                    |menu: PopupMenu, label: &'static str, mode: PullMode| {
+                                        menu.menu_with_check(
+                                            label,
+                                            pull_mode == mode,
+                                            Box::new(crate::PullWithMode { mode }),
+                                        )
+                                    };
+                                let menu = menu.action_context(focus.clone());
+                                let menu = item(
+                                    menu,
+                                    "Fast-forward if possible",
+                                    PullMode::FastForwardIfPossible,
+                                );
+                                let menu =
+                                    item(menu, "Fast-forward only", PullMode::FastForwardOnly);
+                                item(menu, "Rebase", PullMode::Rebase)
+                            }),
+                    ),
+            )
+            .child(
+                Button::new("push-button")
+                    .ghost()
+                    .small()
+                    .icon(gpui_kit::assets::IconName::ArrowUpFromLine)
+                    .label("Push")
+                    .loading(is_running("Push"))
+                    .disabled(busy)
+                    .tooltip_with_action("Push the current branch", &crate::Push, Some("Workspace"))
+                    .on_click(cx.listener(|this, _, window, cx| this.push(None, window, cx))),
+            )
+            .child(Separator::vertical().h(px(16.)))
+            .child(
+                Button::new("stash-button")
+                    .ghost()
+                    .small()
+                    .icon(gpui_kit::assets::IconName::Archive)
+                    .label("Stash")
+                    .loading(is_running("Stash changes"))
+                    .disabled(busy || !has_changes)
+                    .tooltip_with_action("Stash changes", &crate::StashChanges, Some("Workspace"))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_stash(window, cx))),
+            )
+            .child(
+                Button::new("pop-button")
+                    .ghost()
+                    .small()
+                    .icon(gpui_kit::assets::IconName::ArchiveRestore)
+                    .label("Pop")
+                    .disabled(busy || stash_count == 0)
+                    .tooltip("Pop the latest stash")
+                    .on_click(cx.listener(|this, _, _, cx| this.pop_stash(cx))),
+            )
+            .into_any_element()
+    }
+
+    fn render_profile_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let services = AppServices::global(cx);
+        let active = services.active_profile().clone();
+        let profiles: Vec<(SharedString, SharedString)> = services
+            .profiles
+            .profiles
+            .iter()
+            .map(|profile| {
+                let label = match &profile.github {
+                    Some(account) => format!("{} (@{})", profile.name, account.login),
+                    None => profile.name.clone(),
+                };
+                (profile.id.clone().into(), label.into())
+            })
+            .collect();
+        let focus = self.focus_handle.clone();
+        let active_id = active.id.clone();
+        let signed_in = active.github.is_some();
+        Button::new("profile-switcher")
+            .ghost()
+            .small()
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .child(github::profile_avatar(&active, px(16.), cx))
+                    .child(active.name.clone()),
+            )
+            .dropdown_caret(true)
+            .tooltip_with_action("Switch profile", &crate::SwitchProfile, Some("Workspace"))
+            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, _| {
+                let mut menu = menu.action_context(focus.clone());
+                for (id, name) in &profiles {
+                    menu = menu.menu_with_check(
+                        name.clone(),
+                        id.as_ref() == active_id,
+                        Box::new(crate::SwitchToProfile { id: id.clone() }),
+                    );
+                }
+                menu = menu.separator();
+                if !signed_in {
+                    menu = menu.menu("Sign In to GitHub…", Box::new(crate::SignInToGitHub));
+                }
+                menu.menu("Manage Profiles…", Box::new(crate::ManageProfiles))
+            })
+    }
+
+    /// Actions confirmed in the palette are dispatched from the workspace's
+    /// focus, because the palette lives in the dialog layer outside it.
+    fn open_command_palette(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::assets::IconName;
+        let mut entries: Vec<(SharedString, IconName, Box<dyn gpui_kit::Action>, bool)> = vec![
+            (
+                "Open Repository…".into(),
+                IconName::FolderOpen,
+                Box::new(OpenRepository),
+                false,
+            ),
+            (
+                "Clone Repository…".into(),
+                IconName::CloudDownload,
+                Box::new(CloneRepository),
+                false,
+            ),
+            (
+                "New Repository…".into(),
+                IconName::FolderGit2,
+                Box::new(InitRepository),
+                false,
+            ),
+            (
+                "Fetch".into(),
+                IconName::CloudDownload,
+                Box::new(crate::Fetch),
+                false,
+            ),
+            (
+                "Pull".into(),
+                IconName::ArrowDownToLine,
+                Box::new(crate::Pull),
+                false,
+            ),
+            (
+                "Push".into(),
+                IconName::ArrowUpFromLine,
+                Box::new(crate::Push),
+                false,
+            ),
+            (
+                "New Branch…".into(),
+                IconName::GitBranchPlus,
+                Box::new(crate::NewBranch),
+                false,
+            ),
+            (
+                "Stash Changes…".into(),
+                IconName::Archive,
+                Box::new(crate::StashChanges),
+                false,
+            ),
+            (
+                "Pop Stash".into(),
+                IconName::ArchiveRestore,
+                Box::new(crate::PopStash),
+                false,
+            ),
+            (
+                "Create Tag…".into(),
+                IconName::Tag,
+                Box::new(crate::CreateTagAt {
+                    oid: SharedString::default(),
+                }),
+                false,
+            ),
+            (
+                "Undo Last Commit".into(),
+                IconName::Undo2,
+                Box::new(crate::UndoLastCommit),
+                false,
+            ),
+            (
+                "Repository Settings…".into(),
+                IconName::Settings2,
+                Box::new(crate::RepositorySettings),
+                false,
+            ),
+            (
+                "Refresh".into(),
+                IconName::RefreshCw,
+                Box::new(crate::Refresh),
+                false,
+            ),
+            (
+                "Settings…".into(),
+                IconName::Settings,
+                Box::new(OpenSettings),
+                false,
+            ),
+            (
+                "Toggle Sidebar".into(),
+                IconName::PanelLeft,
+                Box::new(ToggleSidebar),
+                false,
+            ),
+        ];
+        let services = AppServices::global(cx);
+        let active_id = services.active_profile().id.clone();
+        if self.project.is_some() {
+            entries.push((
+                "Create Pull Request…".into(),
+                IconName::GitPullRequestArrow,
+                Box::new(crate::CreatePullRequest {
+                    branch: SharedString::default(),
+                }),
+                false,
+            ));
+        }
+        if services.active_profile().github.is_none() {
+            entries.push((
+                "Sign In to GitHub…".into(),
+                IconName::Github,
+                Box::new(crate::SignInToGitHub),
+                false,
+            ));
+        }
+        for profile in &services.profiles.profiles {
+            entries.push((
+                format!("Profile: {}", profile.name).into(),
+                IconName::UserRound,
+                Box::new(crate::SwitchToProfile {
+                    id: profile.id.clone().into(),
+                }),
+                profile.id == active_id,
+            ));
+        }
+        let current = self
+            .repository()
+            .map(|repository| repository.read(cx).location().workdir.clone());
+        for recent in services.state.recent_for(&active_id) {
+            if !recent.path.exists() {
+                continue;
+            }
+            entries.push((
+                format!(
+                    "Repository: {} — {}",
+                    repository_name(&recent.path),
+                    workdir_label(&recent.path)
+                )
+                .into(),
+                IconName::FolderGit2,
+                Box::new(crate::OpenRecentRepository {
+                    path: recent.path.to_string_lossy().into_owned().into(),
+                }),
+                current.as_ref() == Some(&recent.path),
+            ));
+        }
+        let entries = Rc::new(entries);
+        let state = cx.new(|cx| CommandState::new(window, cx));
+        if !query.is_empty() {
+            state.update(cx, |state, cx| state.set_query(query, window, cx));
+        }
+        let focus = self.focus_handle.clone();
+        let focused = Rc::new(std::cell::Cell::new(false));
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if !focused.replace(true) {
+                state.update(cx, |state, cx| state.focus(window, cx));
+            }
+            let items = entries.iter().map(|(label, icon, action, checked)| {
+                let label = label.clone();
+                let icon = *icon;
+                let checked = *checked;
+                let binding_action = action.boxed_clone();
+                CommandItem::new()
+                    .label(label.clone())
+                    .child(move |window, cx| {
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                Icon::new(icon)
+                                    .small()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(Label::new(label.clone()).flex_1().min_w_0().truncate())
+                            .when(checked, |this| {
+                                this.child(Icon::new(IconName::Check).small())
+                            })
+                            .children(Kbd::binding_for_action(
+                                &*binding_action,
+                                Some("Workspace"),
+                                window,
+                            ))
+                    })
+            });
+            let entries = entries.clone();
+            let focus = focus.clone();
+            dialog.w(px(560.)).child(
+                PaletteCommand::new(&state)
+                    .bordered(false)
+                    .placeholder("Type a command or profile name")
+                    .max_h(px(420.))
+                    .items(items)
+                    .on_confirm(move |index, window, cx| {
+                        window.close_dialog(cx);
+                        if let Some((_, _, action, _)) = entries.get(index.row) {
+                            focus.dispatch_action(&**action, window, cx);
+                        }
+                    }),
+            )
+        });
+    }
+
+    pub fn choose_branch(
+        &mut self,
+        choice: BranchChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match choice {
+            BranchChoice::NewBranch => self.open_new_branch(None, None, window, cx),
+            BranchChoice::Local { name, is_head } => {
+                if !is_head {
+                    self.run(Operation::Switch(SwitchTarget::Local(name.to_string())), cx);
+                }
+            }
+            BranchChoice::Remote { remote, branch } => {
+                self.checkout_remote(remote.to_string(), branch.to_string(), cx)
+            }
+        }
+    }
+
+    fn run(&self, operation: Operation, cx: &mut Context<Self>) {
+        if let Some(repository) = self.repository() {
+            repository.update(cx, |repository, cx| repository.run(operation, cx));
+        }
+    }
+
+    fn fetch(&mut self, cx: &mut Context<Self>) {
+        self.run(Operation::Fetch, cx);
+    }
+
+    fn pull(&mut self, mode: Option<PullMode>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(mode) = mode {
+            AppServices::update_settings(cx, |settings| settings.pull_mode = mode);
+        }
+        let Some(snapshot) = self
+            .repository()
+            .and_then(|repository| repository.read(cx).snapshot().cloned())
+        else {
+            return;
+        };
+        let HeadState::Branch { name, .. } = &snapshot.head else {
+            return;
+        };
+        if snapshot.head_upstream().is_none() {
+            window.push_notification(
+                Notification::error(format!("{name} has no upstream branch.")).title("Pull"),
+                cx,
+            );
+            return;
+        }
+        let strategy = match AppServices::global(cx).settings.pull_mode {
+            PullMode::FastForwardIfPossible => PullStrategy::FastForwardIfPossible,
+            PullMode::FastForwardOnly => PullStrategy::FastForwardOnly,
+            PullMode::Rebase => PullStrategy::Rebase,
+        };
+        self.run(Operation::Pull(strategy), cx);
+    }
+
+    /// Pushes `branch` (HEAD's branch when `None`) to its upstream, or
+    /// publishes it when it has none.
+    fn push(&mut self, branch: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repository) = self.repository().cloned() else {
+            return;
+        };
+        let Some(snapshot) = repository.read(cx).snapshot().cloned() else {
+            return;
+        };
+        let name = match (branch, &snapshot.head) {
+            (Some(name), _) => name,
+            (None, HeadState::Branch { name, .. }) => name.clone(),
+            (None, HeadState::Unborn { .. }) => {
+                window.push_notification(
+                    Notification::error("Commit something before pushing.").title("Push"),
+                    cx,
+                );
+                return;
+            }
+            (None, HeadState::Detached { .. }) => {
+                window.push_notification(
+                    Notification::error("Check out a branch to push it.").title("Push"),
+                    cx,
+                );
+                return;
+            }
+        };
+        let upstream = snapshot
+            .local_branch(&name)
+            .and_then(|branch| branch.upstream.clone());
+        if let Some(upstream) = upstream {
+            self.run(
+                Operation::Push {
+                    remote: upstream.remote,
+                    local_branch: name,
+                    remote_branch: upstream.branch,
+                    set_upstream: false,
+                },
+                cx,
+            );
+            return;
+        }
+        match snapshot.remotes.as_slice() {
+            [] => window.push_notification(
+                Notification::error("No remote configured. Add one in Repository Settings.")
+                    .title("Push"),
+                cx,
+            ),
+            [remote] => self.run(
+                Operation::Push {
+                    remote: remote.name.clone(),
+                    local_branch: name.clone(),
+                    remote_branch: name,
+                    set_upstream: true,
+                },
+                cx,
+            ),
+            remotes => {
+                let names = remotes
+                    .iter()
+                    .map(|remote| SharedString::from(remote.name.clone()))
+                    .collect();
+                dialogs::choose_push_remote(repository, name, names, window, cx);
+            }
+        }
+    }
+
+    pub fn start_clone(
+        &mut self,
+        url: String,
+        parent: PathBuf,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cloning.is_some() {
+            window.push_notification(
+                Notification::warning("Wait for the current clone to finish"),
+                cx,
+            );
+            return;
+        }
+        let services = AppServices::global(cx);
+        let Some(git) = services.git.clone() else {
+            let message = services
+                .git_error
+                .clone()
+                .unwrap_or_else(|| "Git isn't available yet.".to_string());
+            window.push_notification(Notification::error(message).title("Clone failed"), cx);
+            return;
+        };
+        let profile = services.active_profile().clone();
+        let secrets = services.secrets.clone();
+        let askpass = services.askpass.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let label: SharedString = format!("Cloning {name}").into();
+        self.cloning = Some(CloneState {
+            label: label.clone(),
+            progress: None,
+            cancel: cancel.clone(),
+        });
+        let (progress_sender, progress_receiver) = smol::channel::unbounded::<Progress>();
+        let task = cx.background_spawn(async move {
+            let (context, session) =
+                profile::exec_context(&profile, Some(&url), &*secrets, askpass.as_ref(), true)
+                    .map_err(|error| GitError::Invalid(error.to_string()))?;
+            let mut on_progress = move |progress: Progress| {
+                if progress_sender.try_send(progress).is_err() {
+                    tracing::trace!("progress receiver closed");
+                }
+            };
+            let destination = ryft_git::clone_repository(
+                &git,
+                &parent,
+                &url,
+                &name,
+                &context,
+                RunOptions {
+                    stdin: None,
+                    on_progress: Some(&mut on_progress),
+                    cancel: Some(cancel),
+                },
+            )?;
+            let pending_tokens = session
+                .map(|session| session.take_pending_tokens())
+                .unwrap_or_default();
+            Ok::<_, GitError>((destination, pending_tokens))
+        });
+        self._clone_task = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(progress) = progress_receiver.recv().await {
+                let updated = this.update(cx, |this, cx| {
+                    if let Some(cloning) = &mut this.cloning {
+                        cloning.progress = Some(progress);
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    return;
+                }
+            }
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| {
+                this.cloning = None;
+                cx.notify();
+                match result {
+                    Ok((destination, pending_tokens)) => {
+                        if !pending_tokens.is_empty() {
+                            save_pending_tokens(pending_tokens, cx);
+                        }
+                        this.open_path(destination, window, cx);
+                    }
+                    Err(error) if error.command_kind() == Some(CommandErrorKind::Cancelled) => {}
+                    Err(error) => {
+                        let (summary, details) = match &error {
+                            GitError::Command(command) => {
+                                (command.to_string(), command.stderr.clone())
+                            }
+                            other => (other.to_string(), other.to_string()),
+                        };
+                        let error = OperationError {
+                            kind: error.command_kind(),
+                            summary,
+                            details,
+                            remote: None,
+                            is_network: true,
+                        };
+                        push_failure("Clone failed".into(), &error, window, cx);
+                    }
+                }
+            })
+            .log_err();
+        });
+        cx.notify();
+    }
+
+    fn open_stash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(repository) = self.repository().cloned() {
+            dialogs::open_stash(repository, window, cx);
+        }
+    }
+
+    fn pop_stash(&mut self, cx: &mut Context<Self>) {
+        let has_stash = self.repository().is_some_and(|repository| {
+            repository
+                .read(cx)
+                .snapshot()
+                .is_some_and(|snapshot| !snapshot.stashes.is_empty())
+        });
+        if has_stash {
+            self.run(Operation::StashPop(0), cx);
+        }
+    }
+
+    fn stash_at(
+        &mut self,
+        index: usize,
+        kind: crate::StashActionKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match kind {
+            crate::StashActionKind::Apply => self.run(Operation::StashApply(index), cx),
+            crate::StashActionKind::Pop => self.run(Operation::StashPop(index), cx),
+            crate::StashActionKind::Drop => {
+                if let Some(repository) = self.repository().cloned() {
+                    dialogs::confirm_drop_stash(repository, index, window, cx);
+                }
+            }
+        }
+    }
+
+    fn head_name(&self, cx: &App) -> SharedString {
+        self.repository()
+            .and_then(|repository| repository.read(cx).snapshot())
+            .and_then(|snapshot| snapshot.head_branch().map(str::to_string))
+            .unwrap_or_else(|| "HEAD".to_string())
+            .into()
+    }
+
+    fn confirm_run(
+        &self,
+        confirmation: dialogs::Confirmation,
+        operation: Operation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(repository) = self.repository().cloned() {
+            dialogs::confirm_operation(repository, confirmation, operation, window, cx);
+        }
+    }
+
+    fn merge_branch(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let head = self.head_name(cx);
+        self.confirm_run(
+            dialogs::Confirmation::new(format!("Merge {name} into {head}?"), "Merge"),
+            Operation::Merge { reference: name },
+            window,
+            cx,
+        );
+    }
+
+    fn rebase_onto(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let head = self.head_name(cx);
+        self.confirm_run(
+            dialogs::Confirmation::new(format!("Rebase {head} onto {name}?"), "Rebase")
+                .description("Your commits are replayed on top of the other branch."),
+            Operation::Rebase { onto: name },
+            window,
+            cx,
+        );
+    }
+
+    fn commit_label(&self, oid: Oid, cx: &App) -> String {
+        let summary = self
+            .repository()
+            .and_then(|repository| {
+                repository
+                    .read(cx)
+                    .history()
+                    .commits
+                    .iter()
+                    .find(|commit| commit.oid == oid)
+                    .map(|commit| commit.summary.clone())
+            })
+            .unwrap_or_default();
+        format!("{} {summary}", short_sha(oid))
+            .trim_end()
+            .to_string()
+    }
+
+    /// Cherry-picks or reverts `oid` after confirmation; merge commits use
+    /// their first parent as the mainline.
+    fn pick_or_revert(
+        &mut self,
+        oid: &str,
+        revert: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repository) = self.repository().cloned() else {
+            return;
+        };
+        let oid = match Oid::from_str(oid) {
+            Ok(oid) => oid,
+            Err(error) => {
+                window.push_notification(Notification::error(error.to_string()), cx);
+                return;
+            }
+        };
+        let label = self.commit_label(oid, cx);
+        let head = self.head_name(cx);
+        let workdir = repository.read(cx).workdir().to_path_buf();
+        let parents = cx.background_spawn(async move { ryft_git::parent_count(&workdir, oid) });
+        cx.spawn_in(window, async move |this, cx| {
+            let parents = parents.await;
+            this.update_in(cx, |this, window, cx| {
+                let mainline = match parents {
+                    Ok(count) => count > 1,
+                    Err(error) => {
+                        window.push_notification(Notification::error(error.to_string()), cx);
+                        return;
+                    }
+                };
+                let (confirmation, operation) = if revert {
+                    (
+                        dialogs::Confirmation::new(format!("Revert {label}?"), "Revert")
+                            .description(format!("A new commit on {head} undoes its changes.")),
+                        Operation::Revert { oid, mainline },
+                    )
+                } else {
+                    (
+                        dialogs::Confirmation::new(
+                            format!("Cherry-pick {label} onto {head}?"),
+                            "Cherry-pick",
+                        ),
+                        Operation::CherryPick { oid, mainline },
+                    )
+                };
+                this.confirm_run(confirmation, operation, window, cx);
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    fn interactive_rebase_from(&mut self, oid: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repository) = self.repository().cloned() else {
+            return;
+        };
+        let Ok(base) = Oid::from_str(oid) else {
+            return;
+        };
+        let workdir = repository.read(cx).workdir().to_path_buf();
+        let range = cx.background_spawn(async move { ryft_git::load_rebase_range(&workdir, base) });
+        cx.spawn_in(window, async move |_, cx| {
+            let range = range.await;
+            cx.update(|window, cx| {
+                let message = match range {
+                    Ok(Some(commits)) if commits.iter().all(|commit| commit.parent_count <= 1) => {
+                        rebase_editor::open_rebase_editor(repository, base, commits, window, cx);
+                        return;
+                    }
+                    Ok(Some(_)) => {
+                        "Interactive rebase across merge commits isn't supported".to_string()
+                    }
+                    Ok(None) => "Choose a commit of the current branch below HEAD.".to_string(),
+                    Err(error) => error.to_string(),
+                };
+                window.push_notification(
+                    Notification::warning(message).title("Interactive rebase"),
+                    cx,
+                );
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    fn prompt_init(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Create Repository".into()),
+        });
+        let services = AppServices::global(cx);
+        let git = services.git.clone();
+        let default_branch = services.settings.default_branch_name.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let result = match git {
+                Some(git) => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            if !path.join(".git").exists() {
+                                ryft_git::init_repository(&git, &path, &default_branch)?;
+                            }
+                            Ok::<_, GitError>(path)
+                        })
+                        .await
+                }
+                None => Err(GitError::Invalid("Git isn't available yet.".to_string())),
+            };
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(path) => this.open_path(path, window, cx),
+                Err(error) => window.push_notification(
+                    Notification::error(error.to_string()).title("Couldn't create repository"),
+                    cx,
+                ),
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    /// Switches to the local branch of the same name when one exists;
+    /// otherwise creates a tracking branch.
+    fn checkout_remote(&self, remote: String, branch: String, cx: &mut Context<Self>) {
+        let has_local = self.repository().is_some_and(|repository| {
+            repository
+                .read(cx)
+                .snapshot()
+                .is_some_and(|snapshot| snapshot.local_branch(&branch).is_some())
+        });
+        let target = if has_local {
+            SwitchTarget::Local(branch)
+        } else {
+            SwitchTarget::Remote { remote, branch }
+        };
+        self.run(Operation::Switch(target), cx);
+    }
+
+    fn open_new_branch(
+        &mut self,
+        start: Option<BranchStart>,
+        initial_name: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repository) = self.repository().cloned() else {
+            return;
+        };
+        let start = start.or_else(|| self.selected_commit_start(cx));
+        dialogs::open_new_branch(repository, start, initial_name, window, cx);
+    }
+
+    fn selected_commit_start(&self, cx: &App) -> Option<BranchStart> {
+        let Some(Selection::Commit(oid)) = self.repository()?.read(cx).selection() else {
+            return None;
+        };
+        Some(BranchStart {
+            reference: oid.to_string(),
+            label: self.commit_label(oid, cx).into(),
+        })
+    }
+
+    /// The remote tags and similar refs go to: HEAD's upstream remote, else
+    /// `origin`, else the only or first remote.
+    fn default_remote(&self, cx: &App) -> Option<String> {
+        let snapshot = self.repository()?.read(cx).snapshot()?;
+        snapshot
+            .head_upstream()
+            .map(|upstream| upstream.remote.clone())
+            .or_else(|| {
+                snapshot
+                    .remotes
+                    .iter()
+                    .find(|remote| remote.name == "origin")
+                    .or_else(|| snapshot.remotes.first())
+                    .map(|remote| remote.name.clone())
+            })
+    }
+
+    fn create_tag_at(&mut self, oid: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repository) = self.repository().cloned() else {
+            return;
+        };
+        let start = match Oid::from_str(oid) {
+            Ok(oid) => Some(BranchStart {
+                reference: oid.to_string(),
+                label: self.commit_label(oid, cx).into(),
+            }),
+            Err(_) => self.selected_commit_start(cx),
+        }
+        .unwrap_or(BranchStart {
+            reference: "HEAD".to_string(),
+            label: "HEAD".into(),
+        });
+        let remote = self.default_remote(cx);
+        dialogs::open_create_tag(repository, start, remote, window, cx);
+    }
+
+    fn reset_to(
+        &mut self,
+        oid: &str,
+        mode: ResetMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(oid) = Oid::from_str(oid) else {
+            return;
+        };
+        let head = self.head_name(cx);
+        let label = self.commit_label(oid, cx);
+        let (description, confirmation) = match mode {
+            ResetMode::Soft => (
+                "Commits after it are undone; their changes stay staged.",
+                dialogs::Confirmation::new(format!("Soft reset {head} to {label}?"), "Reset"),
+            ),
+            ResetMode::Mixed => (
+                "Commits after it are undone; their changes stay in the working tree, unstaged.",
+                dialogs::Confirmation::new(format!("Mixed reset {head} to {label}?"), "Reset"),
+            ),
+            ResetMode::Hard => (
+                "Commits after it and all uncommitted changes are discarded. This can't be undone from Ryft.",
+                dialogs::Confirmation::new(format!("Hard reset {head} to {label}?"), "Reset")
+                    .danger(),
+            ),
+        };
+        self.confirm_run(
+            confirmation.description(description),
+            Operation::Reset {
+                target: oid.to_string(),
+                mode,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn undo_last_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repository) = self.repository() else {
+            return;
+        };
+        let repository = repository.read(cx);
+        let Some(snapshot) = repository.snapshot().cloned() else {
+            return;
+        };
+        let Some(head) = snapshot.head_oid() else {
+            window.push_notification(Notification::warning("There's no commit to undo."), cx);
+            return;
+        };
+        let history = repository.history();
+        let has_parent = history.topology.as_ref().is_some_and(|topology| {
+            topology
+                .row_by_oid
+                .get(&head)
+                .and_then(|row| topology.parents.get(*row as usize))
+                .is_some_and(|parents| !parents.is_empty())
+        });
+        if !has_parent {
+            window.push_notification(
+                Notification::warning("The first commit of a branch can't be undone."),
+                cx,
+            );
+            return;
+        }
+        let label = self.commit_label(head, cx);
+        let mut description =
+            "The commit is removed from the branch; its changes stay staged.".to_string();
+        if snapshot.head_is_published {
+            description
+                .push_str(" It is already pushed, so publishing the result needs a force push.");
+        }
+        self.confirm_run(
+            dialogs::Confirmation::new(format!("Undo commit {label}?"), "Undo Commit")
+                .description(description),
+            Operation::Reset {
+                target: "HEAD~1".to_string(),
+                mode: ResetMode::Soft,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn push_tag(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(remote) = self.default_remote(cx) else {
+            window.push_notification(
+                Notification::warning("No remote configured. Add one in Repository Settings."),
+                cx,
+            );
+            return;
+        };
+        self.run(Operation::PushTag { remote, name }, cx);
+    }
+
+    fn delete_tag(
+        &mut self,
+        name: String,
+        remote: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !remote {
+            self.confirm_run(
+                dialogs::Confirmation::new(format!("Delete tag {name}?"), "Delete").danger(),
+                Operation::DeleteTag { name },
+                window,
+                cx,
+            );
+            return;
+        }
+        let Some(remote) = self.default_remote(cx) else {
+            return;
+        };
+        self.confirm_run(
+            dialogs::Confirmation::new(format!("Delete tag {name} from {remote}?"), "Delete")
+                .danger(),
+            Operation::DeleteRemoteTag { remote, name },
+            window,
+            cx,
+        );
+    }
+
+    fn render_branch_button(&self, project: &OpenProject, cx: &mut Context<Self>) -> AnyElement {
+        let snapshot = project.repository.read(cx).snapshot().cloned();
+        let (label, detached): (SharedString, bool) =
+            match snapshot.as_ref().map(|snapshot| &snapshot.head) {
+                Some(HeadState::Branch { name, .. }) | Some(HeadState::Unborn { name }) => {
+                    (name.clone().into(), false)
+                }
+                Some(HeadState::Detached { oid }) => {
+                    (format!("Detached at {}", short_sha(*oid)).into(), true)
+                }
+                None => ("…".into(), false),
+            };
+        let picker = project.branch_picker.clone();
+        let focus_picker = picker.clone();
+        Popover::new("branch-switcher")
+            .anchor(gpui_kit::Anchor::TopLeft)
+            .trigger(
+                Button::new("branch-button")
+                    .ghost()
+                    .small()
+                    .icon(gpui_kit::assets::IconName::GitBranch)
+                    .label(label)
+                    .dropdown_caret(true)
+                    .when(detached, |button| button.text_color(cx.theme().warning)),
+            )
+            .on_open_change(move |open, window, cx| {
+                if *open {
+                    focus_picker.update(cx, |picker, cx| picker.focus(window, cx));
+                }
+            })
+            .content(move |_, _, cx| {
+                let popover = cx.entity().downgrade();
+                picker.update(cx, |picker, _| {
+                    picker.delegate_mut().popover = Some(popover)
+                });
+                List::new(&picker).w(px(320.)).max_h(px(420.))
+            })
+            .into_any_element()
+    }
+
+    fn render_repository_switcher(
+        &self,
+        title: SharedString,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let switcher = self.repository_switcher.clone();
+        let open_switcher = switcher.clone();
+        let current = self
+            .repository()
+            .map(|repository| repository.read(cx).location().workdir.clone());
+        Popover::new("repository-switcher")
+            .anchor(gpui_kit::Anchor::TopLeft)
+            .trigger(
+                Button::new("repository-button")
+                    .ghost()
+                    .small()
+                    .icon(gpui_kit::assets::IconName::FolderGit2)
+                    .child(div().font_semibold().child(title))
+                    .dropdown_caret(true)
+                    .tooltip_with_action(
+                        "Switch repository",
+                        &crate::SwitchRepository,
+                        Some("Workspace"),
+                    ),
+            )
+            .on_open_change(move |open, window, cx| {
+                if *open {
+                    let services = AppServices::global(cx);
+                    let recents = services
+                        .state
+                        .recent_for(&services.active_profile().id)
+                        .to_vec();
+                    open_switcher.update(cx, |switcher, cx| {
+                        switcher
+                            .delegate_mut()
+                            .set_recents(&recents, current.as_deref());
+                        cx.notify();
+                        switcher.focus(window, cx);
+                    });
+                }
+            })
+            .content(move |_, _, cx| {
+                let popover = cx.entity().downgrade();
+                switcher.update(cx, |switcher, _| {
+                    switcher.delegate_mut().popover = Some(popover)
+                });
+                List::new(&switcher).w(px(420.)).max_h(px(460.))
+            })
+    }
+
+    pub fn choose_repository(
+        &mut self,
+        choice: RepositoryChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match choice {
+            RepositoryChoice::Recent { path, current, .. } => {
+                if !current {
+                    self.open_path(path, window, cx);
+                }
+            }
+            RepositoryChoice::Open => self.prompt_open(window, cx),
+            RepositoryChoice::Clone => dialogs::open_clone(cx.entity().downgrade(), window, cx),
+            RepositoryChoice::Init => self.prompt_init(window, cx),
+        }
+    }
+
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = &self.project {
+            let input = project.graph.read(cx).search_input().clone();
+            input.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let operation = self.render_operation(cx);
+        let services = AppServices::global(cx);
+        let profile = services.active_profile();
+        let profile_avatar = github::profile_avatar(profile, px(12.), cx);
+        let identity: SharedString = if profile.has_identity() {
+            format!("{} <{}>", profile.author_name, profile.author_email).into()
+        } else {
+            "No identity set".into()
+        };
+        let git_error = services.git_error.clone();
+        let repository = self.repository().map(|repository| repository.read(cx));
+        let workdir = repository.map(|repository| repository.location().workdir.clone());
+        let snapshot = repository.and_then(|repository| repository.snapshot().cloned());
+        let mismatch = snapshot
+            .as_ref()
+            .is_some_and(|snapshot| profile::identity_mismatch(snapshot, profile));
+        let sequence: Option<SharedString> = snapshot.as_ref().and_then(|snapshot| match &snapshot
+            .state
+        {
+            SequenceState::Clean => None,
+            SequenceState::Merge => Some("MERGING".into()),
+            SequenceState::Rebase => Some("REBASING".into()),
+            SequenceState::CherryPick => Some("CHERRY-PICKING".into()),
+            SequenceState::Revert => Some("REVERTING".into()),
+            SequenceState::Other(state) => Some(state.to_uppercase().into()),
+        });
+        StatusBar::new()
+            .left(
+                h_flex()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .when_some(workdir, |this, workdir| {
+                        this.child(
+                            div()
+                                .id("status-workdir")
+                                .cursor_pointer()
+                                .child(workdir_label(&workdir))
+                                .on_click(move |_, _, cx| cx.reveal_path(&workdir)),
+                        )
+                    })
+                    .when_some(sequence, |this, sequence| {
+                        this.child(
+                            div()
+                                .id("status-sequence")
+                                .px_1p5()
+                                .rounded(cx.theme().radius)
+                                .bg(cx.theme().warning.opacity(0.15))
+                                .text_color(cx.theme().warning)
+                                .font_semibold()
+                                .child(sequence),
+                        )
+                    })
+                    .when_some(git_error, |this, error| {
+                        this.child(div().text_color(cx.theme().danger).child(error))
+                    }),
+            )
+            .left(operation)
+            .right(
+                h_flex()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .when(mismatch, |this| {
+                        this.child(
+                            div()
+                                .id("status-identity-warning")
+                                .child(
+                                    Icon::new(gpui_kit::assets::IconName::TriangleAlert)
+                                        .xsmall()
+                                        .text_color(cx.theme().warning),
+                                )
+                                .tooltip(|window, cx| {
+                                    Tooltip::new(
+                                        "This repository commits under a different identity outside Ryft",
+                                    )
+                                    .build(window, cx)
+                                }),
+                        )
+                    })
+                    .child(profile_avatar)
+                    .child(identity),
+            )
+    }
+
+    fn render_operation(&self, cx: &mut Context<Self>) -> AnyElement {
+        let repository = self.repository().map(|repository| repository.read(cx));
+        let operation = match &self.cloning {
+            Some(cloning) => Some((
+                cloning.label.clone(),
+                cloning.progress.clone(),
+                true,
+                cloning.cancel.clone(),
+            )),
+            None => repository.and_then(|repository| {
+                repository.operation().map(|operation| {
+                    (
+                        operation.label.clone(),
+                        operation.progress.clone(),
+                        operation.is_network,
+                        operation.cancel.clone(),
+                    )
+                })
+            }),
+        };
+        let background_error =
+            repository.and_then(|repository| repository.background_error().cloned());
+        h_flex()
+            .gap_2()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .when_some(operation, |this, (label, progress, is_network, cancel)| {
+                let phase = progress
+                    .as_ref()
+                    .map(|progress| progress.phase.clone())
+                    .filter(|phase| !phase.is_empty());
+                let percent = progress.as_ref().and_then(|progress| progress.percent);
+                this.child(Spinner::new().xsmall())
+                    .child(label)
+                    .when_some(phase, |this, phase| {
+                        this.child(div().truncate().child(phase))
+                    })
+                    .child(
+                        ProgressBar::new("operation-progress")
+                            .w(px(80.))
+                            .when_some(percent, |bar, percent| bar.value(f32::from(percent)))
+                            .when(percent.is_none(), |bar| bar.loading(true)),
+                    )
+                    .when(is_network, |this| {
+                        this.child(
+                            Button::new("operation-cancel")
+                                .ghost()
+                                .xsmall()
+                                .label("Cancel")
+                                .on_click(move |_, _, _| cancel.store(true, Ordering::Relaxed)),
+                        )
+                    })
+            })
+            .when_some(background_error, |this, error| {
+                this.child(div().text_color(cx.theme().warning).child(error))
+            })
+            .into_any_element()
+    }
+
+    fn render_welcome(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let services = AppServices::global(cx);
+        let profile = services.active_profile().clone();
+        let recents = services.state.recent_for(&profile.id).to_vec();
+        let signed_in = profile.github.is_some();
+        let greeting: SharedString = match profile.author_name.split_whitespace().next() {
+            Some(name) => format!("Good to see you, {name}").into(),
+            None => "Welcome to Ryft".into(),
+        };
+        let theme = cx.theme();
+        let (muted, border, radius, hover) = (
+            theme.muted_foreground,
+            theme.border,
+            theme.radius_lg,
+            theme.list_hover,
+        );
+        let tile = |id: &'static str,
+                    icon: gpui_kit::assets::IconName,
+                    color: u8,
+                    title: &'static str,
+                    description: &'static str,
+                    action: Box<dyn gpui_kit::Action>| {
+            let key = Kbd::binding_for_action(action.as_ref(), Some("Workspace"), window);
+            ui::action_tile(
+                id,
+                (icon, color),
+                title,
+                description.into(),
+                key,
+                move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx),
+                cx,
+            )
+        };
+        let tiles = h_flex()
+            .gap_3()
+            .items_stretch()
+            .child(tile(
+                "welcome-open",
+                gpui_kit::assets::IconName::FolderOpen,
+                4,
+                "Open",
+                "A folder that's already a Git repository",
+                Box::new(OpenRepository),
+            ))
+            .child(tile(
+                "welcome-clone",
+                gpui_kit::assets::IconName::CloudDownload,
+                1,
+                "Clone",
+                "From GitHub or any URL",
+                Box::new(CloneRepository),
+            ))
+            .child(tile(
+                "welcome-init",
+                gpui_kit::assets::IconName::FolderPlus,
+                0,
+                "New",
+                "Start a fresh repository",
+                Box::new(InitRepository),
+            ));
+        let content = v_flex()
+            .w(px(760.))
+            .gap_8()
+            .child(
+                h_flex()
+                    .gap_4()
+                    .child(if self.cloning.is_some() {
+                        brand::loading_mark("welcome-cloning-mark", px(72.)).into_any_element()
+                    } else {
+                        brand::animated_mark("welcome-mark", px(72.)).into_any_element()
+                    })
+                    .child(
+                        v_flex()
+                            .items_start()
+                            .gap_1p5()
+                            .child(div().text_2xl().font_semibold().child(greeting))
+                            .child(profile_chip(&profile, cx)),
+                    ),
+            )
+            .child(tiles)
+            .when(!signed_in, |this| {
+                this.child(
+                    h_flex()
+                        .id("welcome-github")
+                        .gap_3()
+                        .p_4()
+                        .rounded(radius)
+                        .border_1()
+                        .border_color(border)
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hover))
+                        .child(ui::icon_tile(
+                            gpui_kit::assets::IconName::Github,
+                            4,
+                            px(32.),
+                            cx,
+                        ))
+                        .child(div().flex_1().text_sm().child(
+                            "Connect GitHub to see pull requests, Actions and your repositories",
+                        ))
+                        .child(
+                            div()
+                                .px_3()
+                                .py_1()
+                                .rounded(cx.theme().radius)
+                                .border_1()
+                                .border_color(border)
+                                .text_sm()
+                                .font_medium()
+                                .child("Sign In…"),
+                        )
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(crate::SignInToGitHub), cx)
+                        })
+                        .test_support(),
+                )
+            })
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .pb_1()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(muted)
+                            .child("RECENT REPOSITORIES"),
+                    )
+                    .when(recents.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .py_2()
+                                .text_sm()
+                                .text_color(muted)
+                                .child("No recent repositories"),
+                        )
+                    })
+                    .children(recents.into_iter().map(|recent| {
+                        let exists = recent.path.exists();
+                        let name = recent
+                            .path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| recent.path.display().to_string());
+                        let key = recent.path.display().to_string();
+                        let open_path = recent.path.clone();
+                        let remove_path = recent.path.clone();
+                        ListItem::new(keyed_id("recent-repository", key.clone()))
+                            .disabled(!exists)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_3()
+                                    .py_0p5()
+                                    .when(!exists, |this| this.text_color(muted))
+                                    .child(Avatar::new().name(name.clone()).small())
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .truncate()
+                                                    .child(name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .truncate()
+                                                    .child(workdir_label(&recent.path)),
+                                            ),
+                                    )
+                                    .when(!exists, |this| {
+                                        this.child(
+                                            Button::new(keyed_id("remove-recent", key))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Remove")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.remove_recent(remove_path.clone(), cx)
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(relative_date(recent.last_opened)),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if exists {
+                                    this.open_path(open_path.clone(), window, cx);
+                                }
+                            }))
+                    })),
+            );
+        div().id("welcome").size_full().overflow_y_scroll().child(
+            v_flex()
+                .min_h_full()
+                .items_center()
+                .justify_center()
+                .py_10()
+                .child(content),
+        )
+    }
+
+    fn render_project(&self, project: &OpenProject, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = &AppServices::global(cx).state;
+        let sidebar_width = state.sidebar_width.unwrap_or(DEFAULT_SIDEBAR_WIDTH);
+        let detail_width = state.detail_width.unwrap_or(DEFAULT_DETAIL_WIDTH);
+        h_resizable("workspace-panes")
+            .with_state(&self.split)
+            .child(
+                resizable_panel()
+                    .visible(self.sidebar_visible)
+                    .size(px(sidebar_width))
+                    .size_range(px(200.)..px(440.))
+                    .child(project.sidebar.clone()),
+            )
+            .child(resizable_panel().size_range(px(480.)..px(10_000.)).child(
+                if project.github.read(cx).log().is_some() {
+                    project.log_view.clone().into_any_element()
+                } else if project.repository.read(cx).open_file().is_some() {
+                    project.diff.clone().into_any_element()
+                } else if project.repository.read(cx).inspection().is_some() {
+                    project.file_view.clone().into_any_element()
+                } else {
+                    project.graph.clone().into_any_element()
+                },
+            ))
+            .child(
+                resizable_panel()
+                    .size(px(detail_width))
+                    .size_range(px(320.)..px(640.))
+                    .child(project.detail.clone()),
+            )
+    }
+}
+
+/// The actionable explanation shown for a failed git command.
+pub fn failure_message(error: &OperationError, profile_name: &str) -> String {
+    let remote = error.remote.as_deref().unwrap_or("the remote");
+    match error.kind {
+        Some(CommandErrorKind::Authentication) => format!(
+            "Authentication failed for {remote}. Check the SSH key or HTTPS token of profile “{profile_name}” in Settings → Profiles, or add your key to the agent with ssh-add."
+        ),
+        Some(CommandErrorKind::Network) => {
+            format!("Couldn't reach {remote}. Check your connection.")
+        }
+        Some(CommandErrorKind::Rejected) => {
+            "Push rejected: the remote has commits you don't have. Pull first, then push."
+                .to_string()
+        }
+        Some(CommandErrorKind::Diverged) => "Can't fast-forward: local and remote branches have diverged. Use Pull (merge) or Pull (rebase).".to_string(),
+        Some(CommandErrorKind::WouldOverwrite) => {
+            "Your local changes would be overwritten. Commit or stash them first.".to_string()
+        }
+        Some(CommandErrorKind::Locked) => "Another Git process is using this repository (index.lock exists). Retry when it finishes.".to_string(),
+        Some(CommandErrorKind::NothingToCommit) => "Nothing to commit.".to_string(),
+        Some(CommandErrorKind::Cancelled) => "Cancelled.".to_string(),
+        _ => error.summary.clone(),
+    }
+}
+
+fn push_failure(label: SharedString, error: &OperationError, window: &mut Window, cx: &mut App) {
+    let profile_name = AppServices::global(cx).active_profile().name.clone();
+    let message = failure_message(error, &profile_name);
+    let mut notification = Notification::error(message)
+        .title(label.clone())
+        .autohide(false);
+    if error.kind == Some(CommandErrorKind::Rejected) {
+        notification = notification.action(|_, _, cx| {
+            Button::new("notification-pull")
+                .small()
+                .primary()
+                .label("Pull")
+                .on_click(cx.listener(|notification, _, window, cx| {
+                    window.dispatch_action(Box::new(crate::Pull), cx);
+                    notification.dismiss(window, cx);
+                }))
+        });
+    } else {
+        let details: SharedString = error.details.clone().into();
+        notification = notification.action(move |_, _, cx| {
+            let details = details.clone();
+            let title = label.clone();
+            Button::new("notification-details")
+                .small()
+                .outline()
+                .label("Details")
+                .on_click(cx.listener(move |_, _, window, cx| {
+                    show_details(title.clone(), details.clone(), window, cx)
+                }))
+        });
+    }
+    window.push_notification(notification, cx);
+}
+
+fn show_details(title: SharedString, details: SharedString, window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, move |dialog, _, cx| {
+        dialog
+            .title(title.clone())
+            .w(px(640.))
+            .child(
+                div()
+                    .id("error-details")
+                    .max_h(px(360.))
+                    .overflow_y_scroll()
+                    .p_2()
+                    .rounded(cx.theme().radius)
+                    .bg(cx.theme().muted)
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .child(details.clone()),
+            )
+            .footer(DialogFooter::new().child(
+                DialogClose::new().child(Button::new("details-close").outline().label("Close")),
+            ))
+    });
+}
+
+fn profile_chip(profile: &Profile, cx: &App) -> impl IntoElement {
+    h_flex()
+        .gap_1p5()
+        .px_2()
+        .py_0p5()
+        .rounded(cx.theme().radius)
+        .bg(cx.theme().secondary)
+        .text_xs()
+        .child(github::profile_avatar(profile, px(14.), cx))
+        .child(match &profile.github {
+            Some(account) => format!("{} · @{}", profile.name, account.login),
+            None => profile.name.clone(),
+        })
+}
+
+pub fn color_dot(color: u8) -> impl IntoElement {
+    div()
+        .flex_none()
+        .size(px(10.))
+        .rounded_full()
+        .bg(lane_color(color))
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(onboarding) = &self.onboarding {
+            return v_flex()
+                .id("workspace")
+                .size_full()
+                .bg(cx.theme().background)
+                .text_color(cx.theme().foreground)
+                .child(TitleBar::new().child(div()))
+                .child(div().flex_1().min_h_0().child(onboarding.clone()))
+                .into_any_element();
+        }
+        let body = match &self.project {
+            Some(project) => self.render_project(project, cx).into_any_element(),
+            None => self.render_welcome(window, cx).into_any_element(),
+        };
+        v_flex()
+            .id("workspace")
+            .key_context("Workspace")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .on_action(
+                cx.listener(|this, _: &OpenRepository, window, cx| this.prompt_open(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(cx.listener(|this, _: &FocusGraph, window, cx| {
+                if let Some(project) = &this.project {
+                    let focus = project.graph.read(cx).focus_handle().clone();
+                    focus.focus(window, cx);
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &crate::FocusSearch, window, cx| {
+                    this.focus_search(window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &crate::Refresh, _, cx| {
+                if let Some(project) = &this.project {
+                    project.repository.update(cx, |repository, cx| {
+                        repository.refresh(RefreshScope::ALL, cx)
+                    });
+                    project.github.update(cx, |github, cx| github.refresh(cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::NewBranch, window, cx| {
+                this.open_new_branch(None, None, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, action: &crate::NewBranchAt, window, cx| {
+                    let start = BranchStart {
+                        reference: action.reference.to_string(),
+                        label: action.label.clone(),
+                    };
+                    this.open_new_branch(Some(start), None, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, action: &crate::CreateTagAt, window, cx| {
+                    this.create_tag_at(&action.oid, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, action: &crate::ResetTo, window, cx| {
+                this.reset_to(&action.oid, action.mode, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::UndoLastCommit, window, cx| {
+                this.undo_last_commit(window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, action: &crate::CreateBranchForIssue, window, cx| {
+                    let Some(project) = &this.project else {
+                        return;
+                    };
+                    let name =
+                        project.github.read(cx).issue(action.number).map(|issue| {
+                            github_view::issue_branch_name(issue.number, &issue.title)
+                        });
+                    this.open_new_branch(None, name, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, action: &crate::InspectFile, window, cx| {
+                    if let Some(project) = &this.project {
+                        let inspection = FileInspection {
+                            path: action.path.to_string(),
+                            blame: action.blame,
+                        };
+                        project.repository.update(cx, |repository, cx| {
+                            repository.inspect_file(Some(inspection), cx)
+                        });
+                        let focus = project.file_view.read(cx).focus_handle().clone();
+                        focus.focus(window, cx);
+                    }
+                }),
+            )
+            .on_action(cx.listener(|this, action: &crate::PushTag, window, cx| {
+                this.push_tag(action.name.to_string(), window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, action: &crate::DeleteTagPrompt, window, cx| {
+                    this.delete_tag(action.name.to_string(), false, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, action: &crate::DeleteRemoteTagPrompt, window, cx| {
+                    this.delete_tag(action.name.to_string(), true, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, action: &crate::CheckoutBranch, _, cx| {
+                this.run(
+                    Operation::Switch(SwitchTarget::Local(action.name.to_string())),
+                    cx,
+                )
+            }))
+            .on_action(
+                cx.listener(|this, action: &crate::CheckoutRemoteBranch, _, cx| {
+                    this.checkout_remote(action.remote.to_string(), action.branch.to_string(), cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, action: &crate::CheckoutCommit, window, cx| {
+                    match ryft_git::Oid::from_str(&action.oid) {
+                        Ok(oid) => this.run(Operation::Switch(SwitchTarget::Detached(oid)), cx),
+                        Err(error) => window.push_notification(
+                            Notification::error(error.to_string()).title("Couldn't check out"),
+                            cx,
+                        ),
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, action: &crate::RenameBranchPrompt, window, cx| {
+                    if let Some(repository) = this.repository().cloned() {
+                        dialogs::open_rename_branch(
+                            repository,
+                            action.name.to_string(),
+                            window,
+                            cx,
+                        );
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, action: &crate::DeleteBranchPrompt, window, cx| {
+                    if let Some(repository) = this.repository().cloned() {
+                        dialogs::confirm_delete_branch(
+                            repository,
+                            action.name.to_string(),
+                            window,
+                            cx,
+                        );
+                    }
+                }),
+            )
+            .on_action(cx.listener(
+                |this, action: &crate::DeleteRemoteBranchPrompt, window, cx| {
+                    if let Some(repository) = this.repository().cloned() {
+                        dialogs::confirm_delete_remote_branch(
+                            repository,
+                            action.remote.to_string(),
+                            action.branch.to_string(),
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            ))
+            .on_action(cx.listener(|_, action: &crate::CopyText, window, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(action.text.to_string()));
+                window.push_notification("Copied", cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::StageAll, _, cx| {
+                if let Some(repository) = this.repository() {
+                    repository.update(cx, |repository, cx| {
+                        repository.run(ryft_git::Operation::StageAll, cx)
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::CommandPalette, window, cx| {
+                this.open_command_palette("", window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::SwitchProfile, window, cx| {
+                this.open_command_palette("Profile: ", window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &crate::StashChanges, window, cx| {
+                    this.open_stash(window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &crate::PopStash, _, cx| this.pop_stash(cx)))
+            .on_action(cx.listener(|this, action: &crate::StashAt, window, cx| {
+                this.stash_at(action.index, action.kind, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, action: &crate::MergeBranch, window, cx| {
+                    this.merge_branch(action.name.to_string(), window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, action: &crate::RebaseOntoBranch, window, cx| {
+                    this.rebase_onto(action.name.to_string(), window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, action: &crate::CherryPickCommit, window, cx| {
+                    this.pick_or_revert(&action.oid, false, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, action: &crate::RevertCommit, window, cx| {
+                    this.pick_or_revert(&action.oid, true, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, action: &crate::InteractiveRebaseFrom, window, cx| {
+                    this.interactive_rebase_from(&action.oid, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::RepositorySettings, window, cx| {
+                    if let Some(repository) = this.repository().cloned() {
+                        repository_settings::open_repository_settings(repository, window, cx);
+                    }
+                }),
+            )
+            .on_action(cx.listener(|this, _: &crate::Fetch, _, cx| this.fetch(cx)))
+            .on_action(cx.listener(|this, _: &crate::Pull, window, cx| this.pull(None, window, cx)))
+            .on_action(
+                cx.listener(|this, action: &crate::PullWithMode, window, cx| {
+                    this.pull(Some(action.mode), window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &crate::Push, window, cx| this.push(None, window, cx)))
+            .on_action(cx.listener(|this, action: &crate::PushBranch, window, cx| {
+                this.push(Some(action.name.to_string()), window, cx)
+            }))
+            .on_action(cx.listener(|_, _: &CloneRepository, window, cx| {
+                dialogs::open_clone(cx.entity().downgrade(), window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &crate::SwitchRepository, window, cx| {
+                    this.open_command_palette("Repository: ", window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, action: &crate::OpenRecentRepository, window, cx| {
+                    this.open_path(PathBuf::from(action.path.as_ref()), window, cx)
+                }),
+            )
+            .on_action(cx.listener(|_, _: &crate::SignInToGitHub, window, cx| {
+                github::sign_in_active_profile(window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, action: &crate::CheckoutPullRequest, _, cx| {
+                    if let Some(project) = &this.project {
+                        github_view::checkout_pull_request(
+                            &project.repository,
+                            &project.github,
+                            action.number,
+                            cx,
+                        );
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, action: &crate::CreatePullRequest, window, cx| {
+                    if let Some(project) = &this.project {
+                        let branch = (!action.branch.is_empty()).then(|| action.branch.to_string());
+                        github_view::open_create_pull_request(
+                            project.repository.clone(),
+                            project.github.clone(),
+                            branch,
+                            window,
+                            cx,
+                        );
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, action: &crate::ControlWorkflowRun, _, cx| {
+                    if let Some(project) = &this.project {
+                        project.github.update(cx, |github, cx| {
+                            github.control_run(action.id, action.control, cx)
+                        });
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &InitRepository, window, cx| this.prompt_init(window, cx)),
+            )
+            .child(TitleBar::new().child(self.render_title_bar(cx)))
+            .child(div().flex_1().min_h_0().child(body))
+            .child(self.render_status_bar(cx))
+            .into_any_element()
+    }
+}
+
+pub fn workdir_label(path: &Path) -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match home.and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
+        Some(relative) if relative.as_os_str().is_empty() => "~".to_string(),
+        Some(relative) => format!("~/{}", relative.display()),
+        None => path.display().to_string(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::{path::Path, sync::Arc, time::Duration};
+
+    use gpui_kit::{
+        AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window, WindowOptions,
+        component::WindowExt as _,
+        test::{TestAppContextExt as _, TestWindowExt as _},
+    };
+    use ryft_config::{ConfigStore, MemorySecretStore, Profile};
+    use ryft_git::{GitCli, test_support::TestRepo};
+
+    use super::{AppServices, Workspace, init, restored_bounds};
+    use crate::keyed_id;
+
+    #[test]
+    fn restored_bounds_keep_only_usable_frames() {
+        use gpui_kit::{Bounds, WindowBounds, point, px, size};
+        use ryft_config::WindowPlacement;
+
+        let displays = [Bounds {
+            origin: point(px(0.), px(0.)),
+            size: size(px(1920.), px(1080.)),
+        }];
+        let placement = WindowPlacement {
+            x: 100.,
+            y: 50.,
+            width: 1280.,
+            height: 800.,
+            maximized: false,
+        };
+        let expected = Bounds {
+            origin: point(px(100.), px(50.)),
+            size: size(px(1280.), px(800.)),
+        };
+        assert_eq!(
+            restored_bounds(&placement, &displays),
+            Some(WindowBounds::Windowed(expected))
+        );
+        let maximized = WindowPlacement {
+            maximized: true,
+            ..placement
+        };
+        assert_eq!(
+            restored_bounds(&maximized, &displays),
+            Some(WindowBounds::Maximized(expected))
+        );
+        let off_screen = WindowPlacement {
+            x: 4000.,
+            y: 3000.,
+            ..placement
+        };
+        assert_eq!(restored_bounds(&off_screen, &displays), None);
+        let too_narrow = WindowPlacement {
+            width: 800.,
+            ..placement
+        };
+        assert_eq!(restored_bounds(&too_narrow, &displays), None);
+    }
+
+    pub(crate) const PROFILE_NAME: &str = "UI Tester";
+    pub(crate) const PROFILE_EMAIL: &str = "ui@ryft.dev";
+
+    pub(crate) fn init_test_app(config_dir: &Path, cx: &mut App) {
+        gpui_kit::init(cx);
+        let (services, _) = AppServices::load(
+            ConfigStore::at(config_dir.to_path_buf()),
+            Arc::new(MemorySecretStore::default()),
+        );
+        init(services, cx);
+        AppServices::update_state(cx, |state| state.onboarding_completed = true);
+        cx.global_mut::<AppServices>().git = GitCli::detect(None, None).ok();
+        AppServices::update_profiles(cx, |profiles, _| {
+            for profile in &mut profiles.profiles {
+                profile.author_name = PROFILE_NAME.into();
+                profile.author_email = PROFILE_EMAIL.into();
+            }
+        });
+    }
+
+    pub(crate) fn open_workspace(
+        repo: &TestRepo,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<Workspace>) {
+        let path = repo.workdir().to_path_buf();
+        cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Workspace::new(Some(path), Vec::new(), window, cx))
+            })
+            .unwrap()
+        })
+    }
+
+    #[gpui_kit::test]
+    async fn stage_and_commit_through_the_ui(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_app(config_dir.path(), cx));
+        let repo = TestRepo::new().unwrap();
+        repo.write("a.txt", "one\n").unwrap();
+        repo.commit_all("Initial").unwrap();
+        repo.write("a.txt", "one\ntwo\n").unwrap();
+
+        let (handle, _workspace) = open_workspace(&repo, cx);
+        let timeout = Duration::from_secs(30);
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find(keyed_id("stage-file", "a.txt")).is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.click(keyed_id("stage-file", "a.txt"), cx)
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find(keyed_id("unstage-file", "a.txt")).is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.click("commit-summary", cx);
+            window.input("Add a second line", cx);
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |window, _| {
+            window.find("commit-button").disabled() != Some(true)
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| window.click("commit-button", cx))
+            .unwrap();
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find("wip-row").is_none()
+        })
+        .await;
+        assert_eq!(
+            repo.git(&["log", "-1", "--format=%an <%ae>|%s"])
+                .unwrap()
+                .trim(),
+            format!("{PROFILE_NAME} <{PROFILE_EMAIL}>|Add a second line")
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn external_edits_refresh_the_working_tree(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_app(config_dir.path(), cx));
+        let repo = TestRepo::new().unwrap();
+        repo.write("a.txt", "one\n").unwrap();
+        repo.commit_all("Initial").unwrap();
+
+        let (handle, _workspace) = open_workspace(&repo, cx);
+        let timeout = Duration::from_secs(30);
+        cx.wait_for(handle, timeout, |window, _| {
+            window
+                .try_find(keyed_id("commit-row", repo.head().unwrap().to_string()))
+                .is_some()
+        })
+        .await;
+        assert!(
+            cx.update_window(handle, |_, window, _| window.try_find("wip-row").is_none())
+                .unwrap()
+        );
+
+        repo.write("b.txt", "edited outside Ryft\n").unwrap();
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find("wip-row").is_some()
+        })
+        .await;
+    }
+
+    #[gpui_kit::test]
+    async fn new_branch_dialog_validates_and_creates_the_branch(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_app(config_dir.path(), cx));
+        let repo = TestRepo::new().unwrap();
+        repo.write("a.txt", "one\n").unwrap();
+        let head = repo.commit_all("Initial").unwrap();
+
+        let (handle, workspace) = open_workspace(&repo, cx);
+        let timeout = Duration::from_secs(30);
+        cx.wait_for(handle, timeout, |window, _| {
+            window
+                .try_find(keyed_id("commit-row", head.to_string()))
+                .is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::NewBranch), cx)
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find("new-branch-name").is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.click("new-branch-name", cx);
+            window.input("bad name", cx);
+            window.click("dialog-ok", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            cx.update_window(handle, |_, window, _| window
+                .try_find("new-branch-name")
+                .is_some())
+                .unwrap(),
+            "an invalid name keeps the dialog open"
+        );
+        cx.update_window(handle, |_, window, cx| {
+            window.click("new-branch-name", cx);
+            for _ in 0.."bad name".len() {
+                window.press("backspace", cx);
+            }
+            window.input("feature/ui", cx);
+            window.click("dialog-ok", cx);
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |window, _| {
+            window
+                .try_find(keyed_id("branch-item", "refs/heads/feature/ui"))
+                .is_some()
+        })
+        .await;
+        cx.update(|cx| {
+            let repository = workspace.read(cx).repository().unwrap().read(cx);
+            assert_eq!(
+                repository
+                    .snapshot()
+                    .and_then(|snapshot| snapshot.head_branch().map(str::to_string)),
+                Some("feature/ui".to_string())
+            );
+        });
+    }
+
+    fn head_upstream(workspace: &Entity<Workspace>, cx: &App) -> Option<(String, String)> {
+        let snapshot = workspace
+            .read(cx)
+            .repository()?
+            .read(cx)
+            .snapshot()?
+            .clone();
+        snapshot
+            .head_upstream()
+            .map(|upstream| (upstream.remote.clone(), upstream.branch.clone()))
+    }
+
+    #[gpui_kit::test]
+    async fn push_button_publishes_a_branch_without_upstream(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_app(config_dir.path(), cx));
+        let repo = TestRepo::new().unwrap();
+        repo.write("a.txt", "one\n").unwrap();
+        repo.commit_all("Initial").unwrap();
+        let remote = repo.bare_remote().unwrap();
+        repo.git(&["switch", "-q", "-c", "topic"]).unwrap();
+        repo.write("a.txt", "one\ntwo\n").unwrap();
+        let head = repo.commit_all("Topic work").unwrap();
+
+        let (handle, workspace) = open_workspace(&repo, cx);
+        let timeout = Duration::from_secs(30);
+        cx.wait_for(handle, timeout, |window, _| {
+            window
+                .try_find(keyed_id("commit-row", head.to_string()))
+                .is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| window.click("push-button", cx))
+            .unwrap();
+        cx.wait_for(handle, timeout, |_, cx| {
+            head_upstream(&workspace, cx).is_some()
+        })
+        .await;
+        cx.update(|cx| {
+            assert_eq!(
+                head_upstream(&workspace, cx),
+                Some(("origin".to_string(), "topic".to_string()))
+            )
+        });
+        assert_eq!(
+            remote.git(&["rev-parse", "topic"]).unwrap().trim(),
+            head.to_string()
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn fetch_on_open_updates_remote_branches_silently(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            init_test_app(config_dir.path(), cx);
+            AppServices::update_settings(cx, |settings| settings.fetch_on_open = true);
+        });
+        let repo = TestRepo::new().unwrap();
+        repo.write("a.txt", "one\n").unwrap();
+        repo.commit_all("Initial").unwrap();
+        let remote = repo.bare_remote().unwrap();
+        repo.git(&["push", "-q", "-u", "origin", "main"]).unwrap();
+        let other = repo.clone_from(&remote.remote_url()).unwrap();
+        other.write("a.txt", "one\nfrom other\n").unwrap();
+        let pushed = other.commit_all("Other work").unwrap();
+        other.git(&["push", "-q"]).unwrap();
+
+        let (handle, workspace) = open_workspace(&repo, cx);
+        let remote_main = |cx: &App| {
+            let repository = workspace.read(cx).repository()?.read(cx);
+            repository
+                .snapshot()?
+                .remote_branches
+                .iter()
+                .find(|branch| branch.remote == "origin" && branch.name == "main")
+                .map(|branch| branch.oid)
+        };
+        cx.wait_for(handle, Duration::from_secs(30), |_, cx| {
+            remote_main(cx) == Some(pushed)
+        })
+        .await;
+        cx.update(|cx| {
+            let repository = workspace.read(cx).repository().unwrap().read(cx);
+            assert!(repository.operation().is_none());
+            assert!(repository.background_error().is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn clone_dialog_derives_the_name_and_opens_the_clone(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        let clones = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            init_test_app(config_dir.path(), cx);
+            let clone_directory = clones.path().to_path_buf();
+            AppServices::update_profiles(cx, |profiles, _| {
+                for profile in &mut profiles.profiles {
+                    profile.clone_directory = Some(clone_directory.clone());
+                }
+            });
+        });
+        let source = TestRepo::new().unwrap();
+        source.write("a.txt", "one\n").unwrap();
+        source.commit_all("Initial").unwrap();
+        let remote = source.bare_remote().unwrap();
+        source.git(&["push", "-q", "origin", "main"]).unwrap();
+
+        let (handle, workspace) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Workspace::new(None, Vec::new(), window, cx))
+            })
+            .unwrap()
+        });
+        let timeout = Duration::from_secs(30);
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::CloneRepository), cx)
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find("clone-url").is_some()
+        })
+        .await;
+        let url = remote.remote_url();
+        cx.update_window(handle, |_, window, cx| {
+            window.click("clone-url", cx);
+            window.input(&url, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.click("dialog-ok", cx))
+            .unwrap();
+        cx.wait_for(handle, timeout, |_, cx| {
+            workspace.read(cx).repository().is_some_and(|repository| {
+                repository.read(cx).workdir().file_name() == Some("remote".as_ref())
+            })
+        })
+        .await;
+        assert!(clones.path().join("remote").join("a.txt").exists());
+    }
+
+    fn shows_text(window: &Window, text: &str) -> bool {
+        gpui_kit::base::test_support::texts(window)
+            .iter()
+            .any(|snapshot| snapshot.text().contains(text))
+    }
+
+    #[gpui_kit::test]
+    async fn profile_switcher_changes_the_commit_identity(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        let work_id = cx.update(|cx| {
+            init_test_app(config_dir.path(), cx);
+            let work = Profile {
+                name: "Work".into(),
+                author_name: "Work Person".into(),
+                author_email: "work@ryft.dev".into(),
+                ..Profile::default()
+            };
+            let id = work.id.clone();
+            AppServices::update_profiles(cx, |profiles, _| profiles.profiles.push(work));
+            id
+        });
+        let repo = TestRepo::new().unwrap();
+        repo.write("a.txt", "one\n").unwrap();
+        repo.commit_all("Initial").unwrap();
+        repo.write("a.txt", "one\ntwo\n").unwrap();
+
+        let (handle, _workspace) = open_workspace(&repo, cx);
+        let timeout = Duration::from_secs(30);
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find("wip-row").is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| window.click("wip-row", cx))
+            .unwrap();
+        cx.wait_for(handle, timeout, |window, _| {
+            shows_text(
+                window,
+                &format!("Committing as {PROFILE_NAME} <{PROFILE_EMAIL}>"),
+            )
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_action(
+                Box::new(crate::SwitchToProfile {
+                    id: work_id.clone().into(),
+                }),
+                cx,
+            )
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |window, _| {
+            shows_text(window, "Committing as Work Person <work@ryft.dev>")
+        })
+        .await;
+        cx.update(|cx| assert_eq!(AppServices::global(cx).active_profile().id, work_id));
+    }
+
+    #[gpui_kit::test]
+    async fn identity_banner_applies_the_profile_and_disappears(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_app(config_dir.path(), cx));
+        let repo = TestRepo::new().unwrap();
+        repo.write("a.txt", "one\n").unwrap();
+        repo.commit_all("Initial").unwrap();
+        repo.write("a.txt", "one\ntwo\n").unwrap();
+
+        let (handle, _workspace) = open_workspace(&repo, cx);
+        let timeout = Duration::from_secs(30);
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find("wip-row").is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| window.click("wip-row", cx))
+            .unwrap();
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find("identity-apply").is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| window.click("identity-apply", cx))
+            .unwrap();
+        cx.wait_for(handle, timeout, |window, _| window.try_find("ok").is_some())
+            .await;
+        cx.update_window(handle, |_, window, cx| window.click("ok", cx))
+            .unwrap();
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find("identity-apply").is_none()
+        })
+        .await;
+        assert_eq!(
+            repo.git(&["config", "--local", "user.email"])
+                .unwrap()
+                .trim(),
+            PROFILE_EMAIL
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn command_palette_opens_with_its_shortcut(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_app(config_dir.path(), cx));
+        let repo = TestRepo::new().unwrap();
+        repo.write("a.txt", "one\n").unwrap();
+        let head = repo.commit_all("Initial").unwrap();
+
+        let (handle, _workspace) = open_workspace(&repo, cx);
+        cx.wait_for(handle, Duration::from_secs(30), |window, _| {
+            window
+                .try_find(keyed_id("commit-row", head.to_string()))
+                .is_some()
+        })
+        .await;
+        let palette_key = if cfg!(target_os = "macos") {
+            "cmd-k"
+        } else {
+            "ctrl-k"
+        };
+        cx.update_window(handle, |_, window, cx| window.press(palette_key, cx))
+            .unwrap();
+        cx.wait_for(handle, Duration::from_secs(30), |window, cx| {
+            window.has_active_dialog(cx) && shows_text(window, "Clone Repository…")
+        })
+        .await;
+    }
+}

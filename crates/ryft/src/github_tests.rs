@@ -1,0 +1,464 @@
+use std::{sync::Arc, time::Duration};
+
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, Entity, TestAppContext,
+    component::WindowExt as _,
+    test::{TestAppContextExt as _, TestWindowExt as _},
+};
+use ryft_config::{GitHubAccount, SecretKey};
+use ryft_git::test_support::TestRepo;
+use ryft_github::test_support::{MockServer, Recorded, Reply, reply};
+
+use crate::{
+    keyed_id,
+    repository::Selection,
+    workspace::{
+        AppServices, Workspace,
+        tests::{init_test_app, open_workspace},
+    },
+};
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+const REMOTE_URL: &str = "https://github.com/acme/widgets.git";
+
+fn run_json(head: &str) -> String {
+    format!(
+        r#"{{"id":101,"name":"CI","display_title":"Add widgets","run_number":7,"event":"push","status":"completed","conclusion":"failure","head_branch":"main","head_sha":"{head}","html_url":"https://github.com/acme/widgets/actions/runs/101","created_at":"2026-11-14T10:00:00Z","updated_at":"2026-11-14T10:05:00Z","run_started_at":"2026-11-14T10:00:00Z","actor":{{"login":"octo"}}}}"#
+    )
+}
+
+fn pull_json(number: u64, title: &str, branch: &str, head: &str) -> String {
+    let repo = r#"{"full_name":"acme/widgets","clone_url":"https://github.com/acme/widgets.git"}"#;
+    format!(
+        r#"{{"number":{number},"title":"{title}","state":"open","draft":false,"html_url":"https://github.com/acme/widgets/pull/{number}","user":{{"login":"octo"}},"head":{{"ref":"{branch}","sha":"{head}","repo":{repo}}},"base":{{"ref":"main","sha":"{head}","repo":{repo}}},"body":"Makes widgets better.","created_at":"2026-11-14T09:00:00Z","updated_at":"2026-11-14T09:30:00Z","merged_at":null}}"#
+    )
+}
+
+const REPOSITORY_JSON: &str = r#"{"full_name":"acme/widgets","name":"widgets","owner":{"login":"acme"},"private":false,"description":null,"clone_url":"https://github.com/acme/widgets.git","ssh_url":"git@github.com:acme/widgets.git","html_url":"https://github.com/acme/widgets","default_branch":"main","pushed_at":"2026-11-14T10:00:00Z"}"#;
+
+const JOBS_JSON: &str = r#"{"total_count":1,"jobs":[{"id":202,"name":"test","status":"completed","conclusion":"failure","started_at":"2026-11-14T10:00:10Z","completed_at":"2026-11-14T10:04:00Z","html_url":"https://github.com/acme/widgets/actions/runs/101/job/202","steps":[{"name":"Run cargo test","status":"completed","conclusion":"failure","number":1}]}]}"#;
+
+const LOG_TEXT: &str = "2026-11-14T10:00:11.0000000Z ##[group]Run cargo test\n2026-11-14T10:03:59.0000000Z test result: FAILED\n2026-11-14T10:03:59.1000000Z ##[endgroup]\n2026-11-14T10:04:00.0000000Z ##[error]Process completed with exit code 101.\n";
+
+/// Answers the GitHub API calls of a repository whose remote is acme/widgets.
+fn repository_api(request: &Recorded, head: &str) -> Reply {
+    match (request.method.as_str(), request.path.as_str()) {
+        ("GET", "/repos/acme/widgets") => reply(200, REPOSITORY_JSON),
+        ("GET", path) if path.starts_with("/repos/acme/widgets/actions/runs?") => reply(
+            200,
+            &format!(
+                r#"{{"total_count":1,"workflow_runs":[{}]}}"#,
+                run_json(head)
+            ),
+        ),
+        ("GET", path) if path.starts_with("/repos/acme/widgets/pulls?") => reply(
+            200,
+            &format!("[{}]", pull_json(7, "Improve widgets", "fix-typo", head)),
+        ),
+        ("GET", path) if path.starts_with("/repos/acme/widgets/actions/runs/101/jobs") => {
+            reply(200, JOBS_JSON)
+        }
+        ("GET", "/repos/acme/widgets/actions/jobs/202/logs") => reply(200, LOG_TEXT),
+        ("POST", "/repos/acme/widgets/actions/runs/101/rerun-failed-jobs") => reply(201, ""),
+        ("POST", "/repos/acme/widgets/pulls") => {
+            reply(201, &pull_json(8, "Add feature work", "feature", head))
+        }
+        ("GET", "/repos/acme/widgets/pulls/7") => reply(
+            200,
+            r#"{"mergeable":true,"mergeable_state":"clean","merged":false}"#,
+        ),
+        ("GET", "/repos/acme/widgets/pulls/7/reviews?per_page=100") => {
+            reply(200, r#"[{"user":{"login":"reviewer"},"state":"APPROVED"}]"#)
+        }
+        ("PUT", "/repos/acme/widgets/pulls/7/merge") => reply(200, r#"{"merged":true}"#),
+        ("GET", path) if path.starts_with("/repos/acme/widgets/issues?") => reply(
+            200,
+            r#"[{"number":12,"title":"Crash on start","html_url":"https://github.com/acme/widgets/issues/12","user":{"login":"octo"},"labels":[{"name":"bug","color":"d73a4a"}],"body":"It crashes.","created_at":"2026-11-14T08:00:00Z","comments":1}]"#,
+        ),
+        _ => reply(404, r#"{"message":"Not Found"}"#),
+    }
+}
+
+fn sign_in_as_octo(server: &MockServer, cx: &mut App) {
+    cx.global_mut::<AppServices>().github.endpoints = server.endpoints();
+    let services = AppServices::global(cx);
+    let profile_id = services.active_profile().id.clone();
+    services
+        .secrets
+        .set(
+            &SecretKey {
+                profile_id,
+                host: "github.com".into(),
+                username: "octo".into(),
+            },
+            "test-token",
+        )
+        .unwrap();
+    AppServices::update_profiles(cx, |profiles, _| {
+        for profile in &mut profiles.profiles {
+            profile.github = Some(GitHubAccount {
+                login: "octo".into(),
+                user_id: 1,
+                name: None,
+                avatar_url: String::new(),
+            });
+        }
+    });
+}
+
+fn github_entity(
+    workspace: &Entity<Workspace>,
+    cx: &mut TestAppContext,
+) -> Entity<crate::github::GitHubRepository> {
+    cx.update(|cx| workspace.read(cx).github().cloned().unwrap())
+}
+
+fn requested(server: &MockServer, method: &str, path: &str) -> Option<Recorded> {
+    server
+        .requests()
+        .into_iter()
+        .find(|request| request.method == method && request.path == path)
+}
+
+async fn click_when_present(
+    handle: AnyWindowHandle,
+    id: gpui_kit::ElementId,
+    cx: &mut TestAppContext,
+) {
+    let wait_id = id.clone();
+    cx.wait_for(handle, TIMEOUT, move |window, _| {
+        window.try_find(wait_id.clone()).is_some()
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| window.click(id, cx))
+        .unwrap();
+}
+
+#[gpui_kit::test]
+async fn actions_runs_logs_and_pull_requests_come_from_github(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let config_dir = tempfile::tempdir().unwrap();
+    cx.update(|cx| init_test_app(config_dir.path(), cx));
+    let repo = TestRepo::new().unwrap();
+    repo.write("a.txt", "one\n").unwrap();
+    let head = repo.commit_all("Add widgets").unwrap().to_string();
+    repo.git(&["remote", "add", "origin", REMOTE_URL]).unwrap();
+    let route_head = head.clone();
+    let server = Arc::new(
+        MockServer::start(move |request, _| repository_api(request, &route_head)).unwrap(),
+    );
+    cx.update(|cx| sign_in_as_octo(&server, cx));
+
+    let (handle, workspace) = open_workspace(&repo, cx);
+    cx.wait_for(handle, TIMEOUT, |window, _| {
+        window.try_find(keyed_id("branch-item", "pr:7")).is_some()
+    })
+    .await;
+    let github = github_entity(&workspace, cx);
+    let head_oid = ryft_git::Oid::from_str(&head).unwrap();
+    let commit_state = cx.update(|cx| github.read(cx).checks(head_oid).map(|checks| checks.state));
+    assert_eq!(commit_state, Some(ryft_github::CheckState::Failure));
+
+    click_when_present(handle, keyed_id("branch-item", "run:101"), cx).await;
+    click_when_present(handle, keyed_id("job-log", "202"), cx).await;
+    cx.wait_for(handle, TIMEOUT, |window, cx| {
+        window.try_find("job-log-close").is_some()
+            && github
+                .read(cx)
+                .log()
+                .is_some_and(|log| !log.lines.is_empty())
+    })
+    .await;
+    let lines: Vec<String> = cx.update(|cx| {
+        github
+            .read(cx)
+            .log()
+            .unwrap()
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    });
+    assert_eq!(
+        lines,
+        [
+            "##[group]Run cargo test",
+            "test result: FAILED",
+            "##[error]Process completed with exit code 101.",
+        ]
+    );
+
+    click_when_present(handle, "workflow-run-rerun-failed".into(), cx).await;
+    let rerun_server = server.clone();
+    cx.wait_for(handle, TIMEOUT, move |_, _| {
+        requested(
+            &rerun_server,
+            "POST",
+            "/repos/acme/widgets/actions/runs/101/rerun-failed-jobs",
+        )
+        .is_some()
+    })
+    .await;
+    let rerun = requested(
+        &server,
+        "POST",
+        "/repos/acme/widgets/actions/runs/101/rerun-failed-jobs",
+    )
+    .unwrap();
+    assert_eq!(rerun.headers["authorization"], "Bearer test-token");
+
+    click_when_present(handle, keyed_id("branch-item", "pr:7"), cx).await;
+    cx.wait_for(handle, TIMEOUT, |window, cx| {
+        window.try_find("pull-request-checkout").is_some()
+            && window.try_find("job-log-close").is_none()
+            && github.read(cx).log().is_none()
+    })
+    .await;
+
+    // The pull request's merge state and reviews load once it is selected.
+    cx.wait_for(handle, TIMEOUT, |_, cx| {
+        github
+            .read(cx)
+            .pull_detail(7)
+            .is_some_and(|detail| detail.status.is_some() && detail.reviews.len() == 1)
+    })
+    .await;
+    click_when_present(handle, "pull-request-merge".into(), cx).await;
+    click_when_present(handle, "dialog-ok".into(), cx).await;
+    let merge_server = server.clone();
+    cx.wait_for(handle, TIMEOUT, move |_, _| {
+        requested(&merge_server, "PUT", "/repos/acme/widgets/pulls/7/merge").is_some()
+    })
+    .await;
+    let merge = requested(&server, "PUT", "/repos/acme/widgets/pulls/7/merge").unwrap();
+    let body: serde_json::Value = serde_json::from_str(&merge.body).unwrap();
+    assert_eq!(body, serde_json::json!({ "merge_method": "merge" }));
+
+    // Issues get their own sidebar section and detail.
+    click_when_present(handle, keyed_id("branch-item", "issue:12"), cx).await;
+    cx.wait_for(handle, TIMEOUT, |window, _| {
+        window.try_find("issue-create-branch").is_some()
+    })
+    .await;
+}
+
+#[test]
+fn issue_branch_names_are_short_slugs() {
+    use crate::github_view::issue_branch_name;
+    assert_eq!(
+        issue_branch_name(12, "Crash on start: can't open repo!"),
+        "12-crash-on-start-can-t-open-repo"
+    );
+    assert_eq!(issue_branch_name(3, "???"), "issue-3");
+}
+
+#[gpui_kit::test]
+async fn a_failed_run_on_the_current_branch_is_announced(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let config_dir = tempfile::tempdir().unwrap();
+    cx.update(|cx| init_test_app(config_dir.path(), cx));
+    let repo = TestRepo::new().unwrap();
+    repo.write("a.txt", "one\n").unwrap();
+    let head = repo.commit_all("Add widgets").unwrap().to_string();
+    repo.git(&["remote", "add", "origin", REMOTE_URL]).unwrap();
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let route_finished = finished.clone();
+    let route_head = head.clone();
+    let server = MockServer::start(move |request, _| {
+        if request
+            .path
+            .starts_with("/repos/acme/widgets/actions/runs?")
+            && !route_finished.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let running = run_json(&route_head)
+                .replace(r#""status":"completed""#, r#""status":"in_progress""#)
+                .replace(r#""conclusion":"failure""#, r#""conclusion":null"#);
+            return reply(
+                200,
+                &format!(r#"{{"total_count":1,"workflow_runs":[{running}]}}"#),
+            );
+        }
+        repository_api(request, &route_head)
+    })
+    .unwrap();
+    cx.update(|cx| sign_in_as_octo(&server, cx));
+
+    let (handle, workspace) = open_workspace(&repo, cx);
+    cx.wait_for(handle, TIMEOUT, |window, _| {
+        window
+            .try_find(keyed_id("branch-item", "run:101"))
+            .is_some()
+    })
+    .await;
+    let github = github_entity(&workspace, cx);
+    let events: std::rc::Rc<std::cell::RefCell<Vec<crate::github::GitHubEvent>>> =
+        std::rc::Rc::default();
+    let recorded = events.clone();
+    let _subscription = cx.update(|cx| {
+        cx.subscribe(&github, move |_, event: &crate::github::GitHubEvent, _| {
+            recorded.borrow_mut().push(event.clone())
+        })
+    });
+    finished.store(true, std::sync::atomic::Ordering::SeqCst);
+    cx.update(|cx| github.update(cx, |github, cx| github.refresh(cx)));
+    cx.wait_for(handle, TIMEOUT, |_, _| !events.borrow().is_empty())
+        .await;
+    let events = events.borrow();
+    match &events[0] {
+        crate::github::GitHubEvent::Failed { title, .. } => {
+            assert_eq!(title.as_ref(), "CI #7 failed on main")
+        }
+        other => panic!("expected a failure, got {other:?}"),
+    }
+}
+
+#[gpui_kit::test]
+async fn create_pull_request_posts_the_current_branch(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let config_dir = tempfile::tempdir().unwrap();
+    cx.update(|cx| init_test_app(config_dir.path(), cx));
+    let repo = TestRepo::new().unwrap();
+    repo.write("a.txt", "one\n").unwrap();
+    repo.commit_all("Initial").unwrap();
+    repo.git(&["branch", "-M", "main"]).unwrap();
+    repo.git(&["checkout", "-b", "feature"]).unwrap();
+    repo.write("b.txt", "feature\n").unwrap();
+    let head = repo.commit_all("Add feature work").unwrap().to_string();
+    repo.git(&["remote", "add", "origin", REMOTE_URL]).unwrap();
+    // Pretend both branches were pushed so no network push is needed.
+    repo.git(&["update-ref", "refs/remotes/origin/main", "main"])
+        .unwrap();
+    repo.git(&["update-ref", "refs/remotes/origin/feature", "feature"])
+        .unwrap();
+    repo.git(&["config", "branch.feature.remote", "origin"])
+        .unwrap();
+    repo.git(&["config", "branch.feature.merge", "refs/heads/feature"])
+        .unwrap();
+    let route_head = head.clone();
+    let server = Arc::new(
+        MockServer::start(move |request, _| repository_api(request, &route_head)).unwrap(),
+    );
+    cx.update(|cx| sign_in_as_octo(&server, cx));
+
+    let (handle, workspace) = open_workspace(&repo, cx);
+    cx.wait_for(handle, TIMEOUT, |window, _| {
+        window.try_find(keyed_id("branch-item", "pr:7")).is_some()
+            && window
+                .try_find(keyed_id("commit-row", head.clone()))
+                .is_some()
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(
+            Box::new(crate::CreatePullRequest {
+                branch: Default::default(),
+            }),
+            cx,
+        )
+    })
+    .unwrap();
+    click_when_present(handle, "dialog-ok".into(), cx).await;
+    let create_server = server.clone();
+    cx.wait_for(handle, TIMEOUT, move |_, _| {
+        requested(&create_server, "POST", "/repos/acme/widgets/pulls").is_some()
+    })
+    .await;
+    let created = requested(&server, "POST", "/repos/acme/widgets/pulls").unwrap();
+    let body: serde_json::Value = serde_json::from_str(&created.body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "title": "Add feature work",
+            "head": "feature",
+            "base": "main",
+            "body": "",
+            "draft": false,
+        })
+    );
+    let repository = cx.update(|cx| workspace.read(cx).repository().cloned().unwrap());
+    cx.wait_for(handle, TIMEOUT, |window, cx| {
+        repository.read(cx).selection() == Some(Selection::PullRequest(8))
+            && window.try_find("pull-request-checkout").is_some()
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn device_flow_signs_the_profile_in(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let config_dir = tempfile::tempdir().unwrap();
+    cx.update(|cx| init_test_app(config_dir.path(), cx));
+    let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let server_polls = polls.clone();
+    let server = MockServer::start(move |request, _| {
+        match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/login/device/code") => reply(
+                200,
+                r#"{"device_code":"device-1","user_code":"WDJB-MJHT","verification_uri":"https://github.com/login/device","expires_in":900,"interval":1}"#,
+            ),
+            ("POST", "/login/oauth/access_token") => {
+                if server_polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    reply(200, r#"{"error":"authorization_pending"}"#)
+                } else {
+                    reply(
+                        200,
+                        r#"{"access_token":"gho_device","token_type":"bearer","scope":"repo,workflow"}"#,
+                    )
+                }
+            }
+            ("GET", "/user") => reply(
+                200,
+                r#"{"login":"octo","id":42,"name":"Octo Cat","avatar_url":"http://127.0.0.1:9/avatar"}"#,
+            ),
+            ("GET", "/user/emails") => reply(
+                200,
+                r#"[{"email":"octo@example.com","primary":true,"verified":true}]"#,
+            ),
+            _ => reply(404, r#"{"message":"Not Found"}"#),
+        }
+    })
+    .unwrap();
+    cx.update(|cx| cx.global_mut::<AppServices>().github.endpoints = server.endpoints());
+    let repo = TestRepo::new().unwrap();
+    repo.write("a.txt", "one\n").unwrap();
+    repo.commit_all("Initial").unwrap();
+
+    let (handle, _workspace) = open_workspace(&repo, cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(Box::new(crate::SignInToGitHub), cx)
+    })
+    .unwrap();
+    cx.wait_for(handle, TIMEOUT, |window, _| {
+        window.try_find("github-open-device").is_some()
+    })
+    .await;
+    cx.wait_for(handle, TIMEOUT, |_, cx| {
+        AppServices::global(cx).active_profile().github.is_some()
+    })
+    .await;
+    let (account, accounts, token) = cx.update(|cx| {
+        let services = AppServices::global(cx);
+        let profile = services.active_profile().clone();
+        let token = services
+            .secrets
+            .get(&SecretKey {
+                profile_id: profile.id.clone(),
+                host: "github.com".into(),
+                username: "octo".into(),
+            })
+            .unwrap();
+        (profile.github, profile.https_accounts, token)
+    });
+    let account = account.unwrap();
+    assert_eq!((account.login.as_str(), account.user_id), ("octo", 42));
+    assert_eq!(account.name.as_deref(), Some("Octo Cat"));
+    assert!(
+        accounts
+            .iter()
+            .any(|https| https.host == "github.com" && https.username == "octo")
+    );
+    assert_eq!(token.as_deref(), Some("gho_device"));
+    assert!(polls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    cx.wait_for(handle, TIMEOUT, |window, cx| !window.has_active_dialog(cx))
+        .await;
+}

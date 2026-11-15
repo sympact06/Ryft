@@ -1,0 +1,21 @@
+[package]
+name = "ryft_config"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish = false
+
+[lib]
+path = "src/ryft_config.rs"
+
+[dependencies]
+directories.workspace = true
+keyring.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "ryft_github"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish = false
+
+[lib]
+path = "src/ryft_github.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+ryft_github = { path = ".", features = ["test-support"] }
+tempfile.workspace = true
+
+[features]
+test-support = []

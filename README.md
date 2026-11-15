@@ -1,0 +1,105 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/ryft-logo-dark.svg">
+    <img src="assets/ryft-logo-light.svg" alt="Ryft" width="270">
+  </picture>
+</p>
+
+# Ryft
+
+Ryft is a native Git desktop client written in Rust with [GPUI](https://github.com/longbridge/gpui-kit). It reads repositories through libgit2 and runs every change and network operation through your system `git`, so SSH host aliases, credential helpers, hooks and Git LFS behave exactly as they do in a terminal.
+
+![The commit graph of a demo repository with branches, tags and a selected merge commit](assets/screenshots/main.png)
+
+## Features
+
+- **Commit graph** for large histories (100k+ commits) with colored lanes, branch / tag / remote pills, search by message, author or SHA, and keyboard navigation.
+- **Working tree**: stage, unstage or discard whole files, single hunks or selected lines; split or unified diffs with syntax highlighting; commit with amend, Undo Last Commit; live refresh when files change on disk.
+- **History**: file history and blame, tags (create, annotated or lightweight, push, delete), reset to any commit (soft, mixed, hard), cherry-pick, revert, interactive rebase.
+- **Branches**: create, switch (with stash-and-switch when local changes are in the way), rename, delete, track remote branches, check out commits.
+- **Remotes**: fetch, pull (fast-forward, fast-forward only, rebase), push with publish-to-remote, clone with progress and cancel, new repositories, auto-fetch.
+- **Profiles**: several identities (name and email, SSH key, commit signing, HTTPS accounts with tokens in the system keychain, clone folder, recent repositories). Switch from the title bar or the command palette; a banner offers to write the profile into a repository's `.git/config` when it would commit as someone else outside Ryft.
+- **Credential prompts** inside the app for HTTPS passwords and tokens, SSH key passphrases and unknown host keys.
+- **GitHub**: sign in with a one-time code in the browser (or reuse the GitHub CLI login, or paste a token); your avatar shows in the profile switcher. Pull requests (open, check out, create from a branch, merge or close, merge state and reviews), issues (create a branch from one), Actions runs with jobs, steps and logs (re-run all or failed jobs, cancel, a notification when your branch's run finishes), a CI status icon on every commit in the graph, and your repositories in the Clone dialog.
+- **Repository switcher** in the title bar and ⌘P for recent repositories.
+- **Setup assistant**: a first-run walkthrough of Git, your identity, GitHub, SSH keys and commit signing, theme and text size, fetch and pull defaults, and your first repository. Run it again from Ryft → Set Up Ryft….
+- Command palette (⌘K), keyboard shortcuts overview (⌘/), a Settings window (⌘,) with General, Appearance, Git, Profiles and Shortcuts pages, light, dark and system themes, and an About window. The main window reopens where you left it.
+
+| | | |
+| --- | --- | --- |
+| ![A split diff with syntax highlighting](assets/screenshots/diff.png) | ![The identity step of the setup assistant](assets/screenshots/setup.png) | ![The Appearance page of the Settings window](assets/screenshots/settings.png) |
+| Split diff | Setup assistant | Settings |
+
+## Requirements
+
+- Git 2.30 or newer on your `PATH` (or set its location in Settings → Git).
+- macOS 11 or newer. Linux and Windows builds compile and pass the tests in CI but haven't been tried by hand yet.
+
+## Build and run
+
+Ryft isn't packaged for download yet; build it from source with a stable Rust toolchain:
+
+```bash
+cargo run -p ryft -- /path/to/repository
+```
+
+To build a macOS app bundle:
+
+```bash
+./script/bundle-macos.sh   # builds a release and prints the path of Ryft.app
+```
+
+The script signs the bundle with your first Developer ID Application identity (else an Apple Development identity); set `RYFT_CODESIGN_IDENTITY` to pick one, or to `-` to sign ad hoc. The bundle isn't notarized.
+
+### Releases and updates
+
+`script/release.sh 0.2.0` publishes a release on GitHub (`sympact06/Ryft`). It needs a clean, pushed commit whose Cargo version is `0.2.0`, a Developer ID signature and a signed-in GitHub CLI. It builds the macOS app, tags the commit and creates a draft release with `Ryft-0.2.0-macos-arm64.zip`. The tag starts the `Release (Windows)` workflow, which builds `Ryft-0.2.0-windows-x86_64-setup.exe` with Inno Setup, uploads it with its SHA-256 and publishes the release.
+
+To only build the Windows installer, run the workflow without a tag: `gh workflow run release-windows.yml`, then `gh run download` fetches the setup and its checksum. Release builds can't be made on a Mac, because gpui compiles its DirectX shaders with the Windows SDK's `fxc.exe`.
+
+Installed copies check GitHub for a newer release shortly after launch and every 6 hours (Settings → General, or Ryft → Check for Updates…). They download it in the background, verify it (the macOS app must be signed by the same Developer ID team, the Windows installer must match its checksum) and offer Restart to Update. Copies that can't replace themselves, such as `cargo run` builds, Linux builds or an app macOS runs from a read-only translocated copy, link to the release instead.
+
+## Getting started
+
+On first launch the setup assistant checks that Git is found, asks for the name and email your commits should use, and offers to connect GitHub, pick an SSH key, choose a theme and set fetch and pull defaults. Everything it sets can be changed later in Settings. Then open a repository (⌘O), clone one (⇧⌘O) or create a new one (⌥⌘N).
+
+## Keyboard shortcuts
+
+On Linux and Windows, use Ctrl where macOS uses ⌘. ⌘/ shows every shortcut.
+
+| Shortcut | Action |
+| --- | --- |
+| ⌘K | Command palette |
+| ⌘P / ⌥⌘P | Switch repository / profile |
+| ⌘O / ⇧⌘O / ⌥⌘N | Open / clone / new repository |
+| ⌘F | Search commits |
+| ⇧⌘F / ⇧⌘L / ⇧⌘U | Fetch / pull / push |
+| ⌘B | New branch |
+| ⇧⌘S / ⇧⌘A | Stash changes / stage all |
+| ⌘R | Refresh |
+| ⌘\\ | Toggle the sidebar |
+| ⌘, | Settings |
+| ↑ ↓ or K J, Home, End, Return | Move through the graph, show the commit's details |
+| [ ] / N ⇧N / Esc | Previous and next file / change in a diff, back to the graph |
+
+## Configuration
+
+Settings, profiles and app state are TOML files in `~/Library/Application Support/dev.Ryft.Ryft` on macOS (the platform's configuration directory elsewhere). Tokens are stored in the system keychain, never in those files.
+
+- `RYFT_CONFIG_DIR` points Ryft at a different configuration folder.
+- `RYFT_LOG=debug` raises the log level.
+- `RYFT_UPDATE_API_URL` points update checks at another GitHub API, such as a local test server.
+
+## Not supported yet
+
+Submodules, worktrees, Git LFS status, verifying signed commits, file history across renames, blame of uncommitted changes, writing pull-request reviews, editing issues and GitHub Enterprise.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, checks and code style, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how Ryft is put together.
+
+The app icon is the Icon Composer document `assets/Ryft.icon`, with `assets/Ryft.icns` as a fallback. `assets/ryft-logo-dark.svg`, `assets/ryft-logo-light.svg` and `assets/ryft-icon.svg` are the logo and a flat icon for documentation.
+
+## License
+
+AGPL-3.0-or-later. See [LICENSE](LICENSE).

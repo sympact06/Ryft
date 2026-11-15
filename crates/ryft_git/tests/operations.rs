@@ -1,0 +1,1294 @@
+use std::sync::{Arc, atomic::AtomicBool};
+
+use ryft_git::{
+    ChangeKind, CommandErrorKind, ConflictSide, ExecContext, FilePatch, GitError, HeadState,
+    Identity, Operation, OperationOutcome, ParsedPatch, PatchKind, Progress, PullStrategy,
+    ResetMode, RunOptions, SequenceKind, SequenceState, StatusEntry, SwitchTarget,
+    clone_repository, init_repository, load_snapshot, load_status, parse_patch, partial_patch,
+    staged_file_patch,
+    test_support::{TestRepo, file_url},
+    unstaged_file_patch,
+};
+
+fn current_branch(repo: &TestRepo) -> String {
+    repo.git(&["branch", "--show-current"])
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn create_branch_with_and_without_checkout() {
+    let repo = base_repo();
+    let head = repo.head().unwrap().to_string();
+    run(
+        &repo,
+        Operation::CreateBranch {
+            name: "feature/one".into(),
+            start: head.clone(),
+            checkout: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(current_branch(&repo), "feature/one");
+    run(
+        &repo,
+        Operation::CreateBranch {
+            name: "feature/two".into(),
+            start: "HEAD".into(),
+            checkout: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(current_branch(&repo), "feature/one");
+    let snapshot = load_snapshot(repo.workdir()).unwrap();
+    assert!(snapshot.local_branch("feature/two").is_some());
+}
+
+#[test]
+fn switch_tracks_remote_branches_and_detaches() {
+    let repo = base_repo();
+    let _remote = repo.bare_remote().unwrap();
+    repo.git(&["switch", "-q", "-c", "topic"]).unwrap();
+    repo.write("topic.txt", "topic\n").unwrap();
+    repo.commit_all("Topic").unwrap();
+    repo.git(&["push", "-q", "origin", "topic"]).unwrap();
+    repo.git(&["switch", "-q", "main"]).unwrap();
+    repo.git(&["branch", "-q", "-D", "topic"]).unwrap();
+    repo.git(&["fetch", "-q", "origin"]).unwrap();
+
+    run(
+        &repo,
+        Operation::Switch(SwitchTarget::Remote {
+            remote: "origin".into(),
+            branch: "topic".into(),
+        }),
+    )
+    .unwrap();
+    let snapshot = load_snapshot(repo.workdir()).unwrap();
+    match &snapshot.head {
+        HeadState::Branch { name, upstream, .. } => {
+            assert_eq!(name, "topic");
+            let upstream = upstream.as_ref().unwrap();
+            assert_eq!(
+                (upstream.remote.as_str(), upstream.branch.as_str()),
+                ("origin", "topic")
+            );
+        }
+        other => panic!("unexpected head {other:?}"),
+    }
+
+    let first = repo.git(&["rev-parse", "main"]).unwrap();
+    let first = ryft_git::Oid::from_str(first.trim()).unwrap();
+    run(&repo, Operation::Switch(SwitchTarget::Detached(first))).unwrap();
+    assert_eq!(
+        load_snapshot(repo.workdir()).unwrap().head,
+        HeadState::Detached { oid: first }
+    );
+    run(&repo, Operation::Switch(SwitchTarget::Local("main".into()))).unwrap();
+    assert_eq!(current_branch(&repo), "main");
+}
+
+#[test]
+fn rename_and_delete_branches() {
+    let repo = base_repo();
+    repo.git(&["branch", "merged"]).unwrap();
+    run(
+        &repo,
+        Operation::RenameBranch {
+            old: "merged".into(),
+            new: "renamed".into(),
+        },
+    )
+    .unwrap();
+    let snapshot = load_snapshot(repo.workdir()).unwrap();
+    assert!(snapshot.local_branch("merged").is_none());
+    assert!(snapshot.local_branch("renamed").is_some());
+    run(
+        &repo,
+        Operation::DeleteBranch {
+            name: "renamed".into(),
+            force: false,
+        },
+    )
+    .unwrap();
+
+    repo.git(&["switch", "-q", "-c", "unmerged"]).unwrap();
+    repo.write("extra.txt", "extra\n").unwrap();
+    repo.commit_all("Unmerged work").unwrap();
+    repo.git(&["switch", "-q", "main"]).unwrap();
+    let result = run(
+        &repo,
+        Operation::DeleteBranch {
+            name: "unmerged".into(),
+            force: false,
+        },
+    );
+    assert_eq!(command_kind(result), CommandErrorKind::NotFullyMerged);
+    run(
+        &repo,
+        Operation::DeleteBranch {
+            name: "unmerged".into(),
+            force: true,
+        },
+    )
+    .unwrap();
+    let snapshot = load_snapshot(repo.workdir()).unwrap();
+    assert_eq!(snapshot.local_branches.len(), 1);
+}
+
+fn diverging_branches() -> TestRepo {
+    let repo = base_repo();
+    repo.git(&["switch", "-q", "-c", "other"]).unwrap();
+    repo.write("modified.txt", "other side\n").unwrap();
+    repo.commit_all("Other").unwrap();
+    repo.git(&["switch", "-q", "main"]).unwrap();
+    repo
+}
+
+#[test]
+fn switch_with_conflicting_changes_would_overwrite() {
+    let repo = diverging_branches();
+    repo.write("modified.txt", "local edit\n").unwrap();
+    let result = run(
+        &repo,
+        Operation::Switch(SwitchTarget::Local("other".into())),
+    );
+    assert_eq!(command_kind(result), CommandErrorKind::WouldOverwrite);
+    assert_eq!(current_branch(&repo), "main");
+}
+
+#[test]
+fn stash_and_switch_reapplies_or_keeps_the_stash() {
+    let repo = diverging_branches();
+    repo.write("partial.txt", "a\nb\nc\nlocal\n").unwrap();
+    repo.write("untracked.txt", "new\n").unwrap();
+    let outcome = run(
+        &repo,
+        Operation::StashAndSwitch(SwitchTarget::Local("other".into())),
+    )
+    .unwrap();
+    assert_eq!(outcome, OperationOutcome::Done);
+    assert_eq!(current_branch(&repo), "other");
+    assert_eq!(
+        std::fs::read_to_string(repo.workdir().join("partial.txt")).unwrap(),
+        "a\nb\nc\nlocal\n"
+    );
+    assert!(repo.workdir().join("untracked.txt").exists());
+    assert!(load_snapshot(repo.workdir()).unwrap().stashes.is_empty());
+
+    run(
+        &repo,
+        Operation::Discard {
+            tracked: vec!["partial.txt".into()],
+            untracked: vec!["untracked.txt".into()],
+        },
+    )
+    .unwrap();
+    repo.write("modified.txt", "conflicting local edit\n")
+        .unwrap();
+    let outcome = run(
+        &repo,
+        Operation::StashAndSwitch(SwitchTarget::Local("main".into())),
+    )
+    .unwrap();
+    assert_eq!(outcome, OperationOutcome::StashPopConflicted);
+    assert_eq!(current_branch(&repo), "main");
+    let snapshot = load_snapshot(repo.workdir()).unwrap();
+    assert_eq!(snapshot.stashes.len(), 1);
+    assert!(snapshot.stashes[0].message.contains("Ryft: auto-stash"));
+}
+
+fn run(repo: &TestRepo, operation: Operation) -> Result<OperationOutcome, GitError> {
+    operation.run(
+        &repo.git,
+        &repo.location,
+        &repo.context(),
+        RunOptions::default(),
+    )
+}
+
+fn run_with_context(
+    repo: &TestRepo,
+    operation: Operation,
+    context: &ExecContext,
+) -> Result<OperationOutcome, GitError> {
+    operation.run(&repo.git, &repo.location, context, RunOptions::default())
+}
+
+fn kinds(entries: &[StatusEntry]) -> Vec<(String, ChangeKind)> {
+    entries
+        .iter()
+        .map(|entry| (entry.path.clone(), entry.kind))
+        .collect()
+}
+
+fn command_kind(result: Result<OperationOutcome, GitError>) -> CommandErrorKind {
+    match result {
+        Err(GitError::Command(error)) => error.kind,
+        other => panic!("expected a command error, got {other:?}"),
+    }
+}
+
+fn base_repo() -> TestRepo {
+    let repo = TestRepo::new().unwrap();
+    repo.write("modified.txt", "one\n").unwrap();
+    repo.write("deleted.txt", "gone soon\n").unwrap();
+    repo.write(
+        "renamed_old.txt",
+        &(0..30).map(|ix| format!("line {ix}\n")).collect::<String>(),
+    )
+    .unwrap();
+    repo.write("partial.txt", "a\nb\nc\n").unwrap();
+    repo.commit_all("Initial").unwrap();
+    repo
+}
+
+#[test]
+fn status_reports_every_change_kind() {
+    let repo = base_repo();
+    repo.write("modified.txt", "two\n").unwrap();
+    std::fs::remove_file(repo.workdir().join("deleted.txt")).unwrap();
+    repo.git(&["mv", "renamed_old.txt", "renamed_new.txt"])
+        .unwrap();
+    repo.write("added.txt", "new\n").unwrap();
+    repo.git(&["add", "added.txt"]).unwrap();
+    repo.write("untracked.txt", "untracked\n").unwrap();
+    repo.write("partial.txt", "a\nB\nc\n").unwrap();
+    repo.git(&["add", "partial.txt"]).unwrap();
+    repo.write("partial.txt", "a\nB\nC\n").unwrap();
+
+    let status = load_status(repo.workdir()).unwrap();
+    assert_eq!(
+        kinds(&status.staged),
+        vec![
+            ("added.txt".to_string(), ChangeKind::Added),
+            ("partial.txt".to_string(), ChangeKind::Modified),
+            ("renamed_new.txt".to_string(), ChangeKind::Renamed),
+        ]
+    );
+    let renamed = status
+        .staged
+        .iter()
+        .find(|entry| entry.kind == ChangeKind::Renamed)
+        .unwrap();
+    assert_eq!(renamed.old_path.as_deref(), Some("renamed_old.txt"));
+    assert_eq!(
+        kinds(&status.unstaged),
+        vec![
+            ("deleted.txt".to_string(), ChangeKind::Deleted),
+            ("modified.txt".to_string(), ChangeKind::Modified),
+            ("partial.txt".to_string(), ChangeKind::Modified),
+            ("untracked.txt".to_string(), ChangeKind::Untracked),
+        ]
+    );
+    assert!(status.conflicted.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn status_reports_typechange() {
+    let repo = base_repo();
+    std::fs::remove_file(repo.workdir().join("modified.txt")).unwrap();
+    std::os::unix::fs::symlink("partial.txt", repo.workdir().join("modified.txt")).unwrap();
+    let status = load_status(repo.workdir()).unwrap();
+    assert_eq!(
+        kinds(&status.unstaged),
+        vec![("modified.txt".to_string(), ChangeKind::Typechange)]
+    );
+}
+
+#[test]
+fn stage_and_unstage_single_files_and_everything() {
+    let repo = base_repo();
+    repo.write("modified.txt", "two\n").unwrap();
+    repo.write("untracked.txt", "new\n").unwrap();
+
+    run(&repo, Operation::Stage(vec!["untracked.txt".into()])).unwrap();
+    let status = load_status(repo.workdir()).unwrap();
+    assert_eq!(
+        kinds(&status.staged),
+        vec![("untracked.txt".to_string(), ChangeKind::Added)]
+    );
+    assert_eq!(
+        kinds(&status.unstaged),
+        vec![("modified.txt".to_string(), ChangeKind::Modified)]
+    );
+
+    run(&repo, Operation::Unstage(vec!["untracked.txt".into()])).unwrap();
+    let status = load_status(repo.workdir()).unwrap();
+    assert!(status.staged.is_empty());
+    assert_eq!(status.unstaged.len(), 2);
+
+    run(&repo, Operation::StageAll).unwrap();
+    let status = load_status(repo.workdir()).unwrap();
+    assert_eq!(status.staged.len(), 2);
+    assert!(status.unstaged.is_empty());
+
+    run(&repo, Operation::UnstageAll).unwrap();
+    let status = load_status(repo.workdir()).unwrap();
+    assert!(status.staged.is_empty());
+    assert_eq!(status.unstaged.len(), 2);
+}
+
+#[test]
+fn unstage_on_unborn_head() {
+    let repo = TestRepo::new().unwrap();
+    repo.write("first.txt", "first\n").unwrap();
+    repo.write("second.txt", "second\n").unwrap();
+    run(&repo, Operation::StageAll).unwrap();
+    run(&repo, Operation::Unstage(vec!["first.txt".into()])).unwrap();
+    let status = load_status(repo.workdir()).unwrap();
+    assert_eq!(
+        kinds(&status.staged),
+        vec![("second.txt".to_string(), ChangeKind::Added)]
+    );
+    assert_eq!(
+        kinds(&status.unstaged),
+        vec![("first.txt".to_string(), ChangeKind::Untracked)]
+    );
+    run(&repo, Operation::UnstageAll).unwrap();
+    assert!(load_status(repo.workdir()).unwrap().staged.is_empty());
+}
+
+#[test]
+fn discard_tracked_and_untracked() {
+    let repo = base_repo();
+    repo.write("modified.txt", "changed\n").unwrap();
+    std::fs::remove_file(repo.workdir().join("deleted.txt")).unwrap();
+    repo.write("scratch/untracked.txt", "junk\n").unwrap();
+    run(
+        &repo,
+        Operation::Discard {
+            tracked: vec!["modified.txt".into(), "deleted.txt".into()],
+            untracked: vec!["scratch/untracked.txt".into()],
+        },
+    )
+    .unwrap();
+    assert!(load_status(repo.workdir()).unwrap().is_clean());
+    assert_eq!(
+        std::fs::read_to_string(repo.workdir().join("modified.txt")).unwrap(),
+        "one\n"
+    );
+    assert!(repo.workdir().join("deleted.txt").exists());
+}
+
+#[test]
+fn commit_uses_the_context_identity() {
+    let repo = base_repo();
+    repo.write("modified.txt", "two\n").unwrap();
+    run(&repo, Operation::StageAll).unwrap();
+    let mut context = repo.context();
+    context.identity = Some(Identity {
+        name: "Work Persona".into(),
+        email: "work@example.com".into(),
+    });
+    run_with_context(
+        &repo,
+        Operation::Commit {
+            message: "Change modified\n\nWith a body".into(),
+            amend: false,
+        },
+        &context,
+    )
+    .unwrap();
+    assert_eq!(
+        repo.git(&["log", "-1", "--format=%an <%ae>|%cn <%ce>|%s|%b"])
+            .unwrap()
+            .trim(),
+        "Work Persona <work@example.com>|Work Persona <work@example.com>|Change modified|With a body"
+    );
+}
+
+#[test]
+fn amend_rewrites_the_last_commit() {
+    let repo = base_repo();
+    let before = repo.head().unwrap();
+    repo.write("modified.txt", "two\n").unwrap();
+    run(&repo, Operation::StageAll).unwrap();
+    run(
+        &repo,
+        Operation::Commit {
+            message: "Initial, amended".into(),
+            amend: true,
+        },
+    )
+    .unwrap();
+    assert_ne!(repo.head().unwrap(), before);
+    assert_eq!(
+        repo.git(&["log", "--format=%s"]).unwrap().trim(),
+        "Initial, amended"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn commit_runs_hooks() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let repo = base_repo();
+    let hook = repo.location.git_dir.join("hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\necho ran > \"$(git rev-parse --git-dir)/hook-marker\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    repo.write("modified.txt", "two\n").unwrap();
+    run(&repo, Operation::StageAll).unwrap();
+    run(
+        &repo,
+        Operation::Commit {
+            message: "With hook".into(),
+            amend: false,
+        },
+    )
+    .unwrap();
+    assert!(repo.location.git_dir.join("hook-marker").exists());
+}
+
+#[test]
+fn commit_with_nothing_staged_is_classified() {
+    let repo = base_repo();
+    let result = run(
+        &repo,
+        Operation::Commit {
+            message: "Nothing".into(),
+            amend: false,
+        },
+    );
+    assert_eq!(command_kind(result), CommandErrorKind::NothingToCommit);
+}
+
+#[test]
+fn index_lock_is_classified() {
+    let repo = base_repo();
+    repo.write("modified.txt", "two\n").unwrap();
+    std::fs::write(repo.location.git_dir.join("index.lock"), "").unwrap();
+    let result = run(&repo, Operation::Stage(vec!["modified.txt".into()]));
+    assert_eq!(command_kind(result), CommandErrorKind::Locked);
+}
+
+#[test]
+fn paths_are_literal() {
+    let repo = base_repo();
+    let names = [
+        "with space.txt",
+        "-leading-dash.txt",
+        "star*.txt",
+        "bracket[1].txt",
+    ];
+    for name in names {
+        repo.write(name, "content\n").unwrap();
+    }
+    // A glob would also match these if pathspecs were not literal.
+    repo.write("starX.txt", "content\n").unwrap();
+    repo.write("bracket1.txt", "content\n").unwrap();
+    run(
+        &repo,
+        Operation::Stage(names.iter().map(|name| name.to_string()).collect()),
+    )
+    .unwrap();
+    let status = load_status(repo.workdir()).unwrap();
+    let mut staged: Vec<String> = status
+        .staged
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect();
+    staged.sort();
+    let mut expected: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+    expected.sort();
+    assert_eq!(staged, expected);
+
+    run(
+        &repo,
+        Operation::Unstage(vec!["star*.txt".into(), "-leading-dash.txt".into()]),
+    )
+    .unwrap();
+    let status = load_status(repo.workdir()).unwrap();
+    assert_eq!(status.staged.len(), 2);
+
+    run(
+        &repo,
+        Operation::Discard {
+            tracked: Vec::new(),
+            untracked: vec!["star*.txt".into(), "-leading-dash.txt".into()],
+        },
+    )
+    .unwrap();
+    assert!(!repo.workdir().join("star*.txt").exists());
+    assert!(repo.workdir().join("starX.txt").exists());
+    assert!(!repo.workdir().join("-leading-dash.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn cancel_stops_the_command_and_its_children() {
+    use std::{
+        os::unix::fs::PermissionsExt as _,
+        sync::atomic::Ordering,
+        time::{Duration, Instant},
+    };
+
+    let repo = base_repo();
+    let hook = repo.location.git_dir.join("hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nsleep 30\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    repo.write("modified.txt", "two\n").unwrap();
+    run(&repo, Operation::StageAll).unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let trigger = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        trigger.store(true, Ordering::Relaxed);
+    });
+    let start = Instant::now();
+    let result = Operation::Commit {
+        message: "Slow".into(),
+        amend: false,
+    }
+    .run(
+        &repo.git,
+        &repo.location,
+        &repo.context(),
+        RunOptions {
+            cancel: Some(cancel),
+            ..RunOptions::default()
+        },
+    );
+    assert_eq!(command_kind(result), CommandErrorKind::Cancelled);
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+/// A repository with a published `main`, plus a second clone of the same
+/// remote acting as another developer.
+struct Published {
+    repo: TestRepo,
+    remote: TestRepo,
+    other: TestRepo,
+}
+
+fn published() -> Published {
+    let repo = base_repo();
+    let remote = repo.bare_remote().unwrap();
+    repo.git(&["push", "-q", "-u", "origin", "main"]).unwrap();
+    let other = repo.clone_from(&remote.remote_url()).unwrap();
+    Published {
+        repo,
+        remote,
+        other,
+    }
+}
+
+fn rev(repo: &TestRepo, reference: &str) -> String {
+    repo.git(&["rev-parse", reference])
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn fetch_updates_remote_tracking_refs() {
+    let fixture = published();
+    fixture.other.write("modified.txt", "from other\n").unwrap();
+    fixture.other.commit_all("Other work").unwrap();
+    fixture.other.git(&["push", "-q"]).unwrap();
+    assert_ne!(
+        rev(&fixture.repo, "origin/main"),
+        rev(&fixture.other, "HEAD")
+    );
+    run(&fixture.repo, Operation::Fetch).unwrap();
+    assert_eq!(
+        rev(&fixture.repo, "origin/main"),
+        rev(&fixture.other, "HEAD")
+    );
+    assert_eq!(
+        fixture.remote.location.git_dir,
+        fixture.remote.location.workdir
+    );
+}
+
+#[test]
+fn fetch_pull_request_creates_a_local_branch_from_the_pull_ref() {
+    let fixture = published();
+    fixture
+        .other
+        .write("contribution.txt", "from a fork\n")
+        .unwrap();
+    let contribution = fixture.other.commit_all("Contribution").unwrap();
+    // GitHub exposes every pull request head as refs/pull/<number>/head.
+    fixture
+        .other
+        .git(&["push", "-q", "origin", "HEAD:refs/pull/7/head"])
+        .unwrap();
+    run(
+        &fixture.repo,
+        Operation::FetchPullRequest {
+            remote: "origin".into(),
+            number: 7,
+            branch: "pr/7".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(rev(&fixture.repo, "pr/7"), contribution.to_string());
+    assert_eq!(current_branch(&fixture.repo), "main");
+}
+
+#[test]
+fn pull_fast_forward_only_and_rebase() {
+    let fixture = published();
+    fixture.other.write("modified.txt", "from other\n").unwrap();
+    fixture.other.commit_all("Other work").unwrap();
+    fixture.other.git(&["push", "-q"]).unwrap();
+    run(
+        &fixture.repo,
+        Operation::Pull(PullStrategy::FastForwardIfPossible),
+    )
+    .unwrap();
+    assert_eq!(rev(&fixture.repo, "HEAD"), rev(&fixture.other, "HEAD"));
+
+    fixture
+        .other
+        .write("deleted.txt", "changed by other\n")
+        .unwrap();
+    fixture.other.commit_all("More other work").unwrap();
+    fixture.other.git(&["push", "-q"]).unwrap();
+    fixture
+        .repo
+        .write("partial.txt", "a\nb\nc\nmine\n")
+        .unwrap();
+    fixture.repo.commit_all("Local work").unwrap();
+    let result = run(
+        &fixture.repo,
+        Operation::Pull(PullStrategy::FastForwardOnly),
+    );
+    assert_eq!(command_kind(result), CommandErrorKind::Diverged);
+
+    run(&fixture.repo, Operation::Pull(PullStrategy::Rebase)).unwrap();
+    assert_eq!(rev(&fixture.repo, "HEAD~1"), rev(&fixture.other, "HEAD"));
+    assert_eq!(
+        fixture
+            .repo
+            .git(&["log", "-1", "--format=%s"])
+            .unwrap()
+            .trim(),
+        "Local work"
+    );
+}
+
+#[test]
+fn push_publishes_new_branches_and_reports_rejections() {
+    let fixture = published();
+    fixture.repo.git(&["switch", "-q", "-c", "topic"]).unwrap();
+    fixture.repo.write("topic.txt", "topic\n").unwrap();
+    fixture.repo.commit_all("Topic").unwrap();
+    run(
+        &fixture.repo,
+        Operation::Push {
+            remote: "origin".into(),
+            local_branch: "topic".into(),
+            remote_branch: "topic".into(),
+            set_upstream: true,
+        },
+    )
+    .unwrap();
+    let snapshot = load_snapshot(fixture.repo.workdir()).unwrap();
+    let upstream = snapshot.head_upstream().unwrap();
+    assert_eq!(
+        (upstream.remote.as_str(), upstream.branch.as_str()),
+        ("origin", "topic")
+    );
+    assert!(snapshot.head_is_published);
+
+    fixture.other.write("modified.txt", "from other\n").unwrap();
+    fixture.other.commit_all("Other work").unwrap();
+    fixture.other.git(&["push", "-q"]).unwrap();
+    fixture.repo.git(&["switch", "-q", "main"]).unwrap();
+    fixture
+        .repo
+        .write("partial.txt", "a\nb\nc\nmine\n")
+        .unwrap();
+    fixture.repo.commit_all("Local work").unwrap();
+    let result = run(
+        &fixture.repo,
+        Operation::Push {
+            remote: "origin".into(),
+            local_branch: "main".into(),
+            remote_branch: "main".into(),
+            set_upstream: false,
+        },
+    );
+    assert_eq!(command_kind(result), CommandErrorKind::Rejected);
+
+    run(
+        &fixture.repo,
+        Operation::DeleteRemoteBranch {
+            remote: "origin".into(),
+            branch: "topic".into(),
+        },
+    )
+    .unwrap();
+    assert!(
+        fixture
+            .remote
+            .git(&["branch", "--list", "topic"])
+            .unwrap()
+            .trim()
+            .is_empty()
+    );
+}
+
+fn remote_with_history(commits: usize) -> TestRepo {
+    let repo = TestRepo::new().unwrap();
+    ryft_git::test_support::generate_large_history(repo.workdir(), commits).unwrap();
+    repo
+}
+
+#[test]
+fn clone_reports_progress_and_sets_origin() {
+    let source = remote_with_history(300);
+    let parent = tempfile::tempdir().unwrap();
+    let mut phases = Vec::new();
+    let mut on_progress = |progress: Progress| phases.push(progress);
+    let destination = clone_repository(
+        &source.git,
+        parent.path(),
+        &file_url(source.workdir()),
+        "copy",
+        &source.context(),
+        RunOptions {
+            on_progress: Some(&mut on_progress),
+            ..RunOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(destination, parent.path().join("copy"));
+    assert!(phases.iter().any(|progress| progress.percent.is_some()));
+    let snapshot = load_snapshot(&destination).unwrap();
+    assert_eq!(snapshot.remotes[0].name, "origin");
+    assert_eq!(
+        rev(&source, "HEAD"),
+        snapshot.head_oid().unwrap().to_string()
+    );
+
+    let again = clone_repository(
+        &source.git,
+        parent.path(),
+        &file_url(source.workdir()),
+        "copy",
+        &source.context(),
+        RunOptions::default(),
+    );
+    match again {
+        Err(GitError::Invalid(message)) => assert!(message.ends_with("already exists")),
+        other => panic!("expected an existing destination error, got {other:?}"),
+    }
+}
+
+#[test]
+fn cancelled_clone_reports_cancelled() {
+    let source = remote_with_history(50);
+    let parent = tempfile::tempdir().unwrap();
+    let result = clone_repository(
+        &source.git,
+        parent.path(),
+        &file_url(source.workdir()),
+        "copy",
+        &source.context(),
+        RunOptions {
+            cancel: Some(Arc::new(AtomicBool::new(true))),
+            ..RunOptions::default()
+        },
+    );
+    match result {
+        Err(GitError::Command(error)) => assert_eq!(error.kind, CommandErrorKind::Cancelled),
+        other => panic!("expected cancellation, got {other:?}"),
+    }
+    assert!(!parent.path().join("copy").exists());
+}
+
+#[test]
+fn init_creates_a_repository_on_the_requested_branch() {
+    let repo = TestRepo::new().unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("fresh");
+    init_repository(&repo.git, &path, "trunk").unwrap();
+    let snapshot = load_snapshot(&path).unwrap();
+    assert_eq!(
+        snapshot.head,
+        HeadState::Unborn {
+            name: "trunk".into()
+        }
+    );
+}
+
+fn subjects(repo: &TestRepo, range: &str) -> Vec<String> {
+    repo.git(&["log", "--format=%s", range])
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn stash_push_apply_pop_and_drop() {
+    let repo = base_repo();
+    repo.write("modified.txt", "first stash\n").unwrap();
+    run(
+        &repo,
+        Operation::StashPush {
+            message: Some("First".into()),
+            include_untracked: false,
+        },
+    )
+    .unwrap();
+    repo.write("modified.txt", "second stash\n").unwrap();
+    repo.write("untracked.txt", "new\n").unwrap();
+    run(
+        &repo,
+        Operation::StashPush {
+            message: Some("Second".into()),
+            include_untracked: true,
+        },
+    )
+    .unwrap();
+    assert!(load_status(repo.workdir()).unwrap().is_clean());
+    let stashes = load_snapshot(repo.workdir()).unwrap().stashes;
+    let messages: Vec<_> = stashes
+        .iter()
+        .map(|stash| {
+            (
+                stash.index,
+                stash.message.ends_with("Second") || stash.message.ends_with("First"),
+            )
+        })
+        .collect();
+    assert_eq!(messages, vec![(0, true), (1, true)]);
+    assert!(stashes[0].message.ends_with("Second"));
+    assert!(stashes[1].message.ends_with("First"));
+
+    run(&repo, Operation::StashApply(1)).unwrap();
+    assert_eq!(repo.read("modified.txt").unwrap(), "first stash\n");
+    assert_eq!(load_snapshot(repo.workdir()).unwrap().stashes.len(), 2);
+    repo.git(&["checkout", "--", "modified.txt"]).unwrap();
+
+    run(&repo, Operation::StashPop(0)).unwrap();
+    assert_eq!(repo.read("modified.txt").unwrap(), "second stash\n");
+    assert_eq!(repo.read("untracked.txt").unwrap(), "new\n");
+    let remaining = load_snapshot(repo.workdir()).unwrap().stashes;
+    assert_eq!(remaining.len(), 1);
+    assert!(remaining[0].message.ends_with("First"));
+
+    run(&repo, Operation::StashDrop(0)).unwrap();
+    assert!(load_snapshot(repo.workdir()).unwrap().stashes.is_empty());
+}
+
+/// `main` and `other` both change `f.txt` after a shared base.
+fn conflicting_branches() -> TestRepo {
+    let repo = TestRepo::new().unwrap();
+    repo.write("f.txt", "base\n").unwrap();
+    repo.commit_all("Base").unwrap();
+    repo.git(&["switch", "-q", "-c", "other"]).unwrap();
+    repo.write("f.txt", "theirs\n").unwrap();
+    repo.commit_all("Theirs").unwrap();
+    repo.git(&["switch", "-q", "main"]).unwrap();
+    repo.write("f.txt", "ours\n").unwrap();
+    repo.commit_all("Ours").unwrap();
+    repo
+}
+
+#[test]
+fn clean_merge_creates_a_merge_commit() {
+    let repo = base_repo();
+    repo.git(&["switch", "-q", "-c", "topic"]).unwrap();
+    repo.write("topic.txt", "topic\n").unwrap();
+    repo.commit_all("Topic").unwrap();
+    repo.git(&["switch", "-q", "main"]).unwrap();
+    repo.write("main.txt", "main\n").unwrap();
+    repo.commit_all("Main").unwrap();
+    run(
+        &repo,
+        Operation::Merge {
+            reference: "topic".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(rev(&repo, "HEAD^2"), rev(&repo, "topic"));
+    assert_eq!(
+        load_snapshot(repo.workdir()).unwrap().state,
+        SequenceState::Clean
+    );
+}
+
+#[test]
+fn merge_conflicts_can_be_aborted_or_resolved_and_continued() {
+    let repo = conflicting_branches();
+    let ours = rev(&repo, "HEAD");
+    let merge = Operation::Merge {
+        reference: "other".into(),
+    };
+    assert_eq!(
+        command_kind(run(&repo, merge.clone())),
+        CommandErrorKind::Conflict
+    );
+    let snapshot = load_snapshot(repo.workdir()).unwrap();
+    assert_eq!(snapshot.state, SequenceState::Merge);
+    let status = load_status(repo.workdir()).unwrap();
+    assert_eq!(
+        status
+            .conflicted
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["f.txt"]
+    );
+
+    run(&repo, Operation::Abort(SequenceKind::Merge)).unwrap();
+    assert_eq!(
+        load_snapshot(repo.workdir()).unwrap().state,
+        SequenceState::Clean
+    );
+    assert_eq!(rev(&repo, "HEAD"), ours);
+    assert_eq!(repo.read("f.txt").unwrap(), "ours\n");
+
+    assert_eq!(command_kind(run(&repo, merge)), CommandErrorKind::Conflict);
+    repo.write("f.txt", "ours and theirs\n").unwrap();
+    run(&repo, Operation::MarkResolved(vec!["f.txt".into()])).unwrap();
+    assert!(load_status(repo.workdir()).unwrap().conflicted.is_empty());
+    run(&repo, Operation::Continue(SequenceKind::Merge, None)).unwrap();
+    assert_eq!(
+        load_snapshot(repo.workdir()).unwrap().state,
+        SequenceState::Clean
+    );
+    assert_eq!(rev(&repo, "HEAD^1"), ours);
+    assert_eq!(rev(&repo, "HEAD^2"), rev(&repo, "other"));
+    assert_eq!(repo.read("f.txt").unwrap(), "ours and theirs\n");
+    assert_eq!(
+        repo.git(&["log", "-1", "--format=%B"]).unwrap().trim(),
+        "Merge branch 'other'"
+    );
+}
+
+#[test]
+fn take_side_resolves_with_one_version() {
+    let repo = conflicting_branches();
+    let merge = Operation::Merge {
+        reference: "other".into(),
+    };
+    assert_eq!(command_kind(run(&repo, merge)), CommandErrorKind::Conflict);
+    run(
+        &repo,
+        Operation::TakeSide {
+            path: "f.txt".into(),
+            side: ConflictSide::Theirs,
+        },
+    )
+    .unwrap();
+    assert_eq!(repo.read("f.txt").unwrap(), "theirs\n");
+    assert!(load_status(repo.workdir()).unwrap().conflicted.is_empty());
+}
+
+#[test]
+fn cherry_pick_and_revert_including_merge_commits() {
+    let repo = base_repo();
+    repo.git(&["switch", "-q", "-c", "topic"]).unwrap();
+    repo.write("topic.txt", "topic\n").unwrap();
+    let topic = repo.commit_all("Topic").unwrap();
+    repo.git(&["switch", "-q", "main"]).unwrap();
+    run(
+        &repo,
+        Operation::CherryPick {
+            oid: topic,
+            mainline: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(subjects(&repo, "-1"), vec!["Topic"]);
+    assert_eq!(repo.read("topic.txt").unwrap(), "topic\n");
+
+    let picked = repo.head().unwrap();
+    run(
+        &repo,
+        Operation::Revert {
+            oid: picked,
+            mainline: false,
+        },
+    )
+    .unwrap();
+    assert!(subjects(&repo, "-1")[0].starts_with("Revert \"Topic\""));
+    assert!(repo.read("topic.txt").is_err());
+
+    repo.git(&["switch", "-q", "-c", "feature"]).unwrap();
+    repo.write("feature.txt", "feature\n").unwrap();
+    repo.commit_all("Feature").unwrap();
+    repo.git(&["switch", "-q", "main"]).unwrap();
+    repo.git(&["merge", "-q", "--no-ff", "feature", "-m", "Merge feature"])
+        .unwrap();
+    let merge = repo.head().unwrap();
+    run(
+        &repo,
+        Operation::Revert {
+            oid: merge,
+            mainline: true,
+        },
+    )
+    .unwrap();
+    assert!(repo.read("feature.txt").is_err());
+    repo.git(&["switch", "-q", "-c", "elsewhere", "HEAD~2"])
+        .unwrap();
+    run(
+        &repo,
+        Operation::CherryPick {
+            oid: merge,
+            mainline: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(repo.read("feature.txt").unwrap(), "feature\n");
+}
+
+#[test]
+fn rebase_with_a_conflict_continues_after_resolution() {
+    let repo = conflicting_branches();
+    repo.git(&["switch", "-q", "other"]).unwrap();
+    let result = run(
+        &repo,
+        Operation::Rebase {
+            onto: "main".into(),
+        },
+    );
+    assert_eq!(command_kind(result), CommandErrorKind::Conflict);
+    assert_eq!(
+        load_snapshot(repo.workdir()).unwrap().state,
+        SequenceState::Rebase
+    );
+    repo.write("f.txt", "ours then theirs\n").unwrap();
+    run(&repo, Operation::MarkResolved(vec!["f.txt".into()])).unwrap();
+    run(&repo, Operation::Continue(SequenceKind::Rebase, None)).unwrap();
+    assert_eq!(
+        load_snapshot(repo.workdir()).unwrap().state,
+        SequenceState::Clean
+    );
+    assert_eq!(subjects(&repo, "HEAD"), vec!["Theirs", "Ours", "Base"]);
+    assert_eq!(current_branch(&repo), "other");
+}
+
+#[test]
+fn tags_are_created_pushed_and_deleted() {
+    let fixture = published();
+    let head = rev(&fixture.repo, "HEAD");
+    run(
+        &fixture.repo,
+        Operation::CreateTag {
+            name: "v1.0".into(),
+            target: head.clone(),
+            message: Some("First release\n\nWith notes".into()),
+        },
+    )
+    .unwrap();
+    run(
+        &fixture.repo,
+        Operation::CreateTag {
+            name: "light".into(),
+            target: "HEAD".into(),
+            message: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        fixture
+            .repo
+            .git(&["cat-file", "-t", "v1.0"])
+            .unwrap()
+            .trim(),
+        "tag"
+    );
+    assert_eq!(rev(&fixture.repo, "v1.0^{commit}"), head);
+    assert_eq!(
+        fixture
+            .repo
+            .git(&["tag", "-l", "--format=%(contents)", "v1.0"])
+            .unwrap()
+            .trim(),
+        "First release\n\nWith notes"
+    );
+    assert_eq!(
+        fixture
+            .repo
+            .git(&["cat-file", "-t", "light"])
+            .unwrap()
+            .trim(),
+        "commit"
+    );
+
+    let push = Operation::PushTag {
+        remote: "origin".into(),
+        name: "v1.0".into(),
+    };
+    assert!(push.is_network());
+    run(&fixture.repo, push).unwrap();
+    assert_eq!(rev(&fixture.remote, "v1.0^{commit}"), head);
+    run(
+        &fixture.repo,
+        Operation::DeleteRemoteTag {
+            remote: "origin".into(),
+            name: "v1.0".into(),
+        },
+    )
+    .unwrap();
+    assert!(
+        fixture
+            .remote
+            .git(&["tag", "-l"])
+            .unwrap()
+            .trim()
+            .is_empty()
+    );
+    run(
+        &fixture.repo,
+        Operation::DeleteTag {
+            name: "light".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(fixture.repo.git(&["tag", "-l"]).unwrap().trim(), "v1.0");
+}
+
+#[test]
+fn reset_modes_move_the_branch() {
+    let repo = base_repo();
+    let first = repo.head().unwrap();
+    repo.write("modified.txt", "two\n").unwrap();
+    repo.commit_all("Second").unwrap();
+    repo.write("modified.txt", "three\n").unwrap();
+    repo.commit_all("Third").unwrap();
+
+    run(
+        &repo,
+        Operation::Reset {
+            target: "HEAD~1".into(),
+            mode: ResetMode::Soft,
+        },
+    )
+    .unwrap();
+    assert_eq!(subjects(&repo, "HEAD"), vec!["Second", "Initial"]);
+    let status = load_status(repo.workdir()).unwrap();
+    assert_eq!(
+        kinds(&status.staged),
+        vec![("modified.txt".to_string(), ChangeKind::Modified)]
+    );
+
+    run(
+        &repo,
+        Operation::Reset {
+            target: "HEAD".into(),
+            mode: ResetMode::Mixed,
+        },
+    )
+    .unwrap();
+    let status = load_status(repo.workdir()).unwrap();
+    assert!(status.staged.is_empty());
+    assert_eq!(status.unstaged.len(), 1);
+
+    run(
+        &repo,
+        Operation::Reset {
+            target: first.to_string(),
+            mode: ResetMode::Hard,
+        },
+    )
+    .unwrap();
+    assert_eq!(subjects(&repo, "HEAD"), vec!["Initial"]);
+    assert!(load_status(repo.workdir()).unwrap().unstaged.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(repo.workdir().join("modified.txt")).unwrap(),
+        "one\n"
+    );
+}
+
+fn file_patch(text: &FilePatch) -> ParsedPatch {
+    match text {
+        FilePatch::Text(text) => parse_patch(text),
+        FilePatch::TooLarge { .. } => panic!("patch too large"),
+    }
+}
+
+#[test]
+fn hunks_and_lines_are_staged_unstaged_and_discarded() {
+    let repo = TestRepo::new().unwrap();
+    let original: String = (1..=20).map(|ix| format!("line {ix}\n")).collect();
+    repo.write("f.txt", &original).unwrap();
+    repo.commit_all("Twenty lines").unwrap();
+    let edited = original
+        .replace("line 2\n", "line two\n")
+        .replace("line 18\n", "line 18\nline 18.5\nline 18.75\n");
+    repo.write("f.txt", &edited).unwrap();
+
+    let unstaged = file_patch(&unstaged_file_patch(repo.workdir(), "f.txt", false).unwrap());
+    assert_eq!(unstaged.hunks.len(), 2);
+    // Stage only the first hunk.
+    let first_hunk = partial_patch(&unstaged, false, |hunk, _| hunk == 0).unwrap();
+    run(
+        &repo,
+        Operation::ApplyPatch {
+            patch: first_hunk,
+            kind: PatchKind::Stage,
+        },
+    )
+    .unwrap();
+    let cached = repo.git(&["diff", "--cached", "-U0"]).unwrap();
+    assert!(cached.contains("+line two"));
+    assert!(!cached.contains("18.5"));
+
+    // Stage one of the two added lines of the second hunk.
+    let unstaged = file_patch(&unstaged_file_patch(repo.workdir(), "f.txt", false).unwrap());
+    let one_line = partial_patch(&unstaged, false, |_, line| line.new_line == Some(19)).unwrap();
+    run(
+        &repo,
+        Operation::ApplyPatch {
+            patch: one_line,
+            kind: PatchKind::Stage,
+        },
+    )
+    .unwrap();
+    let index = repo.git(&["show", ":f.txt"]).unwrap();
+    assert!(index.contains("line 18\nline 18.5\nline 19\n"));
+    assert!(!index.contains("18.75"));
+
+    // Unstage the first hunk again.
+    let staged = file_patch(&staged_file_patch(repo.workdir(), "f.txt", false).unwrap());
+    let unstage = partial_patch(&staged, true, |hunk, _| hunk == 0).unwrap();
+    run(
+        &repo,
+        Operation::ApplyPatch {
+            patch: unstage,
+            kind: PatchKind::Unstage,
+        },
+    )
+    .unwrap();
+    let index = repo.git(&["show", ":f.txt"]).unwrap();
+    assert!(index.contains("line 2\n"));
+    assert!(index.contains("line 18.5"));
+
+    // Discard the line that only exists in the working tree.
+    let unstaged = file_patch(&unstaged_file_patch(repo.workdir(), "f.txt", false).unwrap());
+    let discard = partial_patch(&unstaged, true, |_, line| {
+        line.origin == '+' && line.new_line == Some(20)
+    })
+    .unwrap();
+    run(
+        &repo,
+        Operation::ApplyPatch {
+            patch: discard,
+            kind: PatchKind::Discard,
+        },
+    )
+    .unwrap();
+    let worktree = std::fs::read_to_string(repo.workdir().join("f.txt")).unwrap();
+    assert!(!worktree.contains("18.75"));
+    assert!(worktree.contains("line two"));
+    assert!(worktree.contains("line 18.5"));
+}

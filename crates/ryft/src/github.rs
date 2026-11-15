@@ -1,0 +1,1546 @@
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IndexPath, Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    dialog::{DialogClose, DialogFooter},
+    h_flex,
+    input::{Input, InputState},
+    list::{ListDelegate, ListItem},
+    notification::Notification,
+    spinner::Spinner,
+    v_flex,
+};
+use gpui_kit::{
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
+    Styled as _, Subscription, Task, Window, div, img, prelude::FluentBuilder as _, px,
+};
+use ryft_config::{ConfigError, GitHubAccount, HttpsAccount, Profile, SecretKey, SecretStore};
+use ryft_git::Oid;
+use ryft_github::{
+    CheckState, CommitChecks, DeviceCode, DevicePoll, Endpoints, GitHubClient, GitHubError, Issue,
+    Job, MergeMethod, NewPullRequest, PullRequest, PullRequestStatus, RepoSlug, SIGN_IN_SCOPES,
+    WorkflowRun, poll_device_code, request_device_code,
+};
+
+use crate::{
+    ResultExt as _, keyed_id,
+    repository::{Repository, Selection},
+    theme::lane_color,
+    workspace::AppServices,
+};
+
+/// Ryft's GitHub OAuth app; device flow needs only the public client id.
+pub const CLIENT_ID: &str = "Ov23li9RYKggXBn0YVkN";
+pub const HOST: &str = "github.com";
+const POLL_TICK: Duration = Duration::from_secs(10);
+/// Without running workflows, refresh every `IDLE_TICKS` poll ticks.
+const IDLE_TICKS: u32 = 6;
+const TOKEN_SCOPES_URL: &str = "https://github.com/settings/tokens/new?scopes=repo,workflow,read:org,user:email&description=Ryft";
+
+type Shared<T> = Arc<Mutex<T>>;
+
+#[derive(Default)]
+pub struct PullDetail {
+    pub status: Option<PullRequestStatus>,
+    /// `(login, review state)` of each reviewer's latest decision.
+    pub reviews: Vec<(String, String)>,
+    pub loading: bool,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// App-wide GitHub state: endpoints, avatars and resolved SSH host aliases.
+pub struct GitHubServices {
+    pub endpoints: Endpoints,
+    avatar_directory: PathBuf,
+    avatars: HashMap<String, PathBuf>,
+    ssh_hosts: Shared<HashMap<String, Option<String>>>,
+}
+
+impl GitHubServices {
+    pub fn new(cache_directory: PathBuf) -> Self {
+        let avatar_directory = cache_directory.join("avatars");
+        let avatars = std::fs::read_dir(&avatar_directory)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| {
+                        let path = entry.path();
+                        let login = path.file_stem()?.to_str()?.to_string();
+                        Some((login, path))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            endpoints: Endpoints::default(),
+            avatar_directory,
+            avatars,
+            ssh_hosts: Arc::default(),
+        }
+    }
+
+    pub fn avatar(&self, login: &str) -> Option<&PathBuf> {
+        self.avatars.get(login)
+    }
+}
+
+fn keychain_error(error: ConfigError) -> GitHubError {
+    GitHubError::Api {
+        status: 0,
+        message: format!("Couldn't read the GitHub token from the keychain: {error}"),
+    }
+}
+
+/// What a background task needs to call GitHub as a profile.
+#[derive(Clone)]
+pub struct Credentials {
+    profile_id: String,
+    login: String,
+    secrets: Arc<dyn SecretStore>,
+    endpoints: Endpoints,
+}
+
+impl Credentials {
+    pub fn for_profile(profile: &Profile, cx: &App) -> Option<Credentials> {
+        let account = profile.github.as_ref()?;
+        let services = AppServices::global(cx);
+        Some(Credentials {
+            profile_id: profile.id.clone(),
+            login: account.login.clone(),
+            secrets: services.secrets.clone(),
+            endpoints: services.github.endpoints.clone(),
+        })
+    }
+
+    pub fn active(cx: &App) -> Option<Credentials> {
+        Self::for_profile(AppServices::global(cx).active_profile(), cx)
+    }
+
+    pub fn profile_id(&self) -> &str {
+        &self.profile_id
+    }
+
+    pub fn login(&self) -> &str {
+        &self.login
+    }
+
+    /// Reads the keychain the first time (the secret store caches it); run it
+    /// off the UI thread.
+    pub fn client(&self) -> Result<GitHubClient, GitHubError> {
+        let key = SecretKey {
+            profile_id: self.profile_id.clone(),
+            host: HOST.to_string(),
+            username: self.login.clone(),
+        };
+        let token = self
+            .secrets
+            .get(&key)
+            .map_err(keychain_error)?
+            .ok_or(GitHubError::Unauthorized)?;
+        Ok(GitHubClient::new(self.endpoints.clone(), token))
+    }
+}
+
+fn download_avatar(directory: &Path, login: &str, url: &str) -> Result<PathBuf, GitHubError> {
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let bytes = ryft_github::download(&format!("{url}{separator}s=96"))?;
+    let write = || -> std::io::Result<PathBuf> {
+        std::fs::create_dir_all(directory)?;
+        let path = directory.join(format!("{login}.png"));
+        let partial = directory.join(format!("{login}.png.partial"));
+        std::fs::write(&partial, bytes)?;
+        std::fs::rename(&partial, &path)?;
+        Ok(path)
+    };
+    write().map_err(|error| GitHubError::Api {
+        status: 0,
+        message: format!("Couldn't save the avatar: {error}"),
+    })
+}
+
+/// Downloads avatars of signed-in profiles that aren't cached yet, such as
+/// after moving the configuration to another machine.
+pub fn init(cx: &mut App) {
+    let services = AppServices::global(cx);
+    let missing: Vec<GitHubAccount> = services
+        .profiles
+        .profiles
+        .iter()
+        .filter_map(|profile| profile.github.clone())
+        .filter(|account| services.github.avatar(&account.login).is_none())
+        .collect();
+    let directory = services.github.avatar_directory.clone();
+    for account in missing {
+        let directory = directory.clone();
+        let task = cx.background_spawn(async move {
+            download_avatar(&directory, &account.login, &account.avatar_url)
+                .map(|path| (account.login, path))
+        });
+        cx.spawn(async move |cx| {
+            if let Some((login, path)) = task.await.log_err() {
+                cx.update(|cx| {
+                    cx.global_mut::<AppServices>()
+                        .github
+                        .avatars
+                        .insert(login, path);
+                    cx.refresh_windows();
+                });
+            }
+        })
+        .detach();
+    }
+}
+
+/// The profile's GitHub avatar, or its color dot without one.
+pub fn profile_avatar(profile: &Profile, size: Pixels, cx: &App) -> AnyElement {
+    let avatar = profile
+        .github
+        .as_ref()
+        .and_then(|account| AppServices::global(cx).github.avatar(&account.login));
+    match avatar {
+        Some(path) => img(path.clone())
+            .flex_none()
+            .size(size)
+            .rounded_full()
+            .into_any_element(),
+        None => div()
+            .flex_none()
+            .size(size)
+            .rounded_full()
+            .bg(lane_color(profile.color))
+            .into_any_element(),
+    }
+}
+
+/// Verifies `token`, stores it in the keychain and attaches the account to
+/// the profile, which also makes HTTPS pushes to github.com use it.
+pub fn finish_sign_in(
+    profile_id: String,
+    token: String,
+    cx: &mut App,
+) -> Task<Result<String, SharedString>> {
+    let services = AppServices::global(cx);
+    let endpoints = services.github.endpoints.clone();
+    let secrets = services.secrets.clone();
+    let directory = services.github.avatar_directory.clone();
+    let key_profile = profile_id.clone();
+    let task = cx.background_spawn(async move {
+        let client = GitHubClient::new(endpoints, token.clone());
+        let user = client.current_user()?;
+        let email = client.primary_email().log_err().flatten();
+        let avatar = download_avatar(&directory, &user.login, &user.avatar_url).log_err();
+        let key = SecretKey {
+            profile_id: key_profile.clone(),
+            host: HOST.to_string(),
+            username: user.login.clone(),
+        };
+        secrets.set(&key, &token).map_err(keychain_error)?;
+        Ok::<_, GitHubError>((user, email, avatar))
+    });
+    cx.spawn(async move |cx| {
+        let (user, email, avatar) = task
+            .await
+            .map_err(|error| SharedString::from(error.to_string()))?;
+        let login = user.login.clone();
+        cx.update(|cx| {
+            if let Some(path) = avatar {
+                cx.global_mut::<AppServices>()
+                    .github
+                    .avatars
+                    .insert(login.clone(), path);
+            }
+            AppServices::update_profiles(cx, |profiles, _| {
+                let Some(profile) = profiles.find_mut(&profile_id) else {
+                    return;
+                };
+                if let Some(previous) = profile.github.take()
+                    && previous.login != user.login
+                {
+                    profile.https_accounts.retain(|account| {
+                        !(account.host == HOST && account.username == previous.login)
+                    });
+                }
+                if !profile
+                    .https_accounts
+                    .iter()
+                    .any(|account| account.host == HOST && account.username == user.login)
+                {
+                    profile.https_accounts.push(HttpsAccount {
+                        host: HOST.to_string(),
+                        username: user.login.clone(),
+                    });
+                }
+                if profile.author_name.trim().is_empty() {
+                    profile.author_name = user.name.clone().unwrap_or_else(|| user.login.clone());
+                }
+                if profile.author_email.trim().is_empty() {
+                    profile.author_email = email.unwrap_or_else(|| {
+                        format!("{}+{}@users.noreply.github.com", user.id, user.login)
+                    });
+                }
+                profile.github = Some(GitHubAccount {
+                    login: user.login.clone(),
+                    user_id: user.id,
+                    name: user.name.clone(),
+                    avatar_url: user.avatar_url.clone(),
+                });
+            });
+        });
+        Ok(login)
+    })
+}
+
+/// Removes the GitHub account and its token from the profile.
+pub fn sign_out(profile_id: &str, cx: &mut App) {
+    let services = AppServices::global(cx);
+    let Some(account) = services
+        .profiles
+        .find(profile_id)
+        .and_then(|profile| profile.github.clone())
+    else {
+        return;
+    };
+    let secrets = services.secrets.clone();
+    let key = SecretKey {
+        profile_id: profile_id.to_string(),
+        host: HOST.to_string(),
+        username: account.login.clone(),
+    };
+    cx.background_spawn(async move {
+        secrets.delete(&key).log_err();
+    })
+    .detach();
+    AppServices::update_profiles(cx, |profiles, _| {
+        if let Some(profile) = profiles.find_mut(profile_id) {
+            profile.github = None;
+            profile
+                .https_accounts
+                .retain(|https| !(https.host == HOST && https.username == account.login));
+        }
+    });
+}
+
+fn report_sign_in(result: Result<String, SharedString>, window: &mut Window, cx: &mut App) {
+    match result {
+        Ok(login) => window.push_notification(
+            Notification::success(format!("Signed in to GitHub as {login}")),
+            cx,
+        ),
+        Err(error) => window.push_notification(
+            Notification::error(error)
+                .title("GitHub sign-in failed")
+                .autohide(false),
+            cx,
+        ),
+    }
+}
+
+/// Signs in with the account the GitHub CLI (`gh`) is logged in to.
+pub fn sign_in_with_github_cli(profile_id: String, window: &mut Window, cx: &mut App) {
+    // Prefer the login-shell PATH git was found with; apps started from
+    // Finder inherit a minimal PATH.
+    let path_env = AppServices::global(cx)
+        .git
+        .as_ref()
+        .and_then(|git| git.path_env().map(|path| path.to_os_string()))
+        .or_else(|| std::env::var_os("PATH"));
+    let token = cx.background_spawn(async move {
+        let current = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        let gh = which::which_in("gh", path_env, current)
+            .map_err(|_| "The GitHub CLI (gh) isn't installed.".to_string())?;
+        let output = std::process::Command::new(gh)
+            .args(["auth", "token", "--hostname", HOST])
+            .output()
+            .map_err(|error| format!("Couldn't run gh: {error}"))?;
+        let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !output.status.success() || token.is_empty() {
+            return Err("The GitHub CLI isn't signed in. Run `gh auth login` first.".to_string());
+        }
+        Ok(token)
+    });
+    let window_handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        let result = match token.await {
+            Ok(token) => match cx.update(|cx| finish_sign_in(profile_id, token, cx)).await {
+                Ok(login) => Ok(login),
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(SharedString::from(error)),
+        };
+        window_handle
+            .update(cx, |_, window, cx| report_sign_in(result, window, cx))
+            .log_err();
+    })
+    .detach();
+}
+
+enum DeviceState {
+    Requesting,
+    Waiting(DeviceCode),
+    Finishing,
+    Failed(SharedString),
+}
+
+/// GitHub's device flow: show a code, open github.com/login/device, poll.
+pub struct DeviceSignIn {
+    profile_id: String,
+    state: DeviceState,
+    task: Task<()>,
+}
+
+impl DeviceSignIn {
+    fn new(profile_id: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut sign_in = Self {
+            profile_id,
+            state: DeviceState::Requesting,
+            task: Task::ready(()),
+        };
+        sign_in.start(window, cx);
+        sign_in
+    }
+
+    fn fail(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.state = DeviceState::Failed(message.into());
+        cx.notify();
+    }
+
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state = DeviceState::Requesting;
+        cx.notify();
+        let endpoints = AppServices::global(cx).github.endpoints.clone();
+        let request_endpoints = endpoints.clone();
+        let request = cx.background_spawn(async move {
+            request_device_code(&request_endpoints, CLIENT_ID, SIGN_IN_SCOPES)
+        });
+        self.task = cx.spawn_in(window, async move |this, cx| {
+            let code = match request.await {
+                Ok(code) => code,
+                Err(error) => {
+                    this.update(cx, |this, cx| this.fail(error.to_string(), cx))
+                        .log_err();
+                    return;
+                }
+            };
+            let mut interval = code.interval.max(1);
+            if this
+                .update(cx, |this, cx| {
+                    this.state = DeviceState::Waiting(code.clone());
+                    cx.notify();
+                })
+                .is_err()
+            {
+                return;
+            }
+            let token = loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(interval))
+                    .await;
+                let poll_endpoints = endpoints.clone();
+                let device_code = code.device_code.clone();
+                let poll = cx
+                    .background_spawn(async move {
+                        poll_device_code(&poll_endpoints, CLIENT_ID, &device_code)
+                    })
+                    .await;
+                let failure = match poll {
+                    Ok(DevicePoll::Pending) => continue,
+                    Ok(DevicePoll::SlowDown(seconds)) => {
+                        interval = seconds;
+                        continue;
+                    }
+                    Ok(DevicePoll::Authorized(token)) => break token,
+                    Ok(DevicePoll::Expired) => "The code expired. Try again.".to_string(),
+                    Ok(DevicePoll::Denied) => "Ryft wasn't authorized on GitHub.".to_string(),
+                    Err(error) => error.to_string(),
+                };
+                this.update(cx, |this, cx| this.fail(failure, cx)).log_err();
+                return;
+            };
+            let Ok(profile_id) = this.update(cx, |this, cx| {
+                this.state = DeviceState::Finishing;
+                cx.notify();
+                this.profile_id.clone()
+            }) else {
+                return;
+            };
+            let Ok(finish) = cx.update(|_, cx| finish_sign_in(profile_id, token, cx)) else {
+                return;
+            };
+            match finish.await {
+                Ok(login) => {
+                    cx.update(|window, cx| {
+                        window.close_dialog(cx);
+                        report_sign_in(Ok(login), window, cx);
+                    })
+                    .log_err();
+                }
+                Err(error) => {
+                    this.update(cx, |this, cx| this.fail(error, cx)).log_err();
+                }
+            }
+        });
+    }
+}
+
+impl Render for DeviceSignIn {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let waiting_row = |label: &'static str| {
+            h_flex()
+                .gap_2()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(Spinner::new().xsmall())
+                .child(label)
+        };
+        let content = match &self.state {
+            DeviceState::Requesting => waiting_row("Contacting GitHub…").into_any_element(),
+            DeviceState::Finishing => waiting_row("Signing in…").into_any_element(),
+            DeviceState::Failed(message) => v_flex()
+                .gap_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(message.clone()),
+                )
+                .child(
+                    h_flex().child(
+                        Button::new("github-device-retry")
+                            .outline()
+                            .small()
+                            .label("Try Again")
+                            .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
+                    ),
+                )
+                .into_any_element(),
+            DeviceState::Waiting(code) => {
+                let user_code = code.user_code.clone();
+                let verification_uri = code.verification_uri.clone();
+                v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .child("Enter this code on GitHub to connect Ryft to your account:"),
+                    )
+                    .child(
+                        h_flex().justify_center().child(
+                            div()
+                                .id("github-user-code")
+                                .px_5()
+                                .py_2()
+                                .rounded(cx.theme().radius)
+                                .bg(cx.theme().secondary)
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_2xl()
+                                .child(user_code.clone()),
+                        ),
+                    )
+                    .child(
+                        Button::new("github-open-device")
+                            .primary()
+                            .w_full()
+                            .label("Copy Code & Open GitHub")
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(user_code.clone()));
+                                cx.open_url(&verification_uri);
+                            }),
+                    )
+                    .child(waiting_row("Waiting for you to authorize Ryft on GitHub…"))
+                    .into_any_element()
+            }
+        };
+        v_flex().gap_3().child(content)
+    }
+}
+
+pub fn sign_in_active_profile(window: &mut Window, cx: &mut App) {
+    let profile_id = AppServices::global(cx).active_profile().id.clone();
+    open_device_sign_in(profile_id, window, cx);
+}
+
+pub fn open_device_sign_in(profile_id: String, window: &mut Window, cx: &mut App) {
+    let view = cx.new(|cx| DeviceSignIn::new(profile_id, window, cx));
+    window.open_dialog(cx, move |dialog, _, _| {
+        dialog
+            .title("Sign in to GitHub")
+            .w(px(440.))
+            .child(view.clone())
+            .footer(
+                DialogFooter::new().child(
+                    DialogClose::new().child(
+                        Button::new("github-device-cancel")
+                            .outline()
+                            .label("Cancel"),
+                    ),
+                ),
+            )
+    });
+}
+
+/// Signs in with a personal access token pasted by the user.
+pub fn open_token_sign_in(profile_id: String, window: &mut Window, cx: &mut App) {
+    let token = cx.new(|cx| {
+        InputState::new(window, cx)
+            .masked(true)
+            .placeholder("ghp_… or github_pat_…")
+    });
+    let error: Entity<Option<SharedString>> = cx.new(|_| None);
+    let verifying = cx.new(|_| false);
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let ok_token = token.clone();
+        let ok_error = error.clone();
+        let ok_verifying = verifying.clone();
+        let profile_id = profile_id.clone();
+        let message = error.read(cx).clone();
+        let busy = *verifying.read(cx);
+        dialog
+            .title("Sign in with a token")
+            .w(px(460.))
+            .child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Create a token with the repo, workflow, read:org and user:email scopes, then paste it here."),
+                    )
+                    .child(
+                        h_flex().child(
+                            Button::new("github-create-token")
+                                .ghost()
+                                .small()
+                                .label("Create a token on GitHub")
+                                .on_click(|_, _, cx| cx.open_url(TOKEN_SCOPES_URL)),
+                        ),
+                    )
+                    .child(Input::new(&token).id("github-token"))
+                    .when(busy, |this| {
+                        this.child(
+                            h_flex()
+                                .gap_2()
+                                .text_sm()
+                                .child(Spinner::new().xsmall())
+                                .child("Checking the token…"),
+                        )
+                    })
+                    .when_some(message, |this, message| {
+                        this.child(div().text_xs().text_color(cx.theme().danger).child(message))
+                    }),
+            )
+            .footer(crate::dialogs::dialog_buttons("Sign In"))
+            .on_ok(move |_, window, cx| {
+                let value = ok_token.read(cx).value().trim().to_string();
+                if value.is_empty() || *ok_verifying.read(cx) {
+                    return false;
+                }
+                ok_verifying.update(cx, |busy, cx| {
+                    *busy = true;
+                    cx.notify();
+                });
+                let task = finish_sign_in(profile_id.clone(), value, cx);
+                let error = ok_error.clone();
+                let verifying = ok_verifying.clone();
+                let window_handle = window.window_handle();
+                cx.spawn(async move |cx| {
+                    let result = task.await;
+                    window_handle
+                        .update(cx, |_, window, cx| {
+                            verifying.update(cx, |busy, cx| {
+                                *busy = false;
+                                cx.notify();
+                            });
+                            match result {
+                                Ok(login) => {
+                                    window.close_dialog(cx);
+                                    report_sign_in(Ok(login), window, cx);
+                                }
+                                Err(message) => error.update(cx, |error, cx| {
+                                    *error = Some(message);
+                                    cx.notify();
+                                }),
+                            }
+                        })
+                        .log_err();
+                })
+                .detach();
+                false
+            })
+    });
+}
+
+/// A small status icon for a run, job, step or commit.
+pub fn check_icon(state: CheckState, cx: &App) -> Icon {
+    use gpui_kit::assets::IconName;
+    let (icon, color) = match state {
+        CheckState::Success => (IconName::CircleCheck, cx.theme().success),
+        CheckState::Failure => (IconName::CircleX, cx.theme().danger),
+        CheckState::Pending => (IconName::CircleDot, cx.theme().warning),
+        CheckState::Neutral => (IconName::CircleSlash, cx.theme().muted_foreground),
+    };
+    Icon::new(icon).text_color(color)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitHubRemote {
+    pub name: String,
+    pub slug: RepoSlug,
+}
+
+#[derive(Default)]
+pub struct JobsState {
+    pub jobs: Vec<Job>,
+    pub loading: bool,
+    pub error: Option<SharedString>,
+}
+
+pub struct LogState {
+    pub run_id: u64,
+    pub job_id: u64,
+    pub title: SharedString,
+    pub lines: Arc<Vec<SharedString>>,
+    pub loading: bool,
+    pub error: Option<SharedString>,
+}
+
+#[derive(Clone, Debug)]
+pub enum GitHubEvent {
+    Notice(SharedString),
+    Failed {
+        title: SharedString,
+        message: SharedString,
+    },
+}
+
+/// The GitHub side of an open repository: its remote on github.com, pull
+/// requests, Actions runs and per-commit check states.
+pub struct GitHubRepository {
+    repository: Entity<Repository>,
+    remote: Option<GitHubRemote>,
+    remotes_key: Option<Vec<(String, String)>>,
+    account_key: Option<(String, String)>,
+    refs_fingerprint: u64,
+    pulls: Vec<PullRequest>,
+    issues: Vec<Issue>,
+    pull_details: HashMap<u64, PullDetail>,
+    pull_detail_task: Task<()>,
+    runs: Vec<WorkflowRun>,
+    checks: Arc<HashMap<Oid, CommitChecks>>,
+    default_branch: Option<String>,
+    loading: bool,
+    loaded: bool,
+    error: Option<SharedString>,
+    jobs: HashMap<u64, JobsState>,
+    log: Option<LogState>,
+    version: u64,
+    generation: u64,
+    ticks: u32,
+    detect_task: Task<()>,
+    refresh_task: Task<()>,
+    jobs_task: Task<()>,
+    log_task: Task<()>,
+    _poll_task: Task<()>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<GitHubEvent> for GitHubRepository {}
+
+impl GitHubRepository {
+    pub fn new(repository: Entity<Repository>, cx: &mut Context<Self>) -> Self {
+        let subscriptions = vec![
+            cx.observe(&repository, |this, _, cx| this.sync(cx)),
+            cx.observe_global::<AppServices>(|this, cx| this.sync(cx)),
+        ];
+        let poll_task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL_TICK).await;
+                let polled = this.update(cx, |this, cx| {
+                    this.ticks += 1;
+                    let busy = this
+                        .runs
+                        .iter()
+                        .any(|run| run.state() == CheckState::Pending);
+                    if this.loaded && (busy || this.ticks % IDLE_TICKS == 0) {
+                        this.refresh(cx);
+                    }
+                });
+                if polled.is_err() {
+                    return;
+                }
+            }
+        });
+        let mut github = Self {
+            repository,
+            remote: None,
+            remotes_key: None,
+            account_key: None,
+            refs_fingerprint: 0,
+            pulls: Vec::new(),
+            issues: Vec::new(),
+            pull_details: HashMap::new(),
+            pull_detail_task: Task::ready(()),
+            runs: Vec::new(),
+            checks: Arc::default(),
+            default_branch: None,
+            loading: false,
+            loaded: false,
+            error: None,
+            jobs: HashMap::new(),
+            log: None,
+            version: 0,
+            generation: 0,
+            ticks: 0,
+            detect_task: Task::ready(()),
+            refresh_task: Task::ready(()),
+            jobs_task: Task::ready(()),
+            log_task: Task::ready(()),
+            _poll_task: poll_task,
+            _subscriptions: subscriptions,
+        };
+        github.sync(cx);
+        github
+    }
+
+    pub fn remote(&self) -> Option<&GitHubRemote> {
+        self.remote.as_ref()
+    }
+
+    pub fn is_signed_in(&self) -> bool {
+        self.account_key.is_some()
+    }
+
+    pub fn pulls(&self) -> &[PullRequest] {
+        &self.pulls
+    }
+
+    pub fn pull(&self, number: u64) -> Option<&PullRequest> {
+        self.pulls.iter().find(|pull| pull.number == number)
+    }
+
+    pub fn pull_detail(&self, number: u64) -> Option<&PullDetail> {
+        self.pull_details.get(&number)
+    }
+
+    pub fn issues(&self) -> &[Issue] {
+        &self.issues
+    }
+
+    pub fn issue(&self, number: u64) -> Option<&Issue> {
+        self.issues.iter().find(|issue| issue.number == number)
+    }
+
+    /// Notifies when a run of the checked-out branch finishes while Ryft watches it.
+    fn notify_finished_runs(&self, runs: &[WorkflowRun], cx: &mut Context<Self>) {
+        let Some(branch) = self
+            .repository
+            .read(cx)
+            .snapshot()
+            .and_then(|snapshot| snapshot.head_branch().map(str::to_string))
+        else {
+            return;
+        };
+        for run in runs {
+            let was_running = self
+                .runs
+                .iter()
+                .any(|old| old.id == run.id && old.state() == CheckState::Pending);
+            if !was_running || run.head_branch.as_deref() != Some(branch.as_str()) {
+                continue;
+            }
+            match run.state() {
+                CheckState::Failure => cx.emit(GitHubEvent::Failed {
+                    title: format!("{} failed on {branch}", run_label(run)).into(),
+                    message: run.display_title.clone().into(),
+                }),
+                CheckState::Success => cx.emit(GitHubEvent::Notice(
+                    format!("{} passed on {branch}", run_label(run)).into(),
+                )),
+                _ => {}
+            }
+        }
+    }
+
+    pub fn load_pull_detail(&mut self, number: u64, cx: &mut Context<Self>) {
+        let (Some(remote), Some(credentials)) = (self.remote.clone(), Credentials::active(cx))
+        else {
+            return;
+        };
+        self.pull_details.entry(number).or_default().loading = true;
+        let task = cx.background_spawn(async move {
+            let client = credentials.client()?;
+            let status = client.pull_request_status(&remote.slug, number)?;
+            let reviews = client.reviews(&remote.slug, number)?;
+            Ok::<_, GitHubError>((status, ryft_github::review_summary(&reviews)))
+        });
+        self.pull_detail_task = cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                let detail = this.pull_details.entry(number).or_default();
+                detail.loading = false;
+                match result {
+                    Ok((status, reviews)) => {
+                        detail.status = Some(status);
+                        detail.reviews = reviews;
+                    }
+                    Err(error) => tracing::warn!("pull request #{number}: {error}"),
+                }
+                cx.notify();
+            })
+            .log_err();
+        });
+        cx.notify();
+    }
+
+    /// Merges or closes a pull request on GitHub, then refreshes.
+    pub fn finish_pull(&mut self, number: u64, merge: Option<MergeMethod>, cx: &mut Context<Self>) {
+        let (Some(remote), Some(credentials)) = (self.remote.clone(), Credentials::active(cx))
+        else {
+            return;
+        };
+        let task = cx.background_spawn(async move {
+            let client = credentials.client()?;
+            match merge {
+                Some(method) => client.merge_pull_request(&remote.slug, number, method),
+                None => client.close_pull_request(&remote.slug, number),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.pulls.retain(|pull| pull.number != number);
+                        this.pull_details.remove(&number);
+                        this.changed(cx);
+                        let verb = if merge.is_some() { "Merged" } else { "Closed" };
+                        cx.emit(GitHubEvent::Notice(
+                            format!("{verb} pull request #{number}").into(),
+                        ));
+                    }
+                    Err(error) => cx.emit(GitHubEvent::Failed {
+                        title: format!("Couldn't update pull request #{number}").into(),
+                        message: error.to_string().into(),
+                    }),
+                }
+                this.refresh(cx);
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    pub fn runs(&self) -> &[WorkflowRun] {
+        &self.runs
+    }
+
+    pub fn run(&self, id: u64) -> Option<&WorkflowRun> {
+        self.runs.iter().find(|run| run.id == id)
+    }
+
+    pub fn checks(&self, oid: Oid) -> Option<&CommitChecks> {
+        self.checks.get(&oid)
+    }
+
+    pub fn jobs(&self, run_id: u64) -> Option<&JobsState> {
+        self.jobs.get(&run_id)
+    }
+
+    pub fn log(&self) -> Option<&LogState> {
+        self.log.as_ref()
+    }
+
+    pub fn default_branch(&self) -> Option<&str> {
+        self.default_branch.as_deref()
+    }
+
+    pub fn loading(&self) -> bool {
+        self.loading
+    }
+
+    pub fn error(&self) -> Option<&SharedString> {
+        self.error.as_ref()
+    }
+
+    /// Bumped whenever pull requests, runs or the connection state change.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        self.version += 1;
+        cx.notify();
+    }
+
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        let account_key = Credentials::active(cx)
+            .map(|credentials| (credentials.profile_id.clone(), credentials.login.clone()));
+        let repository = self.repository.read(cx);
+        let snapshot = repository.snapshot().cloned();
+        let selection = repository.selection();
+        let open_file = repository.open_file().is_some();
+        let Some(snapshot) = snapshot else {
+            return;
+        };
+        let mut remotes: Vec<(String, String)> = snapshot
+            .remotes
+            .iter()
+            .map(|remote| (remote.name.clone(), remote.url.clone()))
+            .collect();
+        // Prefer the HEAD branch's upstream remote, then origin.
+        let preferred = snapshot
+            .head_upstream()
+            .map(|upstream| upstream.remote.clone());
+        remotes.sort_by_key(|(name, _)| {
+            (
+                Some(name) != preferred.as_ref(),
+                name != "origin",
+                name.clone(),
+            )
+        });
+        let account_changed = account_key != self.account_key;
+        if account_changed {
+            self.account_key = account_key;
+            self.pulls.clear();
+            self.runs.clear();
+            self.checks = Arc::default();
+            self.jobs.clear();
+            self.log = None;
+            self.loaded = false;
+            self.error = None;
+            self.changed(cx);
+        }
+        if self.remotes_key.as_ref() != Some(&remotes) {
+            self.remotes_key = Some(remotes.clone());
+            self.detect_remote(remotes, cx);
+        } else if account_changed {
+            self.refresh(cx);
+        } else if snapshot.refs_fingerprint != self.refs_fingerprint && self.loaded {
+            self.refs_fingerprint = snapshot.refs_fingerprint;
+            self.refresh(cx);
+        }
+        if let Some(Selection::WorkflowRun(run_id)) = selection
+            && !self.jobs.contains_key(&run_id)
+        {
+            self.load_jobs(run_id, cx);
+        }
+        if let Some(Selection::PullRequest(number)) = selection
+            && !self.pull_details.contains_key(&number)
+        {
+            self.load_pull_detail(number, cx);
+        }
+        // A file diff or another selection replaces the log in the center.
+        if let Some(log) = &self.log
+            && (open_file || selection != Some(Selection::WorkflowRun(log.run_id)))
+        {
+            self.close_log(cx);
+        }
+    }
+
+    fn detect_remote(&mut self, remotes: Vec<(String, String)>, cx: &mut Context<Self>) {
+        let hosts = AppServices::global(cx).github.ssh_hosts.clone();
+        let task = cx.background_spawn(async move {
+            remotes.into_iter().find_map(|(name, url)| {
+                let slug = ryft_github::github_slug(&url, |alias| {
+                    lock(&hosts)
+                        .entry(alias.to_string())
+                        .or_insert_with(|| ryft_github::resolve_ssh_host(alias))
+                        .clone()
+                })?;
+                Some(GitHubRemote { name, slug })
+            })
+        });
+        self.detect_task = cx.spawn(async move |this, cx| {
+            let remote = task.await;
+            this.update(cx, |this, cx| {
+                if this.remote != remote {
+                    this.remote = remote;
+                    this.default_branch = None;
+                    this.pulls.clear();
+                    this.runs.clear();
+                    this.checks = Arc::default();
+                    this.loaded = false;
+                    this.changed(cx);
+                }
+                this.refresh(cx);
+            })
+            .log_err();
+        });
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let (Some(remote), Some(credentials)) = (self.remote.clone(), Credentials::active(cx))
+        else {
+            return;
+        };
+        if let Some(snapshot) = self.repository.read(cx).snapshot() {
+            self.refs_fingerprint = snapshot.refs_fingerprint;
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        self.loading = true;
+        let need_default = self.default_branch.is_none();
+        let task = cx.background_spawn(async move {
+            let client = credentials.client()?;
+            let runs = client.workflow_runs(&remote.slug)?;
+            let pulls = client.pull_requests(&remote.slug)?;
+            // Repositories can turn issues off; that isn't an error worth showing.
+            let issues = client.issues(&remote.slug).log_err().unwrap_or_default();
+            let default_branch = if need_default {
+                Some(client.repository(&remote.slug)?.default_branch)
+            } else {
+                None
+            };
+            Ok::<_, GitHubError>((runs, pulls, issues, default_branch))
+        });
+        self.refresh_task = cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.loading = false;
+                match result {
+                    Ok((runs, pulls, issues, default_branch)) => {
+                        this.checks = Arc::new(
+                            ryft_github::commit_checks(&runs)
+                                .into_iter()
+                                .filter_map(|(sha, checks)| {
+                                    Some((Oid::from_str(&sha).ok()?, checks))
+                                })
+                                .collect(),
+                        );
+                        this.notify_finished_runs(&runs, cx);
+                        this.runs = runs;
+                        this.pulls = pulls;
+                        this.issues = issues;
+                        if default_branch.is_some() {
+                            this.default_branch = default_branch;
+                        }
+                        this.loaded = true;
+                        this.error = None;
+                        this.refresh_selected_jobs(cx);
+                        if let Some(Selection::PullRequest(number)) =
+                            this.repository.read(cx).selection()
+                        {
+                            this.load_pull_detail(number, cx);
+                        }
+                    }
+                    Err(error) => {
+                        this.error = Some(error.to_string().into());
+                    }
+                }
+                this.changed(cx);
+            })
+            .log_err();
+        });
+        cx.notify();
+    }
+
+    /// Keeps the jobs of the selected run current while it runs.
+    fn refresh_selected_jobs(&mut self, cx: &mut Context<Self>) {
+        if let Some(Selection::WorkflowRun(run_id)) = self.repository.read(cx).selection()
+            && self.jobs.get(&run_id).is_none_or(|jobs| {
+                jobs.jobs
+                    .iter()
+                    .any(|job| job.state() == CheckState::Pending)
+                    || jobs.jobs.is_empty()
+            })
+        {
+            self.load_jobs(run_id, cx);
+        }
+    }
+
+    pub fn load_jobs(&mut self, run_id: u64, cx: &mut Context<Self>) {
+        let (Some(remote), Some(credentials)) = (self.remote.clone(), Credentials::active(cx))
+        else {
+            return;
+        };
+        let entry = self.jobs.entry(run_id).or_default();
+        entry.loading = true;
+        let task =
+            cx.background_spawn(async move { credentials.client()?.jobs(&remote.slug, run_id) });
+        self.jobs_task = cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                let entry = this.jobs.entry(run_id).or_default();
+                entry.loading = false;
+                match result {
+                    Ok(jobs) => {
+                        entry.jobs = jobs;
+                        entry.error = None;
+                    }
+                    Err(error) => entry.error = Some(error.to_string().into()),
+                }
+                cx.notify();
+            })
+            .log_err();
+        });
+        cx.notify();
+    }
+
+    pub fn open_log(&mut self, run_id: u64, job: &Job, cx: &mut Context<Self>) {
+        let (Some(remote), Some(credentials)) = (self.remote.clone(), Credentials::active(cx))
+        else {
+            return;
+        };
+        let job_id = job.id;
+        self.log = Some(LogState {
+            run_id,
+            job_id,
+            title: job.name.clone().into(),
+            lines: Arc::default(),
+            loading: true,
+            error: None,
+        });
+        self.repository
+            .update(cx, |repository, cx| repository.set_open_file(None, cx));
+        let task = cx.background_spawn(async move {
+            let text = credentials.client()?.job_log(&remote.slug, job_id)?;
+            Ok::<_, GitHubError>(
+                text.lines()
+                    .map(ryft_github::clean_log_line)
+                    .filter(|line| !line.starts_with("##[endgroup]"))
+                    .map(|line| SharedString::from(line.to_string()))
+                    .collect::<Vec<_>>(),
+            )
+        });
+        self.log_task = cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                let Some(log) = this.log.as_mut().filter(|log| log.job_id == job_id) else {
+                    return;
+                };
+                log.loading = false;
+                match result {
+                    Ok(lines) => log.lines = Arc::new(lines),
+                    Err(error) => log.error = Some(error.to_string().into()),
+                }
+                cx.notify();
+            })
+            .log_err();
+        });
+        cx.notify();
+    }
+
+    pub fn close_log(&mut self, cx: &mut Context<Self>) {
+        if self.log.take().is_some() {
+            self.log_task = Task::ready(());
+            cx.notify();
+        }
+    }
+
+    /// Re-runs (all or only failed jobs) or cancels a run, then refreshes.
+    pub fn control_run(&mut self, run_id: u64, control: RunControl, cx: &mut Context<Self>) {
+        let (Some(remote), Some(credentials)) = (self.remote.clone(), Credentials::active(cx))
+        else {
+            return;
+        };
+        let label: SharedString = self.run(run_id).map_or_else(
+            || "the run".into(),
+            |run| format!("{} #{}", run.workflow_name(), run.run_number).into(),
+        );
+        let task = cx.background_spawn(async move {
+            let client = credentials.client()?;
+            match control {
+                RunControl::Rerun => client.rerun(&remote.slug, run_id, false),
+                RunControl::RerunFailed => client.rerun(&remote.slug, run_id, true),
+                RunControl::Cancel => client.cancel(&remote.slug, run_id),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        let message = match control {
+                            RunControl::Cancel => format!("Cancelling {label}"),
+                            _ => format!("Re-running {label}"),
+                        };
+                        cx.emit(GitHubEvent::Notice(message.into()));
+                    }
+                    Err(error) => cx.emit(GitHubEvent::Failed {
+                        title: "GitHub Actions".into(),
+                        message: error.to_string().into(),
+                    }),
+                }
+                this.jobs.remove(&run_id);
+                this.refresh(cx);
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    /// Creates the pull request, then selects it; failures become a notification.
+    pub fn create_pull_request(&mut self, pull_request: NewPullRequest, cx: &mut Context<Self>) {
+        let (Some(remote), Some(credentials)) = (self.remote.clone(), Credentials::active(cx))
+        else {
+            return;
+        };
+        let task = cx.background_spawn(async move {
+            credentials
+                .client()?
+                .create_pull_request(&remote.slug, &pull_request)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| match result {
+                Ok(created) => {
+                    let number = created.number;
+                    this.pulls.retain(|pull| pull.number != number);
+                    this.pulls.insert(0, created);
+                    this.changed(cx);
+                    this.repository.update(cx, |repository, cx| {
+                        repository.select(Selection::PullRequest(number), cx)
+                    });
+                    cx.emit(GitHubEvent::Notice(
+                        format!("Created pull request #{number}").into(),
+                    ));
+                }
+                Err(error) => cx.emit(GitHubEvent::Failed {
+                    title: "Couldn't create the pull request".into(),
+                    message: error.to_string().into(),
+                }),
+            })
+            .log_err();
+        })
+        .detach();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunControl {
+    Rerun,
+    RerunFailed,
+    Cancel,
+}
+
+type PickRepository = Box<dyn Fn(&ryft_github::Repository, &mut Window, &mut App)>;
+
+/// The "Your repositories" list of the clone dialog.
+pub struct RepositoryPicker {
+    repositories: Vec<ryft_github::Repository>,
+    matches: Vec<usize>,
+    selected: Option<usize>,
+    query: String,
+    loading: bool,
+    error: Option<SharedString>,
+    on_pick: PickRepository,
+}
+
+impl RepositoryPicker {
+    pub fn new(
+        on_pick: impl Fn(&ryft_github::Repository, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            repositories: Vec::new(),
+            matches: Vec::new(),
+            selected: None,
+            query: String::new(),
+            loading: true,
+            error: None,
+            on_pick: Box::new(on_pick),
+        }
+    }
+
+    pub fn set_repositories(&mut self, result: Result<Vec<ryft_github::Repository>, SharedString>) {
+        self.loading = false;
+        match result {
+            Ok(repositories) => {
+                self.repositories = repositories;
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error),
+        }
+        self.apply_query();
+    }
+
+    pub fn error(&self) -> Option<&SharedString> {
+        self.error.as_ref()
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    fn apply_query(&mut self) {
+        let query = self.query.to_lowercase();
+        self.matches = self
+            .repositories
+            .iter()
+            .enumerate()
+            .filter(|(_, repository)| {
+                query.is_empty()
+                    || repository.full_name.to_lowercase().contains(&query)
+                    || repository
+                        .description
+                        .as_deref()
+                        .is_some_and(|description| description.to_lowercase().contains(&query))
+            })
+            .map(|(ix, _)| ix)
+            .collect();
+        self.selected = None;
+    }
+}
+
+impl ListDelegate for RepositoryPicker {
+    type Item = ListItem;
+
+    fn perform_search(
+        &mut self,
+        query: &str,
+        _: &mut Window,
+        cx: &mut Context<gpui_kit::component::list::ListState<Self>>,
+    ) -> Task<()> {
+        self.query = query.trim().to_string();
+        self.apply_query();
+        cx.notify();
+        Task::ready(())
+    }
+
+    fn items_count(&self, _: usize, _: &App) -> usize {
+        self.matches.len()
+    }
+
+    fn render_item(
+        &mut self,
+        ix: IndexPath,
+        _: &mut Window,
+        cx: &mut Context<gpui_kit::component::list::ListState<Self>>,
+    ) -> Option<Self::Item> {
+        let repository = self.repositories.get(*self.matches.get(ix.row)?)?;
+        let icon = if repository.private {
+            gpui_kit::assets::IconName::Lock
+        } else {
+            gpui_kit::assets::IconName::BookMarked
+        };
+        Some(
+            ListItem::new(keyed_id("github-repository", repository.full_name.clone()))
+                .selected(self.selected == Some(ix.row))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .text_sm()
+                        .child(
+                            Icon::new(icon)
+                                .small()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(div().flex_none().child(repository.full_name.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(repository.description.clone().unwrap_or_default()),
+                        ),
+                ),
+        )
+    }
+
+    fn set_selected_index(
+        &mut self,
+        ix: Option<IndexPath>,
+        _: &mut Window,
+        cx: &mut Context<gpui_kit::component::list::ListState<Self>>,
+    ) {
+        self.selected = ix.map(|ix| ix.row);
+        cx.notify();
+    }
+
+    fn confirm(
+        &mut self,
+        _: bool,
+        window: &mut Window,
+        cx: &mut Context<gpui_kit::component::list::ListState<Self>>,
+    ) {
+        if let Some(repository) = self
+            .selected
+            .and_then(|selected| self.matches.get(selected))
+            .and_then(|ix| self.repositories.get(*ix))
+        {
+            (self.on_pick)(repository, window, cx);
+        }
+    }
+
+    fn loading(&self, _: &App) -> bool {
+        self.loading
+    }
+}
+
+/// Loads the active profile's repositories for the clone dialog.
+pub fn load_repositories(
+    cx: &App,
+) -> Option<Task<Result<Vec<ryft_github::Repository>, SharedString>>> {
+    let credentials = Credentials::active(cx)?;
+    Some(cx.background_spawn(async move {
+        credentials
+            .client()
+            .and_then(|client| client.repositories())
+            .map_err(|error| SharedString::from(error.to_string()))
+    }))
+}
+
+pub fn run_label(run: &WorkflowRun) -> SharedString {
+    format!("{} #{}", run.workflow_name(), run.run_number).into()
+}
+
+pub fn relative_time(timestamp: &str) -> SharedString {
+    chrono::DateTime::parse_from_rfc3339(timestamp)
+        .map(|time| crate::graph_view::relative_date(time.timestamp()).into())
+        .unwrap_or_default()
+}
+
+pub fn duration_between(start: Option<&str>, end: Option<&str>) -> Option<SharedString> {
+    let start = chrono::DateTime::parse_from_rfc3339(start?).ok()?;
+    let end = match end {
+        Some(end) => chrono::DateTime::parse_from_rfc3339(end).ok()?,
+        None => chrono::Utc::now().fixed_offset(),
+    };
+    let seconds = (end - start).num_seconds().max(0);
+    Some(if seconds < 60 {
+        format!("{seconds}s").into()
+    } else if seconds < 3600 {
+        format!("{}m {}s", seconds / 60, seconds % 60).into()
+    } else {
+        format!("{}h {}m", seconds / 3600, (seconds % 3600) / 60).into()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::duration_between;
+
+    #[test]
+    fn durations_are_compact() {
+        assert_eq!(
+            duration_between(Some("2026-11-14T10:00:00Z"), Some("2026-11-14T10:00:42Z")).as_deref(),
+            Some("42s")
+        );
+        assert_eq!(
+            duration_between(Some("2026-11-14T10:00:00Z"), Some("2026-11-14T10:03:05Z")).as_deref(),
+            Some("3m 5s")
+        );
+        assert_eq!(
+            duration_between(Some("2026-11-14T10:00:00Z"), Some("2026-11-14T12:30:00Z")).as_deref(),
+            Some("2h 30m")
+        );
+        assert_eq!(duration_between(None, None), None);
+    }
+}

@@ -1,0 +1,179 @@
+mod cli;
+mod diff;
+mod history;
+mod operations;
+mod refs;
+mod status;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+
+use std::{
+    fmt, io,
+    path::{Path, PathBuf},
+};
+
+pub use cli::{CommandOutput, ExecContext, GitCli, Progress, RunOptions, classify};
+pub use diff::{
+    FilePatch, MAX_PATCH_BYTES, ParsedPatch, PatchHunk, PatchLine, commit_file_patch, parse_patch,
+    partial_patch, staged_file_patch, unstaged_file_patch,
+};
+pub use git2::Oid;
+pub use history::{
+    BlameLine, CommitDetails, CommitSummary, RangeCommit, Signature, Topology, blame_file,
+    file_history, load_commit_details, load_commit_summaries, load_rebase_range, load_topology,
+    parent_count, search_commits,
+};
+pub use operations::{
+    ConflictSide, HelperCommands, Operation, OperationOutcome, PatchKind, PullStrategy,
+    REBASE_TODO_FILE, REWORD_DIRECTORY, RebaseAction, RebaseEntry, ResetMode, SequenceKind,
+    SwitchTarget, clear_rebase_plan, clone_repository, init_repository,
+};
+pub use refs::{
+    BranchInfo, HeadState, RefKind, RefLabel, RemoteBranchInfo, RemoteInfo, RepoSnapshot,
+    SequenceState, StashInfo, TagInfo, UpstreamInfo, load_snapshot,
+};
+pub use status::{ChangeKind, ChangedFile, StatusEntry, WorkingTreeStatus, load_status};
+
+pub fn branch_name_is_valid(name: &str) -> bool {
+    git2::Branch::name_is_valid(name).unwrap_or(false)
+}
+
+pub fn tag_name_is_valid(name: &str) -> bool {
+    !name.is_empty() && git2::Reference::is_valid_name(&format!("refs/tags/{name}"))
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum GitError {
+    #[error("{}", .0.message())]
+    Libgit2(#[from] git2::Error),
+    #[error("{0}")]
+    Io(#[from] io::Error),
+    #[error("{0}")]
+    Command(CommandError),
+    #[error("Git wasn't found. Install Git 2.30 or newer, or set its path in Settings.")]
+    GitNotFound,
+    #[error("Ryft needs Git 2.30 or newer, but found {found}.")]
+    UnsupportedGitVersion { found: String },
+    #[error("Bare repositories aren't supported")]
+    BareRepository,
+    #[error("Not a Git repository: {}", .0.display())]
+    NotARepository(PathBuf),
+    #[error("{0}")]
+    Invalid(String),
+}
+
+impl GitError {
+    pub fn command_kind(&self) -> Option<CommandErrorKind> {
+        match self {
+            GitError::Command(error) => Some(error.kind),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandError {
+    pub kind: CommandErrorKind,
+    pub summary: String,
+    pub stderr: String,
+    pub args: Vec<String>,
+}
+
+impl fmt::Display for CommandError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.summary.is_empty() {
+            write!(formatter, "git {} failed", self.args.join(" "))
+        } else {
+            formatter.write_str(&self.summary)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandErrorKind {
+    Cancelled,
+    Locked,
+    Authentication,
+    Rejected,
+    Diverged,
+    WouldOverwrite,
+    Conflict,
+    NotFullyMerged,
+    NothingToCommit,
+    Network,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RepoLocation {
+    pub workdir: PathBuf,
+    pub git_dir: PathBuf,
+}
+
+pub fn discover_repository(path: &Path) -> Result<RepoLocation, GitError> {
+    let repository = git2::Repository::discover(path).map_err(|error| {
+        if error.code() == git2::ErrorCode::NotFound {
+            GitError::NotARepository(path.to_path_buf())
+        } else {
+            GitError::Libgit2(error)
+        }
+    })?;
+    if repository.is_bare() {
+        return Err(GitError::BareRepository);
+    }
+    let workdir = repository
+        .workdir()
+        .ok_or(GitError::BareRepository)?
+        .to_path_buf();
+    Ok(RepoLocation {
+        workdir: strip_trailing_separator(workdir),
+        git_dir: strip_trailing_separator(repository.path().to_path_buf()),
+    })
+}
+
+fn strip_trailing_separator(path: PathBuf) -> PathBuf {
+    path.components().collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub name: String,
+    pub email: String,
+}
+
+pub fn global_identity() -> Option<Identity> {
+    let config = git2::Config::open_default().ok()?;
+    identity_from_config(&config)
+}
+
+pub(crate) fn identity_from_config(config: &git2::Config) -> Option<Identity> {
+    let name = config.get_string("user.name").ok()?;
+    let email = config.get_string("user.email").ok()?;
+    Some(Identity { name, email })
+}
+
+pub fn head_oid(workdir: &Path) -> Result<Option<Oid>, GitError> {
+    let repository = git2::Repository::open(workdir)?;
+    Ok(repository.head().ok().and_then(|head| head.target()))
+}
+
+/// Answers `.gitignore` questions for the file watcher from any thread.
+pub struct IgnoreChecker {
+    repository: std::sync::Mutex<git2::Repository>,
+}
+
+impl IgnoreChecker {
+    pub fn open(workdir: &Path) -> Result<IgnoreChecker, GitError> {
+        Ok(IgnoreChecker {
+            repository: std::sync::Mutex::new(git2::Repository::open(workdir)?),
+        })
+    }
+
+    pub fn is_ignored(&self, relative_path: &Path) -> bool {
+        let repository = self
+            .repository
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        repository.is_path_ignored(relative_path).unwrap_or(false)
+    }
+}

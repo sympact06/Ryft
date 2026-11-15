@@ -1,0 +1,1905 @@
+use std::{cell::Cell, collections::HashMap, path::PathBuf, rc::Rc};
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _, StyledExt as _, TitleBar,
+    WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    kbd::Kbd,
+    select::{Select, SelectEvent, SelectState},
+    spinner::Spinner,
+    switch::Switch,
+    v_flex,
+};
+use gpui_kit::{
+    AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, Global,
+    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    TestSupportExt as _, WeakEntity, Window, WindowBounds, WindowOptions, div,
+    prelude::FluentBuilder as _, px, size,
+};
+use ryft_config::{DiffLayout, HttpsAccount, Profile, SecretKey, SigningConfig, SigningFormat};
+
+use crate::{
+    ResultExt as _, brand,
+    dialogs::{self, Confirmation, dialog_buttons, focus_once},
+    github, keyed_id, profile, shortcuts,
+    theme::{LANE_COLORS, lane_color},
+    ui,
+    updater::{self, UpdateStatus, Updater},
+    workspace::{AppServices, choose_git_executable, redetect_git, workdir_label},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsPage {
+    General,
+    Appearance,
+    Git,
+    Profiles,
+    Shortcuts,
+}
+
+const PAGES: [SettingsPage; 5] = [
+    SettingsPage::General,
+    SettingsPage::Appearance,
+    SettingsPage::Git,
+    SettingsPage::Profiles,
+    SettingsPage::Shortcuts,
+];
+
+impl SettingsPage {
+    fn key(self) -> &'static str {
+        match self {
+            SettingsPage::General => "general",
+            SettingsPage::Appearance => "appearance",
+            SettingsPage::Git => "git",
+            SettingsPage::Profiles => "profiles",
+            SettingsPage::Shortcuts => "shortcuts",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            SettingsPage::General => "General",
+            SettingsPage::Appearance => "Appearance",
+            SettingsPage::Git => "Git",
+            SettingsPage::Profiles => "Profiles",
+            SettingsPage::Shortcuts => "Shortcuts",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            SettingsPage::General => "Updates, fetching and setup.",
+            SettingsPage::Appearance => "Theme, text and diffs.",
+            SettingsPage::Git => "Which git Ryft runs and its defaults.",
+            SettingsPage::Profiles => {
+                "Each profile is an identity: author, keys, accounts and GitHub."
+            }
+            SettingsPage::Shortcuts => "Every keyboard shortcut in Ryft.",
+        }
+    }
+
+    /// The nav tile: an icon and a lane color index.
+    fn tile(self) -> (IconName, u8) {
+        match self {
+            SettingsPage::General => (IconName::Settings, 4),
+            SettingsPage::Appearance => (IconName::Palette, 3),
+            SettingsPage::Git => (IconName::GitBranch, 2),
+            SettingsPage::Profiles => (IconName::Users, 0),
+            SettingsPage::Shortcuts => (IconName::Keyboard, 1),
+        }
+    }
+}
+
+#[derive(Default)]
+struct SettingsWindow(Option<(AnyWindowHandle, WeakEntity<SettingsView>)>);
+
+impl Global for SettingsWindow {}
+
+/// Opens the settings window on `page`, or brings the open one forward.
+pub fn open_settings(page: SettingsPage, cx: &mut App) {
+    if let Some((handle, view)) = cx
+        .try_global::<SettingsWindow>()
+        .and_then(|settings| settings.0.clone())
+    {
+        let activated = handle.update(cx, |_, window, cx| {
+            window.activate_window();
+            view.update(cx, |view, cx| view.set_page(page, cx))
+        });
+        if matches!(activated, Ok(Ok(()))) {
+            return;
+        }
+    }
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::centered(size(px(900.), px(640.)), cx)),
+        window_min_size: Some(size(px(760.), px(520.))),
+        app_id: Some("dev.ryft.Ryft".into()),
+        ..TitleBar::window_options()
+    };
+    match gpui_kit::open_window(options, cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(page, window, cx))
+    }) {
+        Ok((handle, view)) => cx.set_global(SettingsWindow(Some((handle, view.downgrade())))),
+        Err(error) => tracing::error!("couldn't open the settings window: {error}"),
+    }
+}
+
+pub struct SettingsView {
+    page: SettingsPage,
+    profiles: Entity<ProfilesEditor>,
+    default_branch: Entity<InputState>,
+    branch_error: Option<SharedString>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SettingsView {
+    pub fn new(page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        window.set_window_title("Ryft Settings");
+        let profiles = cx.new(|cx| ProfilesEditor::new(window, cx));
+        let branch = AppServices::global(cx).settings.default_branch_name.clone();
+        let default_branch = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("main")
+                .default_value(branch)
+        });
+        Self {
+            page,
+            profiles,
+            _subscriptions: vec![
+                cx.on_release(|_, cx| cx.set_global(SettingsWindow::default())),
+                cx.observe_global::<AppServices>(|_, cx| cx.notify()),
+                cx.observe_global::<Updater>(|_, cx| cx.notify()),
+                cx.subscribe_in(
+                    &default_branch,
+                    window,
+                    |this, input, event: &InputEvent, _, cx| {
+                        if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                            let name = input.read(cx).value().to_string();
+                            this.branch_error = ui::apply_default_branch(&name, cx);
+                            cx.notify();
+                        }
+                    },
+                ),
+            ],
+            default_branch,
+            branch_error: None,
+        }
+    }
+
+    pub fn page(&self) -> SettingsPage {
+        self.page
+    }
+
+    fn set_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+        self.page = page;
+        cx.notify();
+    }
+
+    fn render_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let hover = theme.list_hover;
+        v_flex()
+            .w(px(220.))
+            .flex_none()
+            .h_full()
+            .p_2()
+            .gap_0p5()
+            .bg(theme.sidebar)
+            .border_r_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .px_2()
+                    .pt_1()
+                    .pb_3()
+                    .child(brand::title_mark("settings", false, px(18.)))
+                    .child(div().text_sm().font_semibold().child("Settings")),
+            )
+            .children(PAGES.map(|page| {
+                let (icon, color) = page.tile();
+                let selected = page == self.page;
+                h_flex()
+                    .id(keyed_id("settings-nav", page.key()))
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .rounded(theme.radius)
+                    .cursor_pointer()
+                    .text_sm()
+                    .when(selected, |this| this.bg(theme.list_active).font_medium())
+                    .when(!selected, |this| this.hover(move |style| style.bg(hover)))
+                    .child(ui::icon_tile(icon, color, px(22.), cx))
+                    .child(page.title())
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_page(page, cx)))
+                    .test_support()
+            }))
+            .child(div().flex_1())
+            .child(
+                v_flex()
+                    .items_start()
+                    .gap_1()
+                    .px_1()
+                    .pb_1()
+                    .child(
+                        Button::new("settings-about")
+                            .ghost()
+                            .xsmall()
+                            .label("About Ryft")
+                            .on_click(|_, _, cx| crate::about::open_about(cx)),
+                    )
+                    .child(
+                        div()
+                            .px_1()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(concat!("Version ", env!("CARGO_PKG_VERSION"))),
+                    ),
+            )
+    }
+
+    fn render_general(&self, cx: &mut Context<Self>) -> AnyElement {
+        let settings = &AppServices::global(cx).settings;
+        let (fetch_on_open, auto_fetch) = (settings.fetch_on_open, settings.auto_fetch_minutes);
+        let updates = cx
+            .try_global::<Updater>()
+            .map(|updater| updates_card(updater.status(), settings.check_for_updates, cx));
+        v_flex()
+            .gap_6()
+            .children(updates)
+            .child(ui::card(
+                "settings-repositories",
+                Some("Repositories"),
+                vec![
+                    ui::setting_row(
+                        "Fetch when opening a repository",
+                        None,
+                        Switch::new("settings-fetch-on-open")
+                            .checked(fetch_on_open)
+                            .on_change(|checked: &bool, _, cx| {
+                                let checked = *checked;
+                                AppServices::update_settings(cx, |settings| {
+                                    settings.fetch_on_open = checked
+                                })
+                            }),
+                        cx,
+                    ),
+                    ui::setting_row(
+                        "Fetch in the background",
+                        Some("Keeps remote branches and pull requests current.".into()),
+                        ui::segmented(
+                            "settings-auto-fetch",
+                            &[
+                                (0, "0", "Off"),
+                                (5, "5", "5 min"),
+                                (15, "15", "15 min"),
+                                (30, "30", "30 min"),
+                                (60, "60", "1 hour"),
+                            ],
+                            auto_fetch,
+                            |minutes, _, cx| {
+                                AppServices::update_settings(cx, |settings| {
+                                    settings.auto_fetch_minutes = minutes
+                                })
+                            },
+                        ),
+                        cx,
+                    ),
+                ],
+            ))
+            .child(ui::card(
+                "settings-setup",
+                Some("Setup"),
+                vec![ui::setting_row(
+                    "Setup assistant",
+                    Some("Walk through identity, GitHub, keys and preferences again.".into()),
+                    Button::new("settings-run-setup")
+                        .outline()
+                        .small()
+                        .label("Run Setup Again…")
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(crate::ShowOnboarding), cx)
+                        }),
+                    cx,
+                )],
+            ))
+            .into_any_element()
+    }
+
+    fn render_appearance(&self, cx: &mut Context<Self>) -> AnyElement {
+        let settings = AppServices::global(cx).settings.clone();
+        v_flex()
+            .gap_6()
+            .child(ui::card(
+                "settings-theme",
+                Some("Theme"),
+                vec![
+                    div()
+                        .py_2()
+                        .child(ui::theme_tiles(
+                            settings.appearance,
+                            |appearance, window, cx| {
+                                ui::apply_appearance(appearance, Some(window), cx)
+                            },
+                            cx,
+                        ))
+                        .into_any_element(),
+                ],
+            ))
+            .child(ui::card(
+                "settings-text",
+                Some("Text"),
+                vec![ui::setting_row(
+                    "Text size",
+                    None,
+                    ui::text_size_control(settings.ui_font_size, |size, window, cx| {
+                        ui::apply_text_size(size, Some(window), cx)
+                    }),
+                    cx,
+                )],
+            ))
+            .child(ui::card(
+                "settings-diffs",
+                Some("Diffs"),
+                vec![
+                    ui::setting_row(
+                        "Layout",
+                        None,
+                        ui::segmented(
+                            "settings-diff-layout",
+                            &[
+                                (DiffLayout::Unified, "unified", "Unified"),
+                                (DiffLayout::Split, "split", "Split"),
+                            ],
+                            settings.diff_layout,
+                            |layout, _, cx| {
+                                AppServices::update_settings(cx, |settings| {
+                                    settings.diff_layout = layout
+                                })
+                            },
+                        ),
+                        cx,
+                    ),
+                    ui::setting_row(
+                        "Wrap long lines",
+                        None,
+                        Switch::new("settings-diff-wrap")
+                            .checked(settings.diff_wrap)
+                            .on_change(|checked: &bool, _, cx| {
+                                let checked = *checked;
+                                AppServices::update_settings(cx, |settings| {
+                                    settings.diff_wrap = checked
+                                })
+                            }),
+                        cx,
+                    ),
+                ],
+            ))
+            .child(ui::card(
+                "settings-graph",
+                Some("Commit graph"),
+                vec![ui::setting_row(
+                    "Show remote branches",
+                    Some("Include commits that are only on remote-tracking branches.".into()),
+                    Switch::new("settings-show-remote-branches")
+                        .checked(settings.show_remote_branches)
+                        .on_change(|checked: &bool, _, cx| {
+                            let checked = *checked;
+                            AppServices::update_settings(cx, |settings| {
+                                settings.show_remote_branches = checked
+                            })
+                        }),
+                    cx,
+                )],
+            ))
+            .into_any_element()
+    }
+
+    fn render_git(&self, cx: &mut Context<Self>) -> AnyElement {
+        let services = AppServices::global(cx);
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let status = match (&services.git, &services.git_error) {
+            (Some(git), _) => h_flex()
+                .gap_2()
+                .child(
+                    Icon::new(IconName::CircleCheck)
+                        .small()
+                        .text_color(theme.success),
+                )
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .child(div().text_sm().child(format!("Git {}", git.version())))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .truncate()
+                                .child(git.program().display().to_string()),
+                        ),
+                ),
+            (None, Some(error)) => h_flex()
+                .gap_2()
+                .child(
+                    Icon::new(IconName::CircleX)
+                        .small()
+                        .text_color(theme.danger),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .child(error.clone()),
+                ),
+            (None, None) => h_flex()
+                .gap_2()
+                .child(Spinner::new().small())
+                .child(div().text_sm().child("Looking for Git…")),
+        };
+        let executable = services.settings.git_executable.clone();
+        let executable_label: SharedString = executable.as_ref().map_or_else(
+            || "From your login shell's PATH".into(),
+            |path| path.display().to_string().into(),
+        );
+        let pull_mode = services.settings.pull_mode;
+        let branch_error = self.branch_error.clone();
+        let danger = theme.danger;
+        v_flex()
+            .gap_6()
+            .child(ui::card(
+                "settings-git",
+                Some("Git"),
+                vec![
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .gap_4()
+                        .py_2()
+                        .child(status.flex_1().min_w_0())
+                        .child(
+                            Button::new("settings-git-redetect")
+                                .outline()
+                                .small()
+                                .label("Re-detect")
+                                .on_click(|_, _, cx| redetect_git(cx)),
+                        )
+                        .into_any_element(),
+                    ui::setting_row(
+                        "Executable",
+                        Some(executable_label),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("settings-git-choose")
+                                    .outline()
+                                    .small()
+                                    .label("Choose…")
+                                    .on_click(|_, _, cx| choose_git_executable(cx)),
+                            )
+                            .child(
+                                Button::new("settings-git-path")
+                                    .ghost()
+                                    .small()
+                                    .label("Use PATH")
+                                    .disabled(executable.is_none())
+                                    .on_click(|_, _, cx| {
+                                        AppServices::update_settings(cx, |settings| {
+                                            settings.git_executable = None
+                                        });
+                                        redetect_git(cx);
+                                    }),
+                            ),
+                        cx,
+                    ),
+                ],
+            ))
+            .child(ui::card(
+                "settings-git-defaults",
+                Some("Defaults"),
+                vec![
+                    ui::setting_row(
+                        "Default branch name",
+                        Some(
+                            "The first branch of repositories created with New Repository.".into(),
+                        ),
+                        v_flex()
+                            .w(px(200.))
+                            .gap_1()
+                            .child(
+                                Input::new(&self.default_branch)
+                                    .id("settings-default-branch")
+                                    .small(),
+                            )
+                            .when_some(branch_error, |this, error| {
+                                this.child(div().text_xs().text_color(danger).child(error))
+                            }),
+                        cx,
+                    ),
+                    ui::setting_row(
+                        "Pull",
+                        Some(ui::pull_mode_explanation(pull_mode).into()),
+                        ui::segmented(
+                            "settings-pull-mode",
+                            &ui::PULL_MODE_OPTIONS,
+                            pull_mode,
+                            |mode, _, cx| {
+                                AppServices::update_settings(cx, |settings| {
+                                    settings.pull_mode = mode
+                                })
+                            },
+                        ),
+                        cx,
+                    ),
+                ],
+            ))
+            .into_any_element()
+    }
+
+    fn render_shortcuts(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        v_flex()
+            .gap_6()
+            .children(shortcuts::sections().into_iter().map(|section| {
+                let rows = section
+                    .entries
+                    .iter()
+                    .map(|(label, action)| {
+                        let key = match Kbd::binding_for_action(&**action, section.context, window)
+                        {
+                            Some(kbd) => kbd.into_any_element(),
+                            None => div()
+                                .text_sm()
+                                .text_color(muted)
+                                .child("—")
+                                .into_any_element(),
+                        };
+                        ui::setting_row(*label, None, key, cx)
+                    })
+                    .collect();
+                ui::card(
+                    keyed_id("settings-shortcuts", section.title),
+                    Some(section.title),
+                    rows,
+                )
+            }))
+            .into_any_element()
+    }
+}
+
+fn updates_card(status: &UpdateStatus, check_for_updates: bool, cx: &App) -> AnyElement {
+    let check_now = || {
+        Button::new("settings-check-now")
+            .outline()
+            .small()
+            .label("Check Now")
+            .disabled(matches!(
+                status,
+                UpdateStatus::Checking
+                    | UpdateStatus::Downloading { .. }
+                    | UpdateStatus::Installing { .. }
+            ))
+            .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::CheckForUpdates), cx))
+    };
+    let control = match status {
+        UpdateStatus::Ready { .. } => Button::new("settings-restart-update")
+            .primary()
+            .small()
+            .label("Restart to Update")
+            .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::RestartToUpdate), cx))
+            .into_any_element(),
+        UpdateStatus::Available { release_url, .. } => {
+            let release_url = release_url.clone();
+            h_flex()
+                .gap_2()
+                .child(
+                    Button::new("settings-view-release")
+                        .ghost()
+                        .small()
+                        .label("View Release")
+                        .on_click(move |_, _, cx| cx.open_url(&release_url)),
+                )
+                .child(check_now())
+                .into_any_element()
+        }
+        _ => check_now().into_any_element(),
+    };
+    ui::card(
+        "settings-updates",
+        Some("Updates"),
+        vec![
+            ui::setting_row(
+                "Check for updates automatically",
+                Some("Looks for new releases on GitHub every 6 hours.".into()),
+                Switch::new("settings-check-updates")
+                    .checked(check_for_updates)
+                    .on_change(|checked: &bool, _, cx| {
+                        let checked = *checked;
+                        AppServices::update_settings(cx, |settings| {
+                            settings.check_for_updates = checked
+                        })
+                    }),
+                cx,
+            ),
+            ui::setting_row(
+                format!("Ryft {}", env!("CARGO_PKG_VERSION")),
+                Some(updater::status_text(status)),
+                control,
+                cx,
+            ),
+        ],
+    )
+    .into_any_element()
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = self.page;
+        let content = match page {
+            SettingsPage::General => self.render_general(cx),
+            SettingsPage::Appearance => self.render_appearance(cx),
+            SettingsPage::Git => self.render_git(cx),
+            SettingsPage::Profiles => self.profiles.clone().into_any_element(),
+            SettingsPage::Shortcuts => self.render_shortcuts(window, cx),
+        };
+        let (icon, color) = page.tile();
+        v_flex()
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(
+                TitleBar::new().child(
+                    h_flex()
+                        .w_full()
+                        .justify_center()
+                        .text_sm()
+                        .font_semibold()
+                        .child(page.title()),
+                ),
+            )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_start()
+                    .child(self.render_nav(cx))
+                    .child(
+                        div()
+                            .id("settings-content")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_y_scroll()
+                            .p_6()
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .max_w(px(680.))
+                                    .gap_6()
+                                    .child(
+                                        h_flex()
+                                            .gap_3()
+                                            .child(ui::icon_tile(icon, color, px(40.), cx))
+                                            .child(
+                                                v_flex()
+                                                    .child(
+                                                        div()
+                                                            .text_xl()
+                                                            .font_semibold()
+                                                            .child(page.title()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child(page.description()),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(content),
+                            ),
+                    ),
+            )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProfileField {
+    Name,
+    AuthorName,
+    AuthorEmail,
+    SigningKey,
+}
+
+const SIGNING_OPTIONS: [&str; 3] = ["None", "OpenPGP", "SSH"];
+
+struct ProfileForm {
+    profile_id: String,
+    name: Entity<InputState>,
+    author_name: Entity<InputState>,
+    author_email: Entity<InputState>,
+    signing_key: Entity<InputState>,
+    signing_format: Entity<SelectState<Vec<SharedString>>>,
+    email_error: Option<SharedString>,
+    _subscriptions: Vec<Subscription>,
+}
+
+pub struct ProfilesEditor {
+    form: Option<ProfileForm>,
+    token_states: HashMap<(String, String), bool>,
+    loaded_accounts: Vec<HttpsAccount>,
+    token_task: Task<()>,
+    loaded_github: Option<String>,
+    detected_keys: Vec<PathBuf>,
+    _subscriptions: Vec<Subscription>,
+}
+
+fn find_profile(id: &str, cx: &App) -> Option<Profile> {
+    AppServices::global(cx).profiles.find(id).cloned()
+}
+
+/// Applies `change` to the profile and persists it only when something changed.
+fn update_profile(id: &str, cx: &mut App, change: impl FnOnce(&mut Profile)) {
+    let Some(mut profile) = find_profile(id, cx) else {
+        return;
+    };
+    let before = profile.clone();
+    change(&mut profile);
+    if profile == before {
+        return;
+    }
+    AppServices::update_profiles(cx, |profiles, _| {
+        if let Some(stored) = profiles.find_mut(&profile.id) {
+            *stored = profile;
+        }
+    });
+}
+
+fn secret_key(profile_id: &str, account: &HttpsAccount) -> SecretKey {
+    SecretKey {
+        profile_id: profile_id.to_string(),
+        host: account.host.clone(),
+        username: account.username.clone(),
+    }
+}
+
+impl ProfilesEditor {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut editor = Self {
+            form: None,
+            token_states: HashMap::new(),
+            loaded_accounts: Vec::new(),
+            token_task: Task::ready(()),
+            loaded_github: None,
+            detected_keys: profile::detect_home_ssh_keys(),
+            _subscriptions: vec![
+                cx.observe_global::<AppServices>(|this, cx| {
+                    let accounts = this
+                        .selected_profile(cx)
+                        .map(|profile| profile.https_accounts)
+                        .unwrap_or_default();
+                    if accounts != this.loaded_accounts {
+                        this.load_token_states(cx);
+                    }
+                    cx.notify();
+                }),
+                // Signing in can fill in the author fields, so reload the form.
+                cx.observe_global_in::<AppServices>(window, |this, window, cx| {
+                    let Some(profile) = this.selected_profile(cx) else {
+                        return;
+                    };
+                    let login = profile.github.as_ref().map(|account| account.login.clone());
+                    if login != this.loaded_github {
+                        this.select(profile.id, window, cx);
+                    }
+                }),
+            ],
+        };
+        let active = AppServices::global(cx).active_profile().id.clone();
+        editor.select(active, window, cx);
+        editor
+    }
+
+    fn selected_profile(&self, cx: &App) -> Option<Profile> {
+        find_profile(&self.form.as_ref()?.profile_id, cx)
+    }
+
+    fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = find_profile(&id, cx) else {
+            return;
+        };
+        let mut input = |value: &str, placeholder: &'static str| {
+            let value = value.to_string();
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .default_value(value)
+            })
+        };
+        let name = input(&profile.name, "Profile name");
+        let author_name = input(&profile.author_name, "Full name");
+        let author_email = input(&profile.author_email, "name@example.com");
+        let signing_key = input(
+            profile
+                .signing
+                .as_ref()
+                .map_or("", |signing| signing.key.as_str()),
+            "Key ID or path to a public key",
+        );
+        let signing_index = match profile.signing.as_ref().map(|signing| signing.format) {
+            None => 0,
+            Some(SigningFormat::OpenPgp) => 1,
+            Some(SigningFormat::Ssh) => 2,
+        };
+        let options: Vec<SharedString> = SIGNING_OPTIONS
+            .iter()
+            .map(|&option| option.into())
+            .collect();
+        let signing_format =
+            cx.new(|cx| SelectState::new(options, Some(IndexPath::new(signing_index)), window, cx));
+        let mut subscriptions = Vec::new();
+        for (input, field) in [
+            (&name, ProfileField::Name),
+            (&author_name, ProfileField::AuthorName),
+            (&author_email, ProfileField::AuthorEmail),
+            (&signing_key, ProfileField::SigningKey),
+        ] {
+            subscriptions.push(cx.subscribe_in(
+                input,
+                window,
+                move |this, input, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                        let value = input.read(cx).value().to_string();
+                        this.commit_field(field, value, cx);
+                    }
+                },
+            ));
+        }
+        subscriptions.push(cx.subscribe_in(
+            &signing_format,
+            window,
+            |this, _, event: &SelectEvent<Vec<SharedString>>, _, cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    this.set_signing_format(value.clone(), cx);
+                }
+            },
+        ));
+        self.form = Some(ProfileForm {
+            profile_id: id,
+            name,
+            author_name,
+            author_email,
+            signing_key,
+            signing_format,
+            email_error: None,
+            _subscriptions: subscriptions,
+        });
+        self.loaded_github = profile.github.as_ref().map(|account| account.login.clone());
+        self.load_token_states(cx);
+        cx.notify();
+    }
+
+    fn commit_field(&mut self, field: ProfileField, value: String, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        let id = form.profile_id.clone();
+        let value = value.trim().to_string();
+        match field {
+            ProfileField::Name => {
+                if !value.is_empty() {
+                    update_profile(&id, cx, |profile| profile.name = value);
+                }
+            }
+            ProfileField::AuthorName => {
+                update_profile(&id, cx, |profile| profile.author_name = value);
+            }
+            ProfileField::AuthorEmail => {
+                if !value.contains('@') {
+                    form.email_error = Some("Enter an email address containing “@”.".into());
+                    cx.notify();
+                    return;
+                }
+                form.email_error = None;
+                update_profile(&id, cx, |profile| profile.author_email = value);
+            }
+            ProfileField::SigningKey => update_profile(&id, cx, |profile| {
+                if let Some(signing) = &mut profile.signing {
+                    signing.key = value;
+                }
+            }),
+        }
+        cx.notify();
+    }
+
+    fn set_signing_format(&mut self, value: SharedString, cx: &mut Context<Self>) {
+        let Some(form) = &self.form else {
+            return;
+        };
+        let format = match value.as_ref() {
+            "OpenPGP" => Some(SigningFormat::OpenPgp),
+            "SSH" => Some(SigningFormat::Ssh),
+            _ => None,
+        };
+        let key = form.signing_key.read(cx).value().trim().to_string();
+        let id = form.profile_id.clone();
+        update_profile(&id, cx, |profile| {
+            let sign_commits = profile
+                .signing
+                .as_ref()
+                .is_none_or(|signing| signing.sign_commits);
+            profile.signing = format.map(|format| SigningConfig {
+                format,
+                key,
+                sign_commits,
+            });
+        });
+        cx.notify();
+    }
+
+    /// Reads which accounts have a stored token; the keychain may block.
+    fn load_token_states(&mut self, cx: &mut Context<Self>) {
+        let Some(profile) = self.selected_profile(cx) else {
+            return;
+        };
+        self.loaded_accounts = profile.https_accounts.clone();
+        let secrets = AppServices::global(cx).secrets.clone();
+        let task = cx.background_spawn(async move {
+            profile
+                .https_accounts
+                .iter()
+                .map(|account| {
+                    let saved = secrets
+                        .get(&secret_key(&profile.id, account))
+                        .log_err()
+                        .flatten()
+                        .is_some();
+                    ((account.host.clone(), account.username.clone()), saved)
+                })
+                .collect::<HashMap<_, _>>()
+        });
+        self.token_task = cx.spawn(async move |this, cx| {
+            let states = task.await;
+            this.update(cx, |this, cx| {
+                this.token_states = states;
+                cx.notify();
+            })
+            .log_err();
+        });
+    }
+
+    fn new_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let profiles = &AppServices::global(cx).profiles.profiles;
+        let color = (0..LANE_COLORS.len() as u8)
+            .find(|color| !profiles.iter().any(|profile| profile.color == *color))
+            .unwrap_or(0);
+        let profile = Profile {
+            name: "New Profile".to_string(),
+            color,
+            ..Profile::default()
+        };
+        let id = profile.id.clone();
+        AppServices::update_profiles(cx, |profiles, _| profiles.profiles.push(profile));
+        self.select(id, window, cx);
+    }
+
+    fn choose_path(&mut self, directories: bool, cx: &mut Context<Self>) {
+        let Some(form) = &self.form else {
+            return;
+        };
+        let id = form.profile_id.clone();
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: !directories,
+            directories,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn(async move |_, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            cx.update(|cx| {
+                update_profile(&id, cx, |profile| {
+                    if directories {
+                        profile.clone_directory = Some(path);
+                    } else {
+                        profile.ssh_key_path = Some(path);
+                    }
+                })
+            });
+        })
+        .detach();
+    }
+
+    fn delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.selected_profile(cx) else {
+            return;
+        };
+        let editor = cx.entity().downgrade();
+        dialogs::confirm(
+            Confirmation::new(
+                format!("Delete profile “{}”?", profile.name),
+                "Delete Profile",
+            )
+            .danger()
+            .description("Its saved HTTPS tokens and recent repositories are removed as well."),
+            move |window, cx| {
+                delete_profile(&profile, cx);
+                let active = AppServices::global(cx).active_profile().id.clone();
+                editor
+                    .update(cx, |editor, cx| editor.select(active, window, cx))
+                    .log_err();
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn render_profile_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let services = AppServices::global(cx);
+        let active_id = services.active_profile().id.clone();
+        let selected = self.form.as_ref().map(|form| form.profile_id.clone());
+        let profiles = services.profiles.profiles.clone();
+        let theme = cx.theme();
+        let (muted, primary, border, hover, surface, radius) = (
+            theme.muted_foreground,
+            theme.primary,
+            theme.border,
+            theme.list_hover,
+            theme.secondary,
+            theme.radius_lg,
+        );
+        h_flex()
+            .flex_wrap()
+            .gap_3()
+            .children(profiles.into_iter().map(|profile| {
+                let id = profile.id.clone();
+                let is_selected = selected.as_deref() == Some(id.as_str());
+                let email: SharedString = if profile.author_email.is_empty() {
+                    "No author email".into()
+                } else {
+                    profile.author_email.clone().into()
+                };
+                h_flex()
+                    .id(keyed_id("profile-item", id.clone()))
+                    .w(px(200.))
+                    .h(px(64.))
+                    .flex_none()
+                    .gap_3()
+                    .px_3()
+                    .rounded(radius)
+                    .cursor_pointer()
+                    .bg(surface)
+                    .when(is_selected, |this| this.border_2().border_color(primary))
+                    .when(!is_selected, |this| {
+                        this.border_1()
+                            .border_color(border)
+                            .hover(move |style| style.bg(hover))
+                    })
+                    .child(github::profile_avatar(&profile, px(32.), cx))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .child(profile.name.clone()),
+                                    )
+                                    .when(profile.id == active_id, |this| {
+                                        this.child(
+                                            div()
+                                                .flex_none()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child("Active"),
+                                        )
+                                    }),
+                            )
+                            .child(div().text_xs().text_color(muted).truncate().child(email)),
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.select(id.clone(), window, cx)),
+                    )
+                    .test_support()
+            }))
+            .child(
+                Button::new("profile-new")
+                    .ghost()
+                    .icon(IconName::Plus)
+                    .label("New Profile")
+                    .w(px(200.))
+                    .h(px(64.))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(border)
+                    .rounded(radius)
+                    .on_click(cx.listener(|this, _, window, cx| this.new_profile(window, cx))),
+            )
+    }
+
+    fn render_form(
+        &self,
+        form: &ProfileForm,
+        profile: &Profile,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let services = AppServices::global(cx);
+        let is_active = services.active_profile().id == profile.id;
+        let only_profile = services.profiles.profiles.len() <= 1;
+        let id = profile.id.clone();
+        let theme = cx.theme();
+        let (danger, foreground, background, primary, border) = (
+            theme.danger,
+            theme.foreground,
+            theme.background,
+            theme.primary,
+            theme.border,
+        );
+        let field_width = px(280.);
+        let ssh_label: SharedString = profile.ssh_key_path.as_ref().map_or_else(
+            || "Uses the SSH agent and ~/.ssh/config".into(),
+            |path| workdir_label(path).into(),
+        );
+        let clone_label: SharedString = match &profile.clone_directory {
+            Some(path) => workdir_label(path).into(),
+            None => format!(
+                "{} (default)",
+                workdir_label(&dialogs::fallback_clone_parent())
+            )
+            .into(),
+        };
+        let signing = profile.signing.clone();
+        let color_id = id.clone();
+        let identity = ui::card(
+            "profile-identity",
+            Some("Identity"),
+            vec![
+                ui::setting_row(
+                    "Profile name",
+                    None,
+                    div()
+                        .w(field_width)
+                        .child(Input::new(&form.name).id("profile-name").small()),
+                    cx,
+                ),
+                ui::setting_row(
+                    "Color",
+                    None,
+                    h_flex()
+                        .gap_1p5()
+                        .children((0..LANE_COLORS.len() as u8).map(|color| {
+                            let id = color_id.clone();
+                            div()
+                                .id(keyed_id("profile-color", color.to_string()))
+                                .size(px(20.))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(lane_color(color))
+                                .border_2()
+                                .border_color(if profile.color == color {
+                                    foreground
+                                } else {
+                                    background
+                                })
+                                .on_click(move |_, _, cx| {
+                                    update_profile(&id, cx, |profile| profile.color = color)
+                                })
+                                .test_support()
+                        })),
+                    cx,
+                ),
+                ui::setting_row(
+                    "Author name",
+                    None,
+                    div().w(field_width).child(
+                        Input::new(&form.author_name)
+                            .id("profile-author-name")
+                            .small(),
+                    ),
+                    cx,
+                ),
+                ui::setting_row(
+                    "Author email",
+                    None,
+                    v_flex()
+                        .w(field_width)
+                        .gap_1()
+                        .child(
+                            Input::new(&form.author_email)
+                                .id("profile-author-email")
+                                .small(),
+                        )
+                        .when_some(form.email_error.clone(), |this, error| {
+                            this.child(div().text_xs().text_color(danger).child(error))
+                        }),
+                    cx,
+                ),
+            ],
+        );
+        let ssh_row = v_flex()
+            .child(ui::setting_row(
+                "SSH key",
+                Some(ssh_label),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("profile-ssh-choose")
+                            .outline()
+                            .small()
+                            .label("Choose…")
+                            .on_click(cx.listener(|this, _, _, cx| this.choose_path(false, cx))),
+                    )
+                    .child({
+                        let id = id.clone();
+                        Button::new("profile-ssh-clear")
+                            .ghost()
+                            .small()
+                            .label("Use SSH agent / config")
+                            .disabled(profile.ssh_key_path.is_none())
+                            .on_click(move |_, _, cx| {
+                                update_profile(&id, cx, |profile| profile.ssh_key_path = None)
+                            })
+                    }),
+                cx,
+            ))
+            .when(!self.detected_keys.is_empty(), |this| {
+                this.child(h_flex().flex_wrap().gap_1p5().pb_2().children(
+                    self.detected_keys.iter().map(|path| {
+                        let is_selected = profile.ssh_key_path.as_deref() == Some(path.as_path());
+                        let id = id.clone();
+                        let key_path = path.clone();
+                        let name = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        h_flex()
+                            .id(keyed_id("profile-ssh-key", path.display().to_string()))
+                            .gap_1()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .border_1()
+                            .text_xs()
+                            .cursor_pointer()
+                            .border_color(if is_selected { primary } else { border })
+                            .when(is_selected, |this| this.text_color(primary))
+                            .child(Icon::new(IconName::KeyRound).xsmall())
+                            .child(name)
+                            .on_click(move |_, _, cx| {
+                                let key_path = key_path.clone();
+                                update_profile(&id, cx, |profile| {
+                                    profile.ssh_key_path = Some(key_path)
+                                })
+                            })
+                            .test_support()
+                    }),
+                ))
+            })
+            .into_any_element();
+        let keys = ui::card(
+            "profile-keys",
+            Some("SSH & signing"),
+            vec![
+                ssh_row,
+                ui::setting_row(
+                    "Commit signing",
+                    None,
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div().w(px(120.)).child(
+                                Select::new(&form.signing_format)
+                                    .id("profile-signing-format")
+                                    .small(),
+                            ),
+                        )
+                        .child(
+                            div().w(px(220.)).child(
+                                Input::new(&form.signing_key)
+                                    .id("profile-signing-key")
+                                    .small()
+                                    .disabled(signing.is_none()),
+                            ),
+                        ),
+                    cx,
+                ),
+                ui::setting_row(
+                    "Sign commits",
+                    None,
+                    {
+                        let id = id.clone();
+                        Switch::new("profile-sign-commits")
+                            .checked(signing.as_ref().is_some_and(|signing| signing.sign_commits))
+                            .disabled(signing.is_none())
+                            .on_change(move |checked: &bool, _, cx| {
+                                let checked = *checked;
+                                update_profile(&id, cx, |profile| {
+                                    if let Some(signing) = &mut profile.signing {
+                                        signing.sign_commits = checked;
+                                    }
+                                })
+                            })
+                    },
+                    cx,
+                ),
+            ],
+        );
+        let cloning = ui::card(
+            "profile-cloning",
+            Some("Cloning"),
+            vec![ui::setting_row(
+                "Default clone folder",
+                Some(clone_label),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("profile-clone-choose")
+                            .outline()
+                            .small()
+                            .label("Choose…")
+                            .on_click(cx.listener(|this, _, _, cx| this.choose_path(true, cx))),
+                    )
+                    .child({
+                        let id = id.clone();
+                        Button::new("profile-clone-clear")
+                            .ghost()
+                            .small()
+                            .label("Clear")
+                            .disabled(profile.clone_directory.is_none())
+                            .on_click(move |_, _, cx| {
+                                update_profile(&id, cx, |profile| profile.clone_directory = None)
+                            })
+                    }),
+                cx,
+            )],
+        );
+        let github = ui::card(
+            "profile-github",
+            Some("GitHub"),
+            vec![self.render_github(profile, cx).into_any_element()],
+        );
+        let accounts = ui::card(
+            "profile-accounts",
+            Some("HTTPS accounts"),
+            vec![self.render_accounts(profile, cx).into_any_element()],
+        );
+        v_flex()
+            .id("profile-form")
+            .w_full()
+            .gap_6()
+            .child(identity)
+            .child(github)
+            .child(keys)
+            .child(accounts)
+            .child(cloning)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child({
+                        let id = id.clone();
+                        Button::new("profile-make-active")
+                            .primary()
+                            .small()
+                            .label(if is_active {
+                                "Active Profile"
+                            } else {
+                                "Make Active"
+                            })
+                            .disabled(is_active)
+                            .on_click(move |_, _, cx| switch_profile(&id, cx))
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("profile-delete")
+                            .danger()
+                            .small()
+                            .label("Delete Profile…")
+                            .disabled(only_profile)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.delete_selected(window, cx)),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_github(&self, profile: &Profile, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(account) = profile.github.clone() else {
+            let device_id = profile.id.clone();
+            let cli_id = profile.id.clone();
+            let token_id = profile.id.clone();
+            return v_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Sign in to see pull requests, Actions runs and CI status, and to clone your repositories."),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("profile-github-sign-in")
+                                .primary()
+                                .small()
+                                .icon(gpui_kit::assets::IconName::Github)
+                                .label("Sign In with GitHub…")
+                                .on_click(move |_, window, cx| {
+                                    github::open_device_sign_in(device_id.clone(), window, cx)
+                                }),
+                        )
+                        .child(
+                            Button::new("profile-github-cli")
+                                .outline()
+                                .small()
+                                .label("Use GitHub CLI Login")
+                                .on_click(move |_, window, cx| {
+                                    github::sign_in_with_github_cli(cli_id.clone(), window, cx)
+                                }),
+                        )
+                        .child(
+                            Button::new("profile-github-token")
+                                .ghost()
+                                .small()
+                                .label("Use a Token…")
+                                .on_click(move |_, window, cx| {
+                                    github::open_token_sign_in(token_id.clone(), window, cx)
+                                }),
+                        ),
+                )
+                .into_any_element();
+        };
+        let sign_out_id = profile.id.clone();
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(github::profile_avatar(profile, px(32.), cx))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div().text_sm().font_semibold().child(
+                                    account
+                                        .name
+                                        .clone()
+                                        .unwrap_or_else(|| account.login.clone()),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("@{}", account.login)),
+                            ),
+                    )
+                    .child(
+                        Button::new("profile-github-sign-out")
+                            .ghost()
+                            .small()
+                            .label("Sign Out")
+                            .on_click(move |_, _, cx| github::sign_out(&sign_out_id, cx)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_accounts(&self, profile: &Profile, cx: &mut Context<Self>) -> impl IntoElement {
+        let profile_id = profile.id.clone();
+        let add_profile_id = profile.id.clone();
+        let editor = cx.entity().downgrade();
+        let add_editor = editor.clone();
+        v_flex()
+            .gap_1()
+            .when(profile.https_accounts.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("No accounts. Git's credential helpers answer HTTPS sign-ins."),
+                )
+            })
+            .children(profile.https_accounts.iter().map(|account| {
+                let key = format!("{}/{}", account.host, account.username);
+                let saved = self
+                    .token_states
+                    .get(&(account.host.clone(), account.username.clone()))
+                    .copied();
+                let (state, color) = match saved {
+                    Some(true) => ("Token saved", cx.theme().success),
+                    Some(false) => ("No token", cx.theme().muted_foreground),
+                    None => ("Checking…", cx.theme().muted_foreground),
+                };
+                let set_account = account.clone();
+                let set_profile = profile_id.clone();
+                let remove_account = account.clone();
+                let remove_profile = profile_id.clone();
+                let set_editor = editor.clone();
+                h_flex()
+                    .gap_2()
+                    .py_1()
+                    .text_sm()
+                    .child(div().child(account.host.clone()))
+                    .child(div().text_color(cx.theme().muted_foreground).child("·"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(account.username.clone()),
+                    )
+                    .child(div().text_xs().text_color(color).child(state))
+                    .child(
+                        Button::new(keyed_id("account-set-token", key.clone()))
+                            .outline()
+                            .xsmall()
+                            .label("Set Token…")
+                            .on_click(move |_, window, cx| {
+                                open_set_token(
+                                    set_editor.clone(),
+                                    set_profile.clone(),
+                                    set_account.clone(),
+                                    window,
+                                    cx,
+                                )
+                            }),
+                    )
+                    .child(
+                        Button::new(keyed_id("account-remove", key))
+                            .ghost()
+                            .xsmall()
+                            .label("Remove")
+                            .on_click(move |_, window, cx| {
+                                confirm_remove_account(
+                                    remove_profile.clone(),
+                                    remove_account.clone(),
+                                    window,
+                                    cx,
+                                )
+                            }),
+                    )
+            }))
+            .child(
+                h_flex().child(
+                    Button::new("profile-add-account")
+                        .outline()
+                        .small()
+                        .icon(gpui_kit::assets::IconName::Plus)
+                        .label("Add Account…")
+                        .on_click(move |_, window, cx| {
+                            open_add_account(add_editor.clone(), add_profile_id.clone(), window, cx)
+                        }),
+                ),
+            )
+    }
+}
+
+impl Render for ProfilesEditor {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let profile = self.selected_profile(cx);
+        let form = match (&self.form, profile) {
+            (Some(form), Some(profile)) => self.render_form(form, &profile, cx).into_any_element(),
+            _ => div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child("Select a profile")
+                .into_any_element(),
+        };
+        v_flex()
+            .w_full()
+            .gap_6()
+            .child(self.render_profile_list(cx))
+            .child(form)
+    }
+}
+
+pub fn switch_profile(id: &str, cx: &mut App) {
+    if AppServices::global(cx).profiles.find(id).is_none() {
+        return;
+    }
+    let id = id.to_string();
+    AppServices::update_profiles(cx, |_, state| state.active_profile_id = Some(id));
+}
+
+fn delete_profile(profile: &Profile, cx: &mut App) {
+    let id = profile.id.clone();
+    AppServices::update_profiles(cx, |profiles, state| {
+        profiles.profiles.retain(|candidate| candidate.id != id);
+        state.recent_repositories.remove(&id);
+        if state.active_profile_id.as_deref() == Some(id.as_str()) {
+            state.active_profile_id = profiles.profiles.first().map(|profile| profile.id.clone());
+        }
+    });
+    let secrets = AppServices::global(cx).secrets.clone();
+    let keys: Vec<SecretKey> = profile
+        .https_accounts
+        .iter()
+        .map(|account| secret_key(&profile.id, account))
+        .collect();
+    cx.background_spawn(async move {
+        for key in keys {
+            secrets.delete(&key).log_err();
+        }
+    })
+    .detach();
+}
+
+fn store_token(key: SecretKey, token: String, editor: WeakEntity<ProfilesEditor>, cx: &mut App) {
+    let secrets = AppServices::global(cx).secrets.clone();
+    let task = cx.background_spawn(async move { secrets.set(&key, &token) });
+    cx.spawn(async move |cx| {
+        task.await.log_err();
+        editor
+            .update(cx, |editor, cx| editor.load_token_states(cx))
+            .log_err();
+    })
+    .detach();
+}
+
+fn open_set_token(
+    editor: WeakEntity<ProfilesEditor>,
+    profile_id: String,
+    account: HttpsAccount,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let token = cx.new(|cx| {
+        InputState::new(window, cx)
+            .masked(true)
+            .placeholder("Personal access token")
+    });
+    let focused = Rc::new(Cell::new(false));
+    window.open_dialog(cx, move |dialog, window, cx| {
+        focus_once(&focused, &token, window, cx);
+        let ok_token = token.clone();
+        let key = secret_key(&profile_id, &account);
+        let editor = editor.clone();
+        dialog
+            .title(format!("Token for {}@{}", account.username, account.host))
+            .w(px(440.))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Stored in the system keychain and used only for this profile."),
+                    )
+                    .child(Input::new(&token).id("token-input")),
+            )
+            .footer(dialog_buttons("Save Token"))
+            .on_ok(move |_, _, cx| {
+                let value = ok_token.read(cx).value().trim().to_string();
+                if value.is_empty() {
+                    return false;
+                }
+                store_token(key.clone(), value, editor.clone(), cx);
+                true
+            })
+    });
+}
+
+fn confirm_remove_account(
+    profile_id: String,
+    account: HttpsAccount,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    dialogs::confirm(
+        Confirmation::new(
+            format!("Remove {}@{}?", account.username, account.host),
+            "Remove",
+        )
+        .danger()
+        .description("The account and its saved token are removed from this profile."),
+        move |_, cx| {
+            let key = secret_key(&profile_id, &account);
+            update_profile(&profile_id, cx, |profile| {
+                profile
+                    .https_accounts
+                    .retain(|candidate| *candidate != account)
+            });
+            let secrets = AppServices::global(cx).secrets.clone();
+            cx.background_spawn(async move {
+                secrets.delete(&key).log_err();
+            })
+            .detach();
+        },
+        window,
+        cx,
+    );
+}
+
+fn host_error(host: &str) -> Option<&'static str> {
+    if host.is_empty() {
+        Some("Enter a host such as github.com")
+    } else if host.contains("://") || host.contains('/') || host.contains(char::is_whitespace) {
+        Some("Enter only the host name, without https:// or a path")
+    } else {
+        None
+    }
+}
+
+fn open_add_account(
+    editor: WeakEntity<ProfilesEditor>,
+    profile_id: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let host = cx.new(|cx| InputState::new(window, cx).placeholder("github.com"));
+    let username = cx.new(|cx| InputState::new(window, cx).placeholder("Username"));
+    let token = cx.new(|cx| {
+        InputState::new(window, cx)
+            .masked(true)
+            .placeholder("Optional personal access token")
+    });
+    let focused = Rc::new(Cell::new(false));
+    window.open_dialog(cx, move |dialog, window, cx| {
+        focus_once(&focused, &host, window, cx);
+        let host_value = host.read(cx).value().trim().to_string();
+        let error = (!host_value.is_empty())
+            .then(|| host_error(&host_value))
+            .flatten();
+        let (ok_host, ok_username, ok_token) = (host.clone(), username.clone(), token.clone());
+        let profile_id = profile_id.clone();
+        let editor = editor.clone();
+        let label = |text: &'static str| div().text_xs().child(text);
+        dialog
+            .title("Add HTTPS Account")
+            .w(px(440.))
+            .child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(label("Host"))
+                            .child(Input::new(&host).id("account-host")),
+                    )
+                    .when_some(error, |this, error| {
+                        this.child(div().text_xs().text_color(cx.theme().danger).child(error))
+                    })
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(label("Username"))
+                            .child(Input::new(&username).id("account-username")),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(label("Token"))
+                            .child(Input::new(&token).id("account-token")),
+                    ),
+            )
+            .footer(dialog_buttons("Add Account"))
+            .on_ok(move |_, _, cx| {
+                let host = ok_host.read(cx).value().trim().to_string();
+                let username = ok_username.read(cx).value().trim().to_string();
+                let token = ok_token.read(cx).value().trim().to_string();
+                if host_error(&host).is_some() || username.is_empty() {
+                    return false;
+                }
+                let account = HttpsAccount { host, username };
+                let key = secret_key(&profile_id, &account);
+                update_profile(&profile_id, cx, |profile| {
+                    if !profile.https_accounts.contains(&account) {
+                        profile.https_accounts.push(account);
+                    }
+                });
+                if !token.is_empty() {
+                    store_token(key, token, editor.clone(), cx);
+                }
+                true
+            })
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_error;
+
+    #[test]
+    fn account_hosts_are_bare_host_names() {
+        assert_eq!(host_error("github.com"), None);
+        assert_eq!(host_error("git.example.com:8443"), None);
+        assert!(host_error("").is_some());
+        assert!(host_error("https://github.com").is_some());
+        assert!(host_error("github.com/acme").is_some());
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use std::time::Duration;
+
+    use gpui_kit::{
+        AnyWindowHandle, AppContext as _, ElementId, TestAppContext, WindowOptions,
+        test::{TestAppContextExt as _, TestWindowExt as _},
+    };
+    use ryft_config::{Appearance, PullMode};
+
+    use super::{SettingsPage, SettingsView, SettingsWindow, open_settings};
+    use crate::{
+        keyed_id,
+        workspace::{AppServices, tests::init_test_app},
+    };
+
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    async fn click_when_shown(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        id: impl Into<ElementId>,
+    ) {
+        let id = id.into();
+        let target = id.clone();
+        cx.wait_for(handle, TIMEOUT, move |window, _| {
+            window.try_find(target.clone()).is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| window.click(id, cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    async fn settings_pages_switch_and_apply(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_app(config_dir.path(), cx));
+        // Registered like `open_settings` does, so it finds this window.
+        let (handle, view) = cx.update(|cx| {
+            let (handle, view) =
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| SettingsView::new(SettingsPage::General, window, cx))
+                })
+                .unwrap();
+            cx.set_global(SettingsWindow(Some((handle, view.downgrade()))));
+            (handle, view)
+        });
+
+        click_when_shown(cx, handle, keyed_id("settings-nav", "appearance")).await;
+        click_when_shown(cx, handle, keyed_id("theme-tile", "light")).await;
+        assert_eq!(
+            cx.update(|cx| AppServices::global(cx).settings.appearance),
+            Appearance::Light
+        );
+
+        click_when_shown(cx, handle, keyed_id("settings-nav", "git")).await;
+        click_when_shown(cx, handle, keyed_id("settings-pull-mode", "rebase")).await;
+        assert_eq!(
+            cx.update(|cx| AppServices::global(cx).settings.pull_mode),
+            PullMode::Rebase
+        );
+
+        click_when_shown(cx, handle, keyed_id("settings-nav", "profiles")).await;
+        cx.wait_for(handle, TIMEOUT, |window, _| {
+            window.try_find("profile-name").is_some()
+        })
+        .await;
+
+        cx.update(|cx| open_settings(SettingsPage::Shortcuts, cx));
+        assert_eq!(
+            cx.update(|cx| view.read(cx).page()),
+            SettingsPage::Shortcuts
+        );
+    }
+}

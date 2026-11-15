@@ -1,0 +1,47 @@
+[package]
+name = "ryft"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish = false
+
+[lib]
+path = "src/ryft.rs"
+
+[[bin]]
+name = "ryft"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+gpui-kit = { workspace = true, features = ["tree-sitter-languages"] }
+notify.workspace = true
+ryft_config.workspace = true
+ryft_git.workspace = true
+ryft_github.workspace = true
+ryft_graph.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+smallvec.workspace = true
+smol.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+which.workspace = true
+
+[build-dependencies]
+embed-resource.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["tree-sitter-languages", "test-support"] }
+ryft_git = { workspace = true, features = ["test-support"] }
+ryft_github = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[[test]]
+name = "screenshots"
+harness = false

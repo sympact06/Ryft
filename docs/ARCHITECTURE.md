@@ -1,0 +1,73 @@
+# Architecture
+
+Ryft is a Cargo workspace of five crates. The application crate is a GPUI program; the others hold the parts that don't need a UI and are tested on their own.
+
+| Crate | What it does |
+| --- | --- |
+| `ryft` | The application: windows, views, actions, dialogs, Settings, the setup assistant, GitHub views, and the helper modes git runs Ryft in |
+| `ryft_git` | Repository reads through libgit2 (snapshot, history, status, diffs, blame), the `git` CLI runner and every operation, and `TestRepo` for tests |
+| `ryft_graph` | Lane layout for the commit graph |
+| `ryft_config` | Settings, profiles and state as TOML files, and the secret store backed by the system keychain |
+| `ryft_github` | A blocking GitHub REST client, the OAuth device flow, remote URL parsing and a mock server for tests |
+
+## The application
+
+`AppServices` is a GPUI global that holds the configuration, settings, profiles, state, secret store, the detected `git`, the askpass server and the GitHub services. Its `update_settings`, `update_profiles` and `update_state` mutators change the value and persist it.
+
+The main window is a `Workspace`. It owns the title bar, sidebar, commit graph, detail panel, center pane (diff, file history and blame, Actions logs) and status bar, plus one `Repository` entity for the open repository. `Repository` loads the snapshot, status and history on background tasks, keeps the selection and runs one operation at a time. Until the setup assistant (`Onboarding`) has been completed, the workspace shows it instead and opens the startup repository afterwards.
+
+Settings and About are single-instance windows. Shared building blocks (icon tiles, setting rows, cards, segmented controls, theme tiles) live in `ui.rs`.
+
+`main_entry` checks the command line before GPUI starts: the same binary answers git's askpass prompts and acts as the interactive-rebase sequence and message editor (`--ryft-sequence-editor`, `--ryft-message-editor`).
+
+## Git backend
+
+- **Reads and writes are split.** History, graph topology, status, diffs, refs and config are read through libgit2 (`git2`, vendored, without network features). Every change and every network operation runs the system `git`, so `~/.ssh/config` host aliases, credential helpers, hooks and LFS behave exactly as in a terminal. Ryft requires git 2.30 or newer.
+- **No async runtime.** Background work runs on GPUI's executor, and each task opens its own `git2::Repository`.
+- **Literal pathspecs per command.** `GIT_LITERAL_PATHSPECS=1` is set only for commands that receive user paths (stage, unstage, discard, mark resolved, take side). Set globally, it breaks the `:/` pathspec `git stash push -u` uses internally and leaves untracked files behind.
+- **Cancellation** kills the command's whole process group (hooks, ssh, credential helpers), so cancelling never waits on a child that keeps git's pipes open. A failed or cancelled clone removes the partly created folder, because git is stopped before it can clean up.
+- **Per-file patches** diff the whole tree without a pathspec and keep only the matching delta, so rename detection sees both sides of a rename.
+- **Partial staging** builds a patch from the displayed diff that keeps only the chosen hunk or lines. Unchosen deletions become context when staging, unchosen additions become context when unstaging or discarding, and the patch goes through `git apply --recount` (`--cached` to stage, `--cached -R` to unstage, `-R` to discard). Removing only part of a created or deleted file is refused because git can't express it.
+- **Blame and file history** read through libgit2: blame of the committed version, and history by comparing tree entries with git's default simplification (merges that match one parent are skipped). Renames aren't followed.
+- **Interactive rebase.** The todo list and reword messages are written to `.git/ryft-rebase-todo` and `.git/ryft-reword/`, so a rebase stopped on a conflict still applies rewords after Continue. They are removed once no rebase is in progress.
+- **Merge continue** commits with `--cleanup=strip`; without an editor git would keep the `# Conflicts:` lines of `MERGE_MSG`.
+
+## Credentials and profiles
+
+- **Profiles** are identities: commit name and email, SSH key, commit signing, HTTPS accounts, clone folder and recent repositories. One profile is active at a time and is switched by hand. Ryft writes a repository's `.git/config` only through "Apply to Repository".
+- **Prompts in the app.** Ryft sets itself as `GIT_ASKPASS` and `SSH_ASKPASS`; prompts travel over a loopback socket to the running app and open a dialog. Each connection blocks a server thread, not a GPUI task, while the dialog is open. Dropping the reply answers "no answer", so closing the window can't leave git waiting; unanswered prompts time out after ten minutes.
+- **Token precedence.** When the profile has a token for a host, git runs with `credential.https://<host>.helper=` set to empty, which clears every earlier helper for that host, so another identity's keychain entry can't win. The token is answered through the askpass session and never appears on the command line or in the environment.
+- **Keychain access** goes through `CachedSecretStore`, so each item is read at most once per launch.
+
+## GitHub
+
+- `ryft_github` is a blocking `ureq` client (rustls) run on GPUI's background executor.
+- Sign-in uses the OAuth device flow of Ryft's GitHub OAuth app (a public client id, no secret), with the GitHub CLI token or a pasted token as alternatives. The requested scopes are `repo workflow read:org user:email`.
+- The token is stored in the keychain as the profile's `github.com/<login>` HTTPS account, so the same token answers git's HTTPS prompts for github.com. Sign Out removes both.
+- The repository's GitHub remote is the current branch's upstream remote, then `origin`, then any other github.com remote. SSH host aliases are resolved with `ssh -G`.
+- The CI status of the commits in the graph comes from one workflow-runs request per refresh (the latest run per workflow and head commit), not one request per commit. A repository refreshes when it opens, when refs change, on Refresh, every 10 seconds while a run is in progress and every 60 seconds otherwise.
+
+## Updates
+
+- `updater.rs` holds the `Updater` global. It reads `releases/latest` of `sympact06/Ryft` 10 seconds after launch and every 6 hours, or on Check for Updates, and picks the asset named for the platform and architecture.
+- How Ryft updates depends on how it was installed (`InstallKind`), decided at runtime rather than with `#[cfg]` so every platform compiles and lints the same code. A macOS `.app` is unpacked into `cache/updates/<version>`, must pass `codesign` with a requirement on the running app's team identifier and carry the expected `CFBundleShortVersionString`; Restart to Update copies it next to the installed bundle, swaps the two with renames and reopens Ryft after it exits. A Windows copy installed by Inno Setup (it has `unins000.exe` beside it) downloads the setup and its `.sha256`, then runs it with `/VERYSILENT` and quits; the installer relaunches Ryft.
+- Any other copy only links to the release page.
+
+## Configuration
+
+- `settings.toml`, `profiles.toml` and `state.toml` live in the platform's configuration directory (`~/Library/Application Support/dev.Ryft.Ryft` on macOS), or in `RYFT_CONFIG_DIR` when it is set. A file that fails to parse is moved aside as `*.corrupt-<seconds>` and defaults are used.
+- Writes are staged on the main thread and flushed in the background under a lock, so the newest text always lands last.
+- `onboarding_completed` in `state.toml` defaults to false, which is why existing users also see the setup assistant once. The main window's last frame is saved there as `window_placement` and restored when it still fits a connected display.
+
+## Interface
+
+- Colors come from the theme (`themes/ryft.json`, Ryft Dark and Ryft Light). Two kinds of color are fixed on purpose: the lane palette in `theme.rs`, which identifies lines of history and is reused for avatars, icon tiles and branch pills, and the theme preview tiles in Settings, which show each theme regardless of the active one.
+- Icons are the full Lucide set from `gpui_kit::assets::AllAssets`; the default asset set lacks git, tag, archive and cloud icons.
+- Animations use `gpui_kit::base` transitions and settle immediately when the system asks for reduced motion.
+
+## Packaging
+
+- `assets/Ryft.icon` (an Icon Composer document with three glass layers) is the icon source. `script/bundle-macos.sh` compiles it with `actool` when Xcode 26 or newer is installed and always ships `assets/Ryft.icns` as a fallback. The in-app mark draws the same geometry on a canvas.
+- The bundle is signed with the first Developer ID Application identity, else an Apple Development identity, or `RYFT_CODESIGN_IDENTITY` (`-` signs ad hoc). A certificate-based signature keeps keychain "Always Allow" grants across rebuilds; an ad hoc signature changes with every build. The bundle isn't notarized.
+- `assets/Ryft.ico` is embedded in `ryft.exe` by `crates/ryft/build.rs` and used by the installer. Windows release builds use the GUI subsystem, so no console window opens.
+- `script/release.sh` and `.github/workflows/release-windows.yml` publish a release: the script uploads the macOS zip to a draft release and pushes the tag, and the workflow adds the Windows installer and publishes the release.

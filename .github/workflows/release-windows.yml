@@ -1,0 +1,82 @@
+name: Release (Windows)
+
+# A `v*` tag (pushed by script/release.sh) builds the installer, adds it to the
+# draft release and publishes it. Run by hand without a tag, it only builds the
+# installer and keeps it as a workflow artifact.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish, such as v0.2.0; leave empty to only build the installer
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    # Windows minutes count double on private repositories; a hung build stops here.
+    timeout-minutes: 60
+    env:
+      TAG: ${{ github.event.inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      - name: Read the version
+        shell: pwsh
+        run: |
+          $version = ((cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).packages | Where-Object name -eq 'ryft').version
+          if ($env:TAG -and "v$version" -ne $env:TAG) { Write-Error "Tag $env:TAG doesn't match Cargo version $version"; exit 1 }
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build
+        run: cargo build --release -p ryft --locked
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      # pwsh, because Git Bash would rewrite the /D and /O arguments into paths.
+      # The output folder is absolute: ISCC resolves relative ones against the script.
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $dist = Join-Path $PWD 'dist'
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DRyftVersion=$env:VERSION" "/O$dist" "script\windows\ryft.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $name = "Ryft-$env:VERSION-windows-x86_64-setup.exe"
+          $hash = (Get-FileHash "dist\$name" -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path "dist\$name.sha256" -Value "$hash  $name" -NoNewline
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ryft-${{ env.VERSION }}-windows-x86_64-setup
+          path: dist/Ryft-*
+          if-no-files-found: error
+
+      - name: Wait for the draft release
+        if: env.TAG != ''
+        shell: bash
+        run: |
+          for attempt in $(seq 1 30); do
+            gh release view "$TAG" >/dev/null 2>&1 && exit 0
+            sleep 20
+          done
+          echo "No release for $TAG; run script/release.sh first." >&2
+          exit 1
+
+      - name: Upload and publish
+        if: env.TAG != ''
+        shell: bash
+        run: |
+          gh release upload "$TAG" "dist/Ryft-$VERSION-windows-x86_64-setup.exe" "dist/Ryft-$VERSION-windows-x86_64-setup.exe.sha256" --clobber
+          gh release edit "$TAG" --draft=false --latest
