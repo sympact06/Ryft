@@ -473,13 +473,12 @@ fn index_lock_is_classified() {
 #[test]
 fn paths_are_literal() {
     let repo = base_repo();
-    let names = [
-        "with space.txt",
-        "-leading-dash.txt",
-        "star*.txt",
-        "bracket[1].txt",
-    ];
-    for name in names {
+    // `*` can't appear in Windows file names; `[1]` is a glob everywhere.
+    let mut names = vec!["with space.txt", "-leading-dash.txt", "bracket[1].txt"];
+    if cfg!(unix) {
+        names.push("star*.txt");
+    }
+    for name in &names {
         repo.write(name, "content\n").unwrap();
     }
     // A glob would also match these if pathspecs were not literal.
@@ -503,22 +502,22 @@ fn paths_are_literal() {
 
     run(
         &repo,
-        Operation::Unstage(vec!["star*.txt".into(), "-leading-dash.txt".into()]),
+        Operation::Unstage(vec!["bracket[1].txt".into(), "-leading-dash.txt".into()]),
     )
     .unwrap();
     let status = load_status(repo.workdir()).unwrap();
-    assert_eq!(status.staged.len(), 2);
+    assert_eq!(status.staged.len(), names.len() - 2);
 
     run(
         &repo,
         Operation::Discard {
             tracked: Vec::new(),
-            untracked: vec!["star*.txt".into(), "-leading-dash.txt".into()],
+            untracked: vec!["bracket[1].txt".into(), "-leading-dash.txt".into()],
         },
     )
     .unwrap();
-    assert!(!repo.workdir().join("star*.txt").exists());
-    assert!(repo.workdir().join("starX.txt").exists());
+    assert!(!repo.workdir().join("bracket[1].txt").exists());
+    assert!(repo.workdir().join("bracket1.txt").exists());
     assert!(!repo.workdir().join("-leading-dash.txt").exists());
 }
 
