@@ -31,6 +31,9 @@ Settings and About are single-instance windows. Shared building blocks (icon til
 - **Blame and file history** read through libgit2: blame of the committed version, and history by comparing tree entries with git's default simplification (merges that match one parent are skipped). Renames aren't followed.
 - **Interactive rebase.** The todo list and reword messages are written to `.git/ryft-rebase-todo` and `.git/ryft-reword/`, so a rebase stopped on a conflict still applies rewords after Continue. They are removed once no rebase is in progress.
 - **Merge continue** commits with `--cleanup=strip`; without an editor git would keep the `# Conflicts:` lines of `MERGE_MSG`.
+- **Undo** captures what an operation is about to change before it runs (`ryft_git::prepare_undo`) and turns that into an `UndoEntry` afterwards: HEAD moves are undone with `git reset --soft/--mixed/--keep`, a hard reset also restores a `git stash create` snapshot, ref and config changes with `update-ref` and `config`, and discarded files from blobs written with `git2::Repository::blob`. Those blobs bypass `git hash-object`, which would run clean filters such as LFS on them. Undo and redo first check that the repository still holds the recorded state. A merge or rebase stopped by conflicts keeps its capture until Continue finishes it.
+- **Conflicts** are parsed from the working file's markers (`ryft_git::parse_conflict_markers`) into byte ranges, so a block choice replaces exactly that block in the editor as one undoable edit. Mark Resolved writes the editor text back with the file's original line endings.
+- **Worktrees, submodules and LFS.** A linked worktree's refs live in the common git dir, which the file watcher also watches. A submodule whose checked-out commit matches the recorded one has no unstaged entry, since edits inside it can't be staged from the parent. LFS files are recognized by their `filter=lfs` attribute.
 
 ## Credentials and profiles
 
