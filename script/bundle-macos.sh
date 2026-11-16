@@ -68,6 +68,10 @@ if [ -z "$identity" ]; then
         identity=$(printf '%s\n' "$identities" | grep -o '"Apple Development: [^"]*"' | head -n 1 | tr -d '"' || true)
     fi
 fi
-codesign --force --sign "${identity:--}" --timestamp=none "$bundle"
+timestamp="--timestamp=none"
+if [ "${RYFT_NOTARIZE:-}" = "1" ]; then
+    timestamp="--timestamp"
+fi
+codesign --force --sign "${identity:--}" --options runtime "$timestamp" "$bundle"
 
 echo "$PWD/$bundle"

@@ -1,8 +1,9 @@
-name: Release (Windows)
+name: Release
 
 # A `v*` tag (pushed by script/release.sh) builds the installer, adds it to the
-# draft release and publishes it. Run by hand without a tag, it only builds the
-# installer and keeps it as a workflow artifact.
+# draft release and publishes it, then updates the Homebrew cask and submits to
+# WinGet when TAP_TOKEN and WINGET_TOKEN are set. Run by hand without a tag, it
+# only builds the installer and keeps it as a workflow artifact.
 on:
   push:
     tags: ['v*']
@@ -80,3 +81,52 @@ jobs:
         run: |
           gh release upload "$TAG" "dist/Ryft-$VERSION-windows-x86_64-setup.exe" "dist/Ryft-$VERSION-windows-x86_64-setup.exe.sha256" --clobber
           gh release edit "$TAG" --draft=false --latest
+
+  homebrew:
+    needs: windows
+    if: github.ref_type == 'tag' || github.event.inputs.tag != ''
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Update the Homebrew cask
+        if: env.TAP_TOKEN != ''
+        shell: bash
+        run: |
+          version="${TAG#v}"
+          gh release download "$TAG" --pattern "Ryft-$version-macos-*.zip" --dir dist
+          zip=$(ls dist/Ryft-"$version"-macos-*.zip | head -n 1)
+          arch=$(basename "$zip" .zip); arch="${arch##*-macos-}"
+          case "$arch" in
+            arm64) requirement="depends_on arch: :arm64" ;;
+            x86_64) requirement="depends_on arch: :x86_64" ;;
+            *) requirement="" ;;
+          esac
+          sha=$(sha256sum "$zip" | cut -d' ' -f1)
+          sed -e "s/@VERSION@/$version/" -e "s/@SHA256@/$sha/" -e "s/@ARCH@/$arch/" -e "s/@ARCH_REQUIREMENT@/$requirement/" script/homebrew/ryft.rb > dist/ryft.rb
+          existing=$(GH_TOKEN="$TAP_TOKEN" gh api repos/sympact06/homebrew-tap/contents/Casks/ryft.rb --jq .sha 2>/dev/null || true)
+          GH_TOKEN="$TAP_TOKEN" gh api -X PUT repos/sympact06/homebrew-tap/contents/Casks/ryft.rb \
+            -f message="Ryft $version" -f content="$(base64 -w0 dist/ryft.rb)" ${existing:+-f sha="$existing"}
+
+  winget:
+    needs: windows
+    if: github.ref_type == 'tag' || github.event.inputs.tag != ''
+    runs-on: windows-latest
+    env:
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+    steps:
+      - name: Submit to WinGet
+        if: env.WINGET_TOKEN != ''
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: Sympact06.Ryft
+          installers-regex: '-windows-x86_64-setup\.exe$'
+          release-tag: ${{ github.event.inputs.tag || github.ref_name }}
+          token: ${{ secrets.WINGET_TOKEN }}

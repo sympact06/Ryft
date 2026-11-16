@@ -47,5 +47,11 @@ Name: "{autoprograms}\Ryft"; Filename: "{app}\ryft.exe"
 Name: "{autodesktop}\Ryft"; Filename: "{app}\ryft.exe"; Tasks: desktopicon
 
 [Run]
-; No skipifsilent: this entry relaunches Ryft after a /VERYSILENT update.
-Filename: "{app}\ryft.exe"; Description: "{cm:LaunchProgram,Ryft}"; Flags: nowait postinstall
+; Relaunches Ryft after the updater's silent install (/RELAUNCH=1); other silent installs don't launch it.
+Filename: "{app}\ryft.exe"; Description: "{cm:LaunchProgram,Ryft}"; Flags: nowait postinstall; Check: ShouldLaunch
+
+[Code]
+function ShouldLaunch: Boolean;
+begin
+  Result := (not WizardSilent) or (ExpandConstant('{param:relaunch|0}') = '1');
+end;

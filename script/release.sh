@@ -35,19 +35,23 @@ if git rev-parse -q --verify "refs/tags/$tag" >/dev/null ||
 fi
 
 gh auth status >/dev/null 2>&1 || fail "Sign in to GitHub CLI first: gh auth login"
+notary_profile="${RYFT_NOTARY_PROFILE:-ryft-notary}"
+xcrun notarytool history --keychain-profile "$notary_profile" >/dev/null 2>&1 ||
+    fail "Store notarization credentials first: xcrun notarytool store-credentials $notary_profile --apple-id <Apple ID> --team-id <Team ID>"
 
 previous=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
 notes=$(mktemp)
 trap 'rm -f "$notes"' EXIT
 git log --no-merges --format='- %s' "${previous:+$previous..}HEAD" >"$notes"
 
-./script/bundle-macos.sh
+RYFT_NOTARIZE=1 ./script/bundle-macos.sh
 app=target/release/bundle/Ryft.app
 
 # Captured first: grep -q closing the pipe early would fail the pipeline.
 signature=$(codesign -dv --verbose=4 "$app" 2>&1)
 grep -q '^Authority=Developer ID Application:' <<<"$signature" ||
     fail "Releases must be signed with a Developer ID Application certificate; set RYFT_CODESIGN_IDENTITY."
+RYFT_NOTARY_PROFILE="$notary_profile" ./script/notarize-macos.sh "$app"
 
 archs=$(lipo -archs "$app/Contents/MacOS/ryft")
 if [[ "$archs" == *" "* ]]; then

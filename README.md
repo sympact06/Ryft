@@ -49,11 +49,11 @@ To build a macOS app bundle:
 ./script/bundle-macos.sh   # builds a release and prints the path of Ryft.app
 ```
 
-The script signs the bundle with your first Developer ID Application identity (else an Apple Development identity); set `RYFT_CODESIGN_IDENTITY` to pick one, or to `-` to sign ad hoc. The bundle isn't notarized.
+The script signs the bundle with your first Developer ID Application identity (else an Apple Development identity); set `RYFT_CODESIGN_IDENTITY` to pick one, or to `-` to sign ad hoc. With `RYFT_NOTARIZE=1` it signs with a secure timestamp for notarization; `script/notarize-macos.sh path/to/Ryft.app` then notarizes, staples and checks the bundle.
 
 ### Releases and updates
 
-`script/release.sh 0.2.0` publishes a release on GitHub (`sympact06/Ryft`). It needs a clean, pushed commit whose Cargo version is `0.2.0`, a Developer ID signature and a signed-in GitHub CLI. It builds the macOS app, tags the commit and creates a draft release with `Ryft-0.2.0-macos-arm64.zip`. The tag starts the `Release (Windows)` workflow, which builds `Ryft-0.2.0-windows-x86_64-setup.exe` with Inno Setup, uploads it with its SHA-256 and publishes the release.
+`script/release.sh 0.2.0` publishes a release on GitHub (`sympact06/Ryft`). It needs a clean, pushed commit whose Cargo version is `0.2.0`, a Developer ID signature, a signed-in GitHub CLI and notarization credentials stored once with `xcrun notarytool store-credentials ryft-notary --apple-id <Apple ID> --team-id <Team ID>` (`RYFT_NOTARY_PROFILE` picks another profile). It builds and notarizes the macOS app, tags the commit and creates a draft release with `Ryft-0.2.0-macos-arm64.zip`. The tag starts the `Release` workflow, which builds `Ryft-0.2.0-windows-x86_64-setup.exe` with Inno Setup, uploads it with its SHA-256 and publishes the release. It then updates the `ryft` cask in `sympact06/homebrew-tap` when the `TAP_TOKEN` secret is set, and submits `Sympact06.Ryft` to WinGet when `WINGET_TOKEN` is set. The Windows installer is not code-signed.
 
 To only build the Windows installer, run the workflow without a tag: `gh workflow run release-windows.yml`, then `gh run download` fetches the setup and its checksum. Release builds can't be made on a Mac, because gpui compiles its DirectX shaders with the Windows SDK's `fxc.exe`.
 

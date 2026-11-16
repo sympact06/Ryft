@@ -782,7 +782,12 @@ pub fn restart_to_update(cx: &mut App) {
         // The installer closes any Ryft still running and relaunches it from
         // its `[Run]` entry.
         InstallKind::WindowsSetup => match Command::new(&staged)
-            .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
+            .args([
+                "/VERYSILENT",
+                "/SUPPRESSMSGBOXES",
+                "/NORESTART",
+                "/RELAUNCH=1",
+            ])
             .spawn()
         {
             Ok(_) => cx.quit(),
