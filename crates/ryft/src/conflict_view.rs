@@ -828,8 +828,11 @@ mod tests {
         })
         .await;
         let conflict = cx.update(|cx| workspace.read(cx).conflict_view().cloned().unwrap());
+        // Git for Windows checks files out with CRLF (core.autocrlf), which
+        // the editor and Mark Resolved keep.
+        let unix_text = |text: String| text.replace("\r\n", "\n");
         assert_eq!(
-            cx.update(|cx| conflict.read(cx).result_text(cx)),
+            unix_text(cx.update(|cx| conflict.read(cx).result_text(cx))),
             "one\ntheirs\nthree\n"
         );
         cx.update_window(handle, |_, window, cx| {
@@ -846,6 +849,9 @@ mod tests {
                     .any(|entry| entry.path == "f.txt")
         })
         .await;
-        assert_eq!(repo.read("f.txt").unwrap(), "one\ntheirs\nthree\n");
+        assert_eq!(
+            unix_text(repo.read("f.txt").unwrap()),
+            "one\ntheirs\nthree\n"
+        );
     }
 }
