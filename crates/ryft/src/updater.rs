@@ -1,4 +1,4 @@
-//! Finds new releases on GitHub, downloads and verifies them in the
+//! Finds new releases on the Ryft website, downloads and verifies them in the
 //! background, and installs them when the user restarts.
 
 use std::{
@@ -23,6 +23,11 @@ use crate::{ResultExt as _, workspace::AppServices};
 
 pub const UPDATE_OWNER: &str = "sympact06";
 pub const UPDATE_REPOSITORY: &str = "Ryft";
+/// The website serves the release feed in the shape of the GitHub Releases
+/// API, so this base stands in for `api.github.com` and requests keep the
+/// `/repos/{owner}/{repo}/releases/latest` path. `RYFT_UPDATE_API_URL`
+/// overrides it at runtime.
+pub const UPDATE_API_URL: &str = "https://ryft.accesshlabs.com/api/updates";
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(10);
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
@@ -153,7 +158,7 @@ pub fn status_text(status: &UpdateStatus) -> SharedString {
         UpdateStatus::Ready { version, .. } => format!("Ryft {version} is ready to install").into(),
         UpdateStatus::Installing { version } => format!("Installing Ryft {version}…").into(),
         UpdateStatus::Available { version, .. } => {
-            format!("Ryft {version} is available on GitHub").into()
+            format!("Ryft {version} is available to download").into()
         }
         UpdateStatus::Failed(message) => message.clone(),
     }
@@ -348,7 +353,7 @@ fn prepare_windows_update(
 fn swap_bundle(staged: &Path, target: &Path, version: &Version) -> Result<(), String> {
     let denied = || {
         format!(
-            "macOS didn't allow Ryft to replace {}. Allow Ryft under System Settings → Privacy & Security → App Management, or download the update from GitHub.",
+            "macOS didn't allow Ryft to replace {}. Allow Ryft under System Settings → Privacy & Security → App Management, or download the update from the Ryft website.",
             target.display()
         )
     };
@@ -434,13 +439,13 @@ fn prune_staging(staging: &Path, keep: impl Fn(&Version) -> bool) {
     }
 }
 
-/// Installs the updater and checks GitHub shortly after launch, then every
-/// few hours while automatic checks are on.
+/// Installs the updater and checks the Ryft website shortly after launch, then
+/// every few hours while automatic checks are on.
 pub fn init(cx: &mut App) {
     let api = std::env::var("RYFT_UPDATE_API_URL")
         .ok()
         .filter(|url| !url.is_empty())
-        .unwrap_or_else(|| Endpoints::default().api);
+        .unwrap_or_else(|| UPDATE_API_URL.to_string());
     let endpoints = Endpoints {
         api,
         ..Endpoints::default()

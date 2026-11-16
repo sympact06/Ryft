@@ -614,7 +614,7 @@ fn updates_card(status: &UpdateStatus, check_for_updates: bool, cx: &App) -> Any
         vec![
             ui::setting_row(
                 "Check for updates automatically",
-                Some("Looks for new releases on GitHub every 6 hours.".into()),
+                Some("Looks for new releases every 6 hours.".into()),
                 Switch::new("settings-check-updates")
                     .checked(check_for_updates)
                     .on_change(|checked: &bool, _, cx| {
