@@ -394,12 +394,14 @@ fn submodules_report_their_state_and_hide_unstageable_edits() {
     repo.add_submodule(&library, "sub").unwrap();
 
     let snapshot = load_snapshot(repo.workdir()).unwrap();
+    // `git submodule add` records Windows paths with forward slashes.
+    let url = file_url(library.workdir()).replace('\\', "/");
     assert_eq!(
         snapshot.submodules,
         [SubmoduleInfo {
             name: "sub".into(),
             path: "sub".into(),
-            url: Some(file_url(library.workdir())),
+            url: Some(url),
             head: Some(library_head),
             state: SubmoduleState::UpToDate,
         }]
