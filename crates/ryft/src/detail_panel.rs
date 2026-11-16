@@ -505,7 +505,7 @@ impl DetailPanel {
                     format!("Discard changes in {count} files?")
                 })
                 .description(
-                    "This permanently removes your uncommitted changes and deletes untracked files. It can't be undone.",
+                    "This removes your uncommitted changes and deletes untracked files. Repository → Undo brings them back.",
                 )
                 .confirm()
                 .ok_text("Discard")
@@ -621,7 +621,7 @@ impl DetailPanel {
             return;
         }
         self.pending_commit = false;
-        if matches!(event, RepositoryEvent::OperationSucceeded(_)) {
+        if matches!(event, RepositoryEvent::OperationSucceeded { .. }) {
             self.amend = false;
             self.stashed_message = None;
             self.merge_prefilled = false;

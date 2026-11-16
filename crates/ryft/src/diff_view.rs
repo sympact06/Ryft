@@ -413,7 +413,19 @@ impl DiffView {
             });
             return;
         };
-        let operation = Operation::ApplyPatch { patch: text, kind };
+        let Some(path) = self
+            .repository
+            .read(cx)
+            .open_file()
+            .map(|open_file| open_file.path.clone())
+        else {
+            return;
+        };
+        let operation = Operation::ApplyPatch {
+            patch: text,
+            kind,
+            path,
+        };
         self.repository
             .update(cx, |repository, cx| repository.run(operation, cx));
     }
@@ -423,7 +435,7 @@ impl DiffView {
         crate::dialogs::confirm(
             crate::dialogs::Confirmation::new("Discard the selected lines?", "Discard")
                 .description(
-                    "The selected changes are removed from the working tree. This can't be undone.",
+                    "The selected changes are removed from the working tree. Repository → Undo brings them back.",
                 )
                 .danger(),
             move |_, cx| {

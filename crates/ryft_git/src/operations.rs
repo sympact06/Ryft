@@ -9,7 +9,7 @@ use git2::Oid;
 
 use crate::{
     CommandErrorKind, CommandOutput, ExecContext, GitCli, GitError, Progress, RepoLocation,
-    RunOptions,
+    RunOptions, UndoEntry,
 };
 
 const CLEAN_CHUNK: usize = 200;
@@ -226,11 +226,15 @@ pub enum Operation {
         target: String,
         mode: ResetMode,
     },
-    /// Applies a partial patch of the index or working tree (hunks or lines).
+    /// Applies a partial patch of the index or working tree (hunks or lines)
+    /// to the single file at `path`.
     ApplyPatch {
         patch: String,
         kind: PatchKind,
+        path: String,
     },
+    Undo(UndoEntry),
+    Redo(UndoEntry),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -406,6 +410,8 @@ impl Operation {
                 PatchKind::Unstage => "Unstage lines".into(),
                 PatchKind::Discard => "Discard lines".into(),
             },
+            Operation::Undo(entry) => format!("Undo {}", entry.label()),
+            Operation::Redo(entry) => format!("Redo {}", entry.label()),
         }
     }
 
@@ -551,7 +557,7 @@ impl Operation {
             Operation::Reset { target, mode } => {
                 runner.run(&["reset", "-q", mode.flag(), target])?;
             }
-            Operation::ApplyPatch { patch, kind } => {
+            Operation::ApplyPatch { patch, kind, .. } => {
                 let mut arguments = vec!["apply", "--recount", "--whitespace=nowarn"];
                 match kind {
                     PatchKind::Stage => arguments.push("--cached"),
@@ -738,6 +744,12 @@ impl Operation {
             }
             Operation::RemoveRemote { name } => {
                 runner.run(&["remote", "remove", name])?;
+            }
+            Operation::Undo(entry) => {
+                entry.undo(git, location, context)?;
+            }
+            Operation::Redo(entry) => {
+                entry.redo(git, location, context)?;
             }
         }
         Ok(OperationOutcome::Done)

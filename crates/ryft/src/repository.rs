@@ -8,9 +8,9 @@ use gpui_kit::{AppContext as _, Context, EventEmitter, SharedString, Task};
 use notify::Watcher as _;
 use ryft_git::{
     CommandErrorKind, CommitDetails, CommitSummary, GitError, IgnoreChecker, Oid, Operation,
-    OperationOutcome, Progress, RepoLocation, RepoSnapshot, RunOptions, SwitchTarget, Topology,
-    WorkingTreeStatus, load_commit_details, load_commit_summaries, load_snapshot, load_status,
-    load_topology,
+    OperationOutcome, PendingUndo, Progress, RepoLocation, RepoSnapshot, RunOptions, SequenceState,
+    SwitchTarget, Topology, UndoEntry, WorkingTreeStatus, load_commit_details,
+    load_commit_summaries, load_snapshot, load_status, load_topology,
 };
 use ryft_graph::{GraphBuilder, GraphRow};
 
@@ -26,6 +26,7 @@ const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
 pub const HISTORY_BATCH: usize = 2000;
 pub const WIP_ID: u32 = u32::MAX;
 const PREFETCH_ROWS: usize = 500;
+const MAX_UNDO_ENTRIES: usize = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Selection {
@@ -205,6 +206,9 @@ pub struct Repository {
     after_operation: Option<AfterOperation>,
     watcher: Option<(notify::RecommendedWatcher, Task<()>)>,
     _auto_fetch_task: Task<()>,
+    undo_stack: Vec<UndoEntry>,
+    redo_stack: Vec<UndoEntry>,
+    pending_sequence: Option<PendingUndo>,
 }
 
 type AfterOperation = Box<dyn FnOnce(&mut Repository, bool, &mut Context<Repository>)>;
@@ -232,9 +236,21 @@ pub enum Decision {
     ForceDeleteBranch(String),
 }
 
+/// A button offered next to a success notification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SuccessAction {
+    Undo,
+    Redo,
+    /// Opens the repository at this absolute path.
+    Open(SharedString),
+}
+
 #[derive(Clone, Debug)]
 pub enum RepositoryEvent {
-    OperationSucceeded(SharedString),
+    OperationSucceeded {
+        message: SharedString,
+        action: Option<SuccessAction>,
+    },
     OperationFailed {
         label: SharedString,
         error: OperationError,
@@ -249,6 +265,15 @@ struct OperationResult {
     outcome: OperationOutcome,
     head: Option<Oid>,
     pending_tokens: Vec<PendingToken>,
+    undo_entry: Option<UndoEntry>,
+}
+
+/// The result of a background operation, plus the undo capture of a merge,
+/// rebase, cherry-pick or revert that stopped with conflicts and only
+/// becomes an undo entry once `Continue` finishes it.
+struct OperationRun {
+    result: Result<OperationResult, GitError>,
+    pending_sequence: Option<PendingUndo>,
 }
 
 struct Batch {
@@ -302,6 +327,9 @@ impl Repository {
             after_operation: None,
             watcher: None,
             _auto_fetch_task: Task::ready(()),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            pending_sequence: None,
         };
         if watch {
             repository.watcher = repository.start_watcher(cx).log_err();
@@ -444,6 +472,11 @@ impl Repository {
                     .as_ref()
                     .is_none_or(|previous| previous.refs_fingerprint != snapshot.refs_fingerprint);
                 needs_history |= changed;
+                // A sequence finished or aborted outside Ryft leaves nothing for
+                // Continue to finish.
+                if snapshot.state == SequenceState::Clean {
+                    self.pending_sequence = None;
+                }
                 self.snapshot = Some(snapshot);
                 self.load_error = None;
             }
@@ -705,6 +738,36 @@ impl Repository {
         self.run_operation(operation, true, cx);
     }
 
+    pub fn undo_entry(&self) -> Option<&UndoEntry> {
+        self.undo_stack.last()
+    }
+
+    pub fn redo_entry(&self) -> Option<&UndoEntry> {
+        self.redo_stack.last()
+    }
+
+    pub fn undo_label(&self) -> Option<&str> {
+        self.undo_stack.last().map(UndoEntry::label)
+    }
+
+    pub fn redo_label(&self) -> Option<&str> {
+        self.redo_stack.last().map(UndoEntry::label)
+    }
+
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        match self.undo_stack.last().cloned() {
+            Some(entry) => self.run(Operation::Undo(entry), cx),
+            None => cx.emit(RepositoryEvent::Warning("Nothing to undo".into())),
+        }
+    }
+
+    pub fn redo(&mut self, cx: &mut Context<Self>) {
+        match self.redo_stack.last().cloned() {
+            Some(entry) => self.run(Operation::Redo(entry), cx),
+            None => cx.emit(RepositoryEvent::Warning("Nothing to redo".into())),
+        }
+    }
+
     /// Runs `operation` and then calls `then` with whether it succeeded.
     pub fn run_then(
         &mut self,
@@ -780,55 +843,92 @@ impl Repository {
         let location = self.location.clone();
         let (progress_sender, progress_receiver) = smol::channel::unbounded::<Progress>();
         let background_operation = operation.clone();
+        let pending_sequence = if matches!(operation, Operation::Continue(..)) {
+            self.pending_sequence.take()
+        } else {
+            None
+        };
         let task = cx.background_spawn(async move {
-            let (context, session) = profile::exec_context(
-                &profile,
-                remote_url.as_deref(),
-                &*secrets,
-                askpass.as_ref(),
-                interactive,
-            )
-            .map_err(|error| GitError::Invalid(error.to_string()))?;
-            let mut on_progress = move |progress: Progress| {
-                if progress_sender.try_send(progress).is_err() {
-                    tracing::trace!("progress receiver closed");
+            let mut pending = pending_sequence;
+            let result = (|| {
+                let (context, session) = profile::exec_context(
+                    &profile,
+                    remote_url.as_deref(),
+                    &*secrets,
+                    askpass.as_ref(),
+                    interactive,
+                )
+                .map_err(|error| GitError::Invalid(error.to_string()))?;
+                if !matches!(
+                    background_operation,
+                    Operation::Undo(_) | Operation::Redo(_) | Operation::Continue(..)
+                ) {
+                    pending =
+                        ryft_git::prepare_undo(&git, &location, &context, &background_operation)?;
                 }
-            };
-            let outcome = background_operation.run(
-                &git,
-                &location,
-                &context,
-                RunOptions {
-                    stdin: None,
-                    on_progress: Some(&mut on_progress),
-                    cancel: Some(cancel),
-                },
-            );
-            // Ryft's plan files must outlive a stopped rebase (Continue needs the
-            // reword messages) and go away once no rebase is in progress.
-            let ends_rebase = matches!(
-                background_operation,
-                Operation::InteractiveRebase { .. }
-                    | Operation::Continue(..)
-                    | Operation::Abort(_)
-                    | Operation::Skip
-            );
-            if ends_rebase && !location.git_dir.join("rebase-merge").exists() {
-                ryft_git::clear_rebase_plan(&location.git_dir).log_err();
+                let mut on_progress = move |progress: Progress| {
+                    if progress_sender.try_send(progress).is_err() {
+                        tracing::trace!("progress receiver closed");
+                    }
+                };
+                let outcome = background_operation.run(
+                    &git,
+                    &location,
+                    &context,
+                    RunOptions {
+                        stdin: None,
+                        on_progress: Some(&mut on_progress),
+                        cancel: Some(cancel),
+                    },
+                );
+                // Ryft's plan files must outlive a stopped rebase (Continue needs the
+                // reword messages) and go away once no rebase is in progress.
+                let ends_rebase = matches!(
+                    background_operation,
+                    Operation::InteractiveRebase { .. }
+                        | Operation::Continue(..)
+                        | Operation::Abort(_)
+                        | Operation::Skip
+                );
+                if ends_rebase && !location.git_dir.join("rebase-merge").exists() {
+                    ryft_git::clear_rebase_plan(&location.git_dir).log_err();
+                }
+                let outcome = match outcome {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        if !sequence_paused(&background_operation, &error) {
+                            pending = None;
+                        }
+                        return Err(error);
+                    }
+                };
+                let paused = matches!(background_operation, Operation::Continue(..))
+                    && !ryft_git::sequence_finished(&location.workdir)?;
+                let undo_entry = if paused {
+                    None
+                } else {
+                    pending
+                        .take()
+                        .and_then(|pending| pending.finish(&location).log_err().flatten())
+                };
+                let head = match background_operation {
+                    Operation::Commit { .. } => ryft_git::head_oid(&location.workdir)?,
+                    _ => None,
+                };
+                let pending_tokens = session
+                    .map(|session| session.take_pending_tokens())
+                    .unwrap_or_default();
+                Ok::<_, GitError>(OperationResult {
+                    outcome,
+                    head,
+                    pending_tokens,
+                    undo_entry,
+                })
+            })();
+            OperationRun {
+                result,
+                pending_sequence: pending,
             }
-            let outcome = outcome?;
-            let head = match background_operation {
-                Operation::Commit { .. } => ryft_git::head_oid(&location.workdir)?,
-                _ => None,
-            };
-            let pending_tokens = session
-                .map(|session| session.take_pending_tokens())
-                .unwrap_or_default();
-            Ok::<_, GitError>(OperationResult {
-                outcome,
-                head,
-                pending_tokens,
-            })
         });
         self.operation_task = cx.spawn(async move |this, cx| {
             while let Ok(progress) = progress_receiver.recv().await {
@@ -842,9 +942,9 @@ impl Repository {
                     return;
                 }
             }
-            let result = task.await;
+            let run = task.await;
             this.update(cx, |this, cx| {
-                this.finish_operation(operation, label, remote, interactive, result, cx)
+                this.finish_operation(operation, label, remote, interactive, run, cx)
             })
             .log_err();
         });
@@ -857,10 +957,17 @@ impl Repository {
         label: SharedString,
         remote: Option<String>,
         interactive: bool,
-        result: Result<OperationResult, GitError>,
+        run: OperationRun,
         cx: &mut Context<Self>,
     ) {
         self.operation = None;
+        let OperationRun {
+            result,
+            pending_sequence,
+        } = run;
+        if pending_sequence.is_some() {
+            self.pending_sequence = pending_sequence;
+        }
         let succeeded = matches!(
             result,
             Ok(OperationResult {
@@ -868,6 +975,9 @@ impl Repository {
                 ..
             })
         );
+        if succeeded && matches!(operation, Operation::Abort(_)) {
+            self.pending_sequence = None;
+        }
         self.refresh(RefreshScope::ALL, cx);
         match result {
             Ok(OperationResult {
@@ -883,17 +993,26 @@ impl Repository {
                 outcome: OperationOutcome::Done,
                 head,
                 pending_tokens,
+                undo_entry,
             }) => {
                 if !pending_tokens.is_empty() {
                     save_pending_tokens(pending_tokens, cx);
                 }
+                let action = self.record_undo(&operation, undo_entry);
                 if !interactive {
                     self.background_error = None;
                 } else if let Some(message) = success_message(&operation, head) {
-                    cx.emit(RepositoryEvent::OperationSucceeded(message.into()));
+                    cx.emit(RepositoryEvent::OperationSucceeded {
+                        message: message.into(),
+                        action,
+                    });
                 }
             }
             Err(error) => {
+                if matches!(operation, Operation::Undo(_) | Operation::Redo(_)) {
+                    self.undo_stack.clear();
+                    self.redo_stack.clear();
+                }
                 let kind = error.command_kind();
                 match (kind, &operation) {
                     (Some(CommandErrorKind::Conflict), _) => cx.emit(RepositoryEvent::Warning(
@@ -935,6 +1054,39 @@ impl Repository {
         cx.notify();
         if let Some(then) = self.after_operation.take() {
             then(self, succeeded, cx);
+        }
+    }
+
+    /// Updates the undo and redo stacks after `operation` succeeded and
+    /// returns the button its notification offers.
+    fn record_undo(
+        &mut self,
+        operation: &Operation,
+        undo_entry: Option<UndoEntry>,
+    ) -> Option<SuccessAction> {
+        match operation {
+            Operation::Undo(entry) => {
+                self.undo_stack.pop();
+                if entry.can_redo() {
+                    self.redo_stack.push(entry.clone());
+                    Some(SuccessAction::Redo)
+                } else {
+                    self.redo_stack.clear();
+                    None
+                }
+            }
+            Operation::Redo(entry) => {
+                self.redo_stack.pop();
+                self.undo_stack.push(entry.clone());
+                Some(SuccessAction::Undo)
+            }
+            _ => {
+                self.undo_stack.push(undo_entry?);
+                let excess = self.undo_stack.len().saturating_sub(MAX_UNDO_ENTRIES);
+                self.undo_stack.drain(..excess);
+                self.redo_stack.clear();
+                Some(SuccessAction::Undo)
+            }
         }
     }
 
@@ -1018,6 +1170,21 @@ impl Repository {
     }
 }
 
+/// Whether a failed `operation` left a merge, rebase, cherry-pick or revert in
+/// progress, so its undo capture waits for `Continue`.
+fn sequence_paused(operation: &Operation, error: &GitError) -> bool {
+    match operation {
+        Operation::Continue(..) => true,
+        Operation::Merge { .. }
+        | Operation::Rebase { .. }
+        | Operation::InteractiveRebase { .. }
+        | Operation::CherryPick { .. }
+        | Operation::Revert { .. }
+        | Operation::Pull(_) => error.command_kind() == Some(CommandErrorKind::Conflict),
+        _ => false,
+    }
+}
+
 const REF_STATE_FILES: [&str; 7] = [
     "HEAD",
     "index",
@@ -1065,7 +1232,14 @@ fn classify_change(
 
 fn success_message(operation: &Operation, head: Option<Oid>) -> Option<String> {
     match operation {
+        Operation::ApplyPatch {
+            kind: ryft_git::PatchKind::Discard,
+            ..
+        } => Some("Discarded lines".to_string()),
         Operation::FetchPullRequest { .. } | Operation::ApplyPatch { .. } => None,
+        Operation::Undo(entry) => Some(format!("Undid {}", entry.label())),
+        Operation::Redo(entry) => Some(format!("Redid {}", entry.label())),
+        Operation::Discard { .. } => Some("Discarded changes".to_string()),
         Operation::CreateTag { name, .. } => Some(format!("Created tag {name}")),
         Operation::DeleteTag { name } => Some(format!("Deleted tag {name}")),
         Operation::PushTag { remote, name } => Some(format!("Pushed tag {name} to {remote}")),
@@ -1084,7 +1258,6 @@ fn success_message(operation: &Operation, head: Option<Oid>) -> Option<String> {
         | Operation::StageAll
         | Operation::Unstage(_)
         | Operation::UnstageAll
-        | Operation::Discard { .. }
         | Operation::MarkResolved(_)
         | Operation::TakeSide { .. } => None,
         Operation::Commit { amend, .. } => Some(match head {

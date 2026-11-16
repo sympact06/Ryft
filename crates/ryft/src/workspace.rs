@@ -66,7 +66,7 @@ use crate::{
     profile, rebase_editor,
     repository::{
         Decision, FileInspection, FileSource, OperationError, RefreshScope, Repository,
-        RepositoryEvent, Selection, short_sha,
+        RepositoryEvent, Selection, SuccessAction, short_sha,
     },
     repository_settings,
     repository_switcher::{RepositoryChoice, RepositorySwitcher, repository_name},
@@ -439,10 +439,15 @@ fn init_actions(cx: &mut App) {
         KeyBinding::new(key!("alt-p"), crate::SwitchProfile, context),
         KeyBinding::new(key!("p"), crate::SwitchRepository, context),
         KeyBinding::new(key!("\\"), ToggleSidebar, context),
+        KeyBinding::new(key!("z"), crate::UndoOperation, context),
+        KeyBinding::new(key!("shift-z"), crate::RedoOperation, context),
         KeyBinding::new(key!(","), OpenSettings, None),
         KeyBinding::new(key!("q"), Quit, None),
         KeyBinding::new(key!("/"), crate::ShowShortcuts, None),
     ]);
+    if !is_mac {
+        cx.bind_keys([KeyBinding::new("ctrl-y", crate::RedoOperation, context)]);
+    }
     if is_mac {
         cx.bind_keys([
             KeyBinding::new("cmd-h", crate::HideRyft, None),
@@ -518,6 +523,9 @@ fn init_actions(cx: &mut App) {
             MenuItem::action("Enter Full Screen", crate::ToggleFullScreen),
         ]),
         Menu::new("Repository").items([
+            MenuItem::action("Undo", crate::UndoOperation),
+            MenuItem::action("Redo", crate::RedoOperation),
+            MenuItem::separator(),
             MenuItem::action("Fetch", crate::Fetch),
             MenuItem::action("Pull", crate::Pull),
             MenuItem::action("Push", crate::Push),
@@ -948,8 +956,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match event {
-            RepositoryEvent::OperationSucceeded(message) => {
-                window.push_notification(Notification::success(message.clone()), cx);
+            RepositoryEvent::OperationSucceeded { message, action } => {
+                window.push_notification(success_notification(message.clone(), action.clone()), cx);
             }
             RepositoryEvent::Warning(message) => {
                 window.push_notification(Notification::warning(message.clone()), cx);
@@ -1333,6 +1341,28 @@ impl Workspace {
                 false,
             ),
         ];
+        if let Some(repository) = self.repository() {
+            let repository = repository.read(cx);
+            let mut history: Vec<(SharedString, IconName, Box<dyn gpui_kit::Action>, bool)> =
+                Vec::new();
+            if let Some(label) = repository.undo_label() {
+                history.push((
+                    format!("Undo {label}").into(),
+                    IconName::Undo2,
+                    Box::new(crate::UndoOperation),
+                    false,
+                ));
+            }
+            if let Some(label) = repository.redo_label() {
+                history.push((
+                    format!("Redo {label}").into(),
+                    IconName::Redo2,
+                    Box::new(crate::RedoOperation),
+                    false,
+                ));
+            }
+            entries.splice(0..0, history);
+        }
         let services = AppServices::global(cx);
         let active_id = services.active_profile().id.clone();
         if self.project.is_some() {
@@ -1996,7 +2026,7 @@ impl Workspace {
                 dialogs::Confirmation::new(format!("Mixed reset {head} to {label}?"), "Reset"),
             ),
             ResetMode::Hard => (
-                "Commits after it and all uncommitted changes are discarded. This can't be undone from Ryft.",
+                "Commits after it and all uncommitted changes are discarded. Repository → Undo brings them back.",
                 dialogs::Confirmation::new(format!("Hard reset {head} to {label}?"), "Reset")
                     .danger(),
             ),
@@ -2056,6 +2086,45 @@ impl Workspace {
             window,
             cx,
         );
+    }
+
+    /// Undoes or redoes the newest Git operation, after confirmation when it
+    /// moves a branch whose commits are already pushed.
+    fn undo_or_redo(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repository) = self.repository().cloned() else {
+            return;
+        };
+        let state = repository.read(cx);
+        let published = state
+            .snapshot()
+            .is_some_and(|snapshot| snapshot.head_is_published);
+        let entry = if redo {
+            state.redo_entry()
+        } else {
+            state.undo_entry()
+        };
+        let verb = if redo { "Redo" } else { "Undo" };
+        let title = entry
+            .filter(|entry| entry.moves_head() && published)
+            .map(|entry| format!("{verb} {}?", entry.label()));
+        let step = move |repository: &mut Repository, cx: &mut Context<Repository>| {
+            if redo {
+                repository.redo(cx)
+            } else {
+                repository.undo(cx)
+            }
+        };
+        match title {
+            Some(title) => dialogs::confirm(
+                dialogs::Confirmation::new(title, verb).description(
+                    "These commits are already pushed. Publishing the result needs a force push.",
+                ),
+                move |_, cx| repository.update(cx, step),
+                window,
+                cx,
+            ),
+            None => repository.update(cx, step),
+        }
     }
 
     fn push_tag(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -2630,6 +2699,36 @@ pub fn failure_message(error: &OperationError, profile_name: &str) -> String {
     }
 }
 
+fn success_notification(message: SharedString, action: Option<SuccessAction>) -> Notification {
+    let notification = Notification::success(message);
+    let Some(action) = action else {
+        return notification;
+    };
+    let (id, label, dispatched): (&'static str, &'static str, Box<dyn gpui_kit::Action>) =
+        match action {
+            SuccessAction::Undo => ("notification-undo", "Undo", Box::new(crate::UndoOperation)),
+            SuccessAction::Redo => ("notification-redo", "Redo", Box::new(crate::RedoOperation)),
+            SuccessAction::Open(path) => (
+                "notification-open",
+                "Open",
+                Box::new(crate::OpenRecentRepository { path }),
+            ),
+        };
+    notification
+        .action(move |_, _, cx| {
+            let dispatched = dispatched.boxed_clone();
+            Button::new(id)
+                .small()
+                .outline()
+                .label(label)
+                .on_click(cx.listener(move |notification, _, window, cx| {
+                    window.dispatch_action(dispatched.boxed_clone(), cx);
+                    notification.dismiss(window, cx);
+                }))
+        })
+        .autohide(true)
+}
+
 fn push_failure(label: SharedString, error: &OperationError, window: &mut Window, cx: &mut App) {
     let profile_name = AppServices::global(cx).active_profile().name.clone();
     let message = failure_message(error, &profile_name);
@@ -2778,6 +2877,12 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &crate::UndoLastCommit, window, cx| {
                 this.undo_last_commit(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::UndoOperation, window, cx| {
+                this.undo_or_redo(false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::RedoOperation, window, cx| {
+                this.undo_or_redo(true, window, cx)
             }))
             .on_action(
                 cx.listener(|this, action: &crate::CreateBranchForIssue, window, cx| {
@@ -3027,7 +3132,7 @@ pub(crate) mod tests {
         test::{TestAppContextExt as _, TestWindowExt as _},
     };
     use ryft_config::{ConfigStore, MemorySecretStore, Profile};
-    use ryft_git::{GitCli, test_support::TestRepo};
+    use ryft_git::{GitCli, Operation, test_support::TestRepo};
 
     use super::{AppServices, Workspace, init, restored_bounds};
     use crate::keyed_id;
@@ -3155,6 +3260,68 @@ pub(crate) mod tests {
                 .trim(),
             format!("{PROFILE_NAME} <{PROFILE_EMAIL}>|Add a second line")
         );
+    }
+
+    #[gpui_kit::test]
+    async fn undo_and_redo_a_commit(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_app(config_dir.path(), cx));
+        let repo = TestRepo::new().unwrap();
+        repo.write("a.txt", "one\n").unwrap();
+        let first = repo.commit_all("Initial").unwrap();
+        repo.write("a.txt", "one\ntwo\n").unwrap();
+        repo.git(&["add", "a.txt"]).unwrap();
+
+        let (handle, workspace) = open_workspace(&repo, cx);
+        let timeout = Duration::from_secs(30);
+        cx.wait_for(handle, timeout, |window, _| {
+            window
+                .try_find(keyed_id("commit-row", first.to_string()))
+                .is_some()
+        })
+        .await;
+        let repository = cx.update(|cx| workspace.read(cx).repository().cloned().unwrap());
+        cx.update(|cx| {
+            repository.update(cx, |repository, cx| {
+                repository.run(
+                    Operation::Commit {
+                        message: "Second".into(),
+                        amend: false,
+                    },
+                    cx,
+                )
+            })
+        });
+        cx.wait_for(handle, timeout, |_, cx| {
+            repository.read(cx).undo_label().is_some()
+        })
+        .await;
+        let second = repo.head().unwrap();
+        assert_ne!(second, first);
+
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::UndoOperation), cx)
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |_, cx| {
+            repo.head().unwrap() == first
+                && repository
+                    .read(cx)
+                    .status()
+                    .staged
+                    .iter()
+                    .any(|entry| entry.path == "a.txt")
+                && repository.read(cx).redo_label().is_some()
+        })
+        .await;
+
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::RedoOperation), cx)
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |_, _| repo.head().unwrap() == second)
+            .await;
     }
 
     #[gpui_kit::test]

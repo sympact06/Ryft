@@ -719,11 +719,7 @@ pub fn confirm_drop_stash(
 ) {
     confirm_operation(
         repository,
-        Confirmation::new(
-            format!("Drop stash@{{{index}}}? This can't be undone."),
-            "Drop",
-        )
-        .danger(),
+        Confirmation::new(format!("Drop stash@{{{index}}}?"), "Drop").danger(),
         Operation::StashDrop(index),
         window,
         cx,

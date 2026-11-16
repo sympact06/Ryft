@@ -59,6 +59,8 @@ gpui_kit::actions!(
         SignInToGitHub,
         SwitchRepository,
         UndoLastCommit,
+        UndoOperation,
+        RedoOperation,
         ToggleSidebar,
         Quit,
         About,

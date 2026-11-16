@@ -1235,6 +1235,7 @@ fn hunks_and_lines_are_staged_unstaged_and_discarded() {
         Operation::ApplyPatch {
             patch: first_hunk,
             kind: PatchKind::Stage,
+            path: "f.txt".into(),
         },
     )
     .unwrap();
@@ -1250,6 +1251,7 @@ fn hunks_and_lines_are_staged_unstaged_and_discarded() {
         Operation::ApplyPatch {
             patch: one_line,
             kind: PatchKind::Stage,
+            path: "f.txt".into(),
         },
     )
     .unwrap();
@@ -1265,6 +1267,7 @@ fn hunks_and_lines_are_staged_unstaged_and_discarded() {
         Operation::ApplyPatch {
             patch: unstage,
             kind: PatchKind::Unstage,
+            path: "f.txt".into(),
         },
     )
     .unwrap();
@@ -1283,6 +1286,7 @@ fn hunks_and_lines_are_staged_unstaged_and_discarded() {
         Operation::ApplyPatch {
             patch: discard,
             kind: PatchKind::Discard,
+            path: "f.txt".into(),
         },
     )
     .unwrap();

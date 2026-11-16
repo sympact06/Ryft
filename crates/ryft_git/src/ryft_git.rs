@@ -7,6 +7,7 @@ mod refs;
 mod status;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+mod undo;
 
 use std::{
     fmt, io,
@@ -38,6 +39,7 @@ pub use refs::{
     SequenceState, StashInfo, TagInfo, UpstreamInfo, load_snapshot,
 };
 pub use status::{ChangeKind, ChangedFile, StatusEntry, WorkingTreeStatus, load_status};
+pub use undo::{PendingUndo, UndoEntry, prepare_undo, sequence_finished};
 
 pub fn branch_name_is_valid(name: &str) -> bool {
     git2::Branch::name_is_valid(name).unwrap_or(false)

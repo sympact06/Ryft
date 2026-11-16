@@ -42,6 +42,8 @@ pub fn sections() -> Vec<ShortcutSection> {
             title: "Repository",
             context: Some("Workspace"),
             entries: vec![
+                ("Undo", Box::new(crate::UndoOperation)),
+                ("Redo", Box::new(crate::RedoOperation)),
                 ("Fetch", Box::new(crate::Fetch)),
                 ("Pull", Box::new(crate::Pull)),
                 ("Push", Box::new(crate::Push)),
