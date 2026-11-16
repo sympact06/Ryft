@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
 };
 
@@ -489,6 +489,246 @@ pub fn open_rename_branch(
                     };
                     repository.update(cx, |repository, cx| repository.run(operation, cx));
                 }
+                true
+            })
+    });
+}
+
+/// Why a worktree for `branch` in `folder` can't be created, if anything.
+fn worktree_error(
+    repository: &Entity<Repository>,
+    branch: &str,
+    folder: &str,
+    cx: &App,
+) -> Option<String> {
+    let branch = branch.trim();
+    if branch.is_empty() {
+        return None;
+    }
+    if let Some(error) = branch_name_error(branch, &[], None) {
+        return Some(error);
+    }
+    let repository = repository.read(cx);
+    if let Some(snapshot) = repository.snapshot() {
+        // Without linked worktrees the list is empty; the open one is the main.
+        let checked_out = snapshot
+            .worktrees
+            .iter()
+            .find(|worktree| worktree.branch.as_deref() == Some(branch))
+            .map(|worktree| worktree.path.clone())
+            .or_else(|| {
+                (snapshot.worktrees.is_empty() && snapshot.head_branch() == Some(branch))
+                    .then(|| repository.workdir().to_path_buf())
+            });
+        if let Some(path) = checked_out {
+            return Some(format!(
+                "{branch} is already checked out in {}",
+                path.display()
+            ));
+        }
+    }
+    let folder = folder.trim();
+    let occupied = !folder.is_empty()
+        && match std::fs::read_dir(repository.workdir().join(folder)) {
+            Ok(mut entries) => entries.next().is_some(),
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        };
+    occupied.then(|| format!("{folder} already exists"))
+}
+
+/// The new-worktree dialog's folder field, which follows the branch name
+/// inside `parent` until the user edits it.
+#[derive(Clone)]
+struct WorktreeFolder {
+    input: Entity<InputState>,
+    parent: Rc<RefCell<PathBuf>>,
+    main_name: Rc<str>,
+    edited: Rc<Cell<bool>>,
+}
+
+impl WorktreeFolder {
+    fn derive(&self, branch: &str) -> String {
+        let branch = branch.trim();
+        if branch.is_empty() {
+            return String::new();
+        }
+        self.parent
+            .borrow()
+            .join(format!("{}-{}", self.main_name, branch.replace('/', "-")))
+            .display()
+            .to_string()
+    }
+
+    fn follow_branch(&self, branch: &str, window: &mut Window, cx: &mut App) {
+        if !self.edited.get() {
+            let derived = self.derive(branch);
+            self.input
+                .update(cx, |input, cx| input.set_value(derived, window, cx));
+        }
+    }
+
+    /// Moves the folder into a chosen parent folder, keeping its name.
+    fn browse(&self, branch: Entity<InputState>, window: &mut Window, cx: &mut App) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        let folder = self.clone();
+        window
+            .spawn(cx, async move |cx| {
+                let Ok(Ok(Some(paths))) = paths.await else {
+                    return;
+                };
+                let Some(chosen) = paths.into_iter().next() else {
+                    return;
+                };
+                cx.update(|window, cx| {
+                    let name =
+                        ryft_git::folder_name(Path::new(folder.input.read(cx).value().as_ref()));
+                    let value = chosen.join(name).display().to_string();
+                    *folder.parent.borrow_mut() = chosen;
+                    if folder.edited.get() {
+                        folder
+                            .input
+                            .update(cx, |input, cx| input.set_value(value, window, cx));
+                    } else {
+                        folder.follow_branch(&branch.read(cx).value(), window, cx);
+                    }
+                })
+                .log_err();
+            })
+            .detach();
+    }
+}
+
+/// Creates a linked worktree checking out `branch`, which is created from
+/// HEAD when no local branch has that name.
+pub fn open_new_worktree(
+    repository: Entity<Repository>,
+    branch: SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let main = {
+        let repository = repository.read(cx);
+        repository
+            .snapshot()
+            .and_then(|snapshot| {
+                snapshot
+                    .worktrees
+                    .iter()
+                    .find(|worktree| worktree.is_main)
+                    .map(|worktree| worktree.path.clone())
+            })
+            .unwrap_or_else(|| repository.workdir().to_path_buf())
+    };
+    let branch_input = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder("Branch name")
+            .default_value(branch.to_string())
+    });
+    let folder = WorktreeFolder {
+        input: cx.new(|cx| InputState::new(window, cx).placeholder("Folder")),
+        parent: Rc::new(RefCell::new(
+            main.parent().map_or_else(|| main.clone(), PathBuf::from),
+        )),
+        main_name: ryft_git::folder_name(&main).into(),
+        edited: Rc::new(Cell::new(false)),
+    };
+    folder.follow_branch(&branch, window, cx);
+    let following = folder.clone();
+    window
+        .subscribe(
+            &branch_input,
+            cx,
+            move |branch, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    following.follow_branch(&branch.read(cx).value(), window, cx);
+                }
+            },
+        )
+        .detach();
+    let edited = folder.edited.clone();
+    window
+        .subscribe(&folder.input, cx, move |_, event: &InputEvent, _, _| {
+            if matches!(event, InputEvent::Change) {
+                edited.set(true);
+            }
+        })
+        .detach();
+    let focused = Rc::new(Cell::new(false));
+    window.open_dialog(cx, move |dialog, window, cx| {
+        focus_once(&focused, &branch_input, window, cx);
+        let error = worktree_error(
+            &repository,
+            &branch_input.read(cx).value(),
+            &folder.input.read(cx).value(),
+            cx,
+        );
+        let browse = folder.clone();
+        let browse_branch = branch_input.clone();
+        let repository = repository.clone();
+        let ok_branch = branch_input.clone();
+        let ok_folder = folder.input.clone();
+        dialog
+            .title("New Worktree")
+            .w(px(520.))
+            .child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_xs().child("Branch"))
+                            .child(Input::new(&branch_input).id("new-worktree-branch")),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_xs().child("Folder"))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(&folder.input).id("new-worktree-folder"),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new("new-worktree-browse")
+                                            .outline()
+                                            .small()
+                                            .label("Browse…")
+                                            .on_click(move |_, window, cx| {
+                                                browse.browse(browse_branch.clone(), window, cx)
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .when_some(error, |this, error| {
+                        this.child(div().text_xs().text_color(cx.theme().danger).child(error))
+                    }),
+            )
+            .footer(dialog_buttons("Create Worktree"))
+            .on_ok(move |_, _, cx| {
+                let branch = ok_branch.read(cx).value().trim().to_string();
+                let folder = ok_folder.read(cx).value().trim().to_string();
+                if branch.is_empty()
+                    || folder.is_empty()
+                    || worktree_error(&repository, &branch, &folder, cx).is_some()
+                {
+                    return false;
+                }
+                let create_branch = !local_branch_names(&repository, cx).contains(&branch);
+                let path = repository.read(cx).workdir().join(folder);
+                let operation = Operation::AddWorktree {
+                    path,
+                    branch,
+                    create_branch,
+                };
+                repository.update(cx, |repository, cx| repository.run(operation, cx));
                 true
             })
     });

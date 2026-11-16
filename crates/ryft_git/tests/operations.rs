@@ -3,9 +3,9 @@ use std::sync::{Arc, atomic::AtomicBool};
 use ryft_git::{
     ChangeKind, CommandErrorKind, ConflictSide, ExecContext, FilePatch, GitError, HeadState,
     Identity, Operation, OperationOutcome, ParsedPatch, PatchKind, Progress, PullStrategy,
-    ResetMode, RunOptions, SequenceKind, SequenceState, StatusEntry, SwitchTarget,
-    clone_repository, init_repository, load_snapshot, load_status, parse_patch, partial_patch,
-    staged_file_patch,
+    ResetMode, RunOptions, SequenceKind, SequenceState, StatusEntry, SubmoduleState, SwitchTarget,
+    clone_repository, discover_repository, init_repository, load_snapshot, load_status,
+    parse_patch, partial_patch, staged_file_patch,
     test_support::{TestRepo, file_url},
     unstaged_file_patch,
 };
@@ -1294,4 +1294,110 @@ fn hunks_and_lines_are_staged_unstaged_and_discarded() {
     assert!(!worktree.contains("18.75"));
     assert!(worktree.contains("line two"));
     assert!(worktree.contains("line 18.5"));
+}
+
+fn repo_with_submodule() -> (TestRepo, TestRepo) {
+    let library = TestRepo::new().unwrap();
+    library.write("lib.txt", "library\n").unwrap();
+    library.commit_all("Library").unwrap();
+    let repo = TestRepo::new().unwrap();
+    repo.write("app.txt", "app\n").unwrap();
+    repo.commit_all("App").unwrap();
+    repo.add_submodule(&library, "sub").unwrap();
+    (repo, library)
+}
+
+#[test]
+fn clone_checks_out_submodules() {
+    let (repo, _library) = repo_with_submodule();
+    let parent = tempfile::tempdir().unwrap();
+    let destination = clone_repository(
+        &repo.git,
+        parent.path(),
+        &file_url(repo.workdir()),
+        "copy",
+        &repo.submodule_context(),
+        RunOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(destination.join("sub/lib.txt")).unwrap(),
+        "library\n"
+    );
+}
+
+#[test]
+fn submodule_update_initializes_a_plain_clone() {
+    let (repo, _library) = repo_with_submodule();
+    let clone = repo.clone_from(&file_url(repo.workdir())).unwrap();
+    let snapshot = load_snapshot(clone.workdir()).unwrap();
+    assert_eq!(snapshot.submodules[0].state, SubmoduleState::Uninitialized);
+
+    run_with_context(
+        &clone,
+        Operation::SubmoduleUpdate { paths: vec![] },
+        &clone.submodule_context(),
+    )
+    .unwrap();
+    let snapshot = load_snapshot(clone.workdir()).unwrap();
+    assert_eq!(snapshot.submodules[0].state, SubmoduleState::UpToDate);
+    assert_eq!(clone.read("sub/lib.txt").unwrap(), "library\n");
+}
+
+#[test]
+fn worktrees_are_added_listed_and_removed() {
+    let repo = base_repo();
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("wt");
+    run(
+        &repo,
+        Operation::AddWorktree {
+            path: path.clone(),
+            branch: "feature".into(),
+            create_branch: true,
+        },
+    )
+    .unwrap();
+
+    let worktrees = load_snapshot(repo.workdir()).unwrap().worktrees;
+    assert_eq!(worktrees.len(), 2);
+    assert!(worktrees[0].is_main && worktrees[0].is_current);
+    assert_eq!(worktrees[0].branch.as_deref(), Some("main"));
+    assert_eq!(worktrees[1].branch.as_deref(), Some("feature"));
+    assert_eq!(worktrees[1].head, Some(repo.head().unwrap()));
+    assert!(!worktrees[1].is_main && !worktrees[1].is_current && !worktrees[1].prunable);
+
+    let location = discover_repository(&path).unwrap();
+    let worktrees = load_snapshot(&location.workdir).unwrap().worktrees;
+    assert_eq!(worktrees.len(), 2);
+    assert!(!worktrees[0].is_current);
+    assert!(worktrees[1].is_current);
+    let common_dir = ryft_git::common_dir(&location.workdir).unwrap();
+    assert_eq!(
+        std::fs::canonicalize(common_dir).unwrap(),
+        std::fs::canonicalize(&repo.location.git_dir).unwrap()
+    );
+
+    std::fs::write(path.join("untracked.txt"), "new\n").unwrap();
+    let result = run(
+        &repo,
+        Operation::RemoveWorktree {
+            path: path.clone(),
+            force: false,
+        },
+    );
+    match result {
+        Err(GitError::Command(error)) => assert!(error.stderr.contains("--force")),
+        other => panic!("expected a refusal without --force, got {other:?}"),
+    }
+    run(
+        &repo,
+        Operation::RemoveWorktree {
+            path: path.clone(),
+            force: true,
+        },
+    )
+    .unwrap();
+    assert!(!path.exists());
+    assert!(load_snapshot(repo.workdir()).unwrap().worktrees.is_empty());
 }

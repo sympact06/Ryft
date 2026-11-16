@@ -233,6 +233,22 @@ pub enum Operation {
         kind: PatchKind,
         path: String,
     },
+    /// Initializes and updates submodules recursively; all of them when `paths` is empty.
+    SubmoduleUpdate {
+        paths: Vec<String>,
+    },
+    /// Adds a linked worktree at `path`, on a new branch from HEAD when `create_branch`.
+    AddWorktree {
+        path: PathBuf,
+        branch: String,
+        create_branch: bool,
+    },
+    RemoveWorktree {
+        path: PathBuf,
+        force: bool,
+    },
+    PruneWorktrees,
+    LfsPull,
     Undo(UndoEntry),
     Redo(UndoEntry),
 }
@@ -410,6 +426,13 @@ impl Operation {
                 PatchKind::Unstage => "Unstage lines".into(),
                 PatchKind::Discard => "Discard lines".into(),
             },
+            Operation::SubmoduleUpdate { .. } => "Update submodules".into(),
+            Operation::AddWorktree { branch, .. } => format!("Add worktree {branch}"),
+            Operation::RemoveWorktree { path, .. } => {
+                format!("Remove worktree {}", folder_name(path))
+            }
+            Operation::PruneWorktrees => "Prune worktrees".into(),
+            Operation::LfsPull => "Pull LFS files".into(),
             Operation::Undo(entry) => format!("Undo {}", entry.label()),
             Operation::Redo(entry) => format!("Redo {}", entry.label()),
         }
@@ -425,6 +448,8 @@ impl Operation {
                 | Operation::DeleteRemoteBranch { .. }
                 | Operation::PushTag { .. }
                 | Operation::DeleteRemoteTag { .. }
+                | Operation::SubmoduleUpdate { .. }
+                | Operation::LfsPull
         )
     }
 
@@ -745,6 +770,61 @@ impl Operation {
             Operation::RemoveRemote { name } => {
                 runner.run(&["remote", "remove", name])?;
             }
+            Operation::SubmoduleUpdate { paths } => {
+                let mut arguments: Vec<OsString> = [
+                    "submodule",
+                    "update",
+                    "--init",
+                    "--recursive",
+                    "--progress",
+                    "--",
+                ]
+                .iter()
+                .map(OsString::from)
+                .collect();
+                arguments.extend(paths.iter().map(OsString::from));
+                runner.run_with(arguments, None, &literal_pathspecs())?;
+            }
+            Operation::AddWorktree {
+                path,
+                branch,
+                create_branch,
+            } => {
+                let arguments: Vec<OsString> = if *create_branch {
+                    vec![
+                        "worktree".into(),
+                        "add".into(),
+                        "-b".into(),
+                        branch.into(),
+                        "--".into(),
+                        path.into(),
+                        "HEAD".into(),
+                    ]
+                } else {
+                    vec![
+                        "worktree".into(),
+                        "add".into(),
+                        "--".into(),
+                        path.into(),
+                        branch.into(),
+                    ]
+                };
+                runner.run_with(arguments, None, &[])?;
+            }
+            Operation::RemoveWorktree { path, force } => {
+                let mut arguments: Vec<OsString> = vec!["worktree".into(), "remove".into()];
+                if *force {
+                    arguments.push("--force".into());
+                }
+                arguments.extend(["--".into(), path.into()]);
+                runner.run_with(arguments, None, &[])?;
+            }
+            Operation::PruneWorktrees => {
+                runner.run(&["worktree", "prune"])?;
+            }
+            Operation::LfsPull => {
+                runner.run(&["lfs", "pull"])?;
+            }
             Operation::Undo(entry) => {
                 entry.undo(git, location, context)?;
             }
@@ -754,6 +834,13 @@ impl Operation {
         }
         Ok(OperationOutcome::Done)
     }
+}
+
+/// The last component of `path`, or the whole path when it has none.
+pub fn folder_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 fn write_rebase_plan(
@@ -820,6 +907,7 @@ pub fn clone_repository(
         &[
             OsStr::new("clone"),
             OsStr::new("--progress"),
+            OsStr::new("--recurse-submodules"),
             OsStr::new(url),
             OsStr::new(directory_name),
         ],

@@ -1,6 +1,6 @@
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
-use git2::{Delta, Repository, Status, StatusOptions};
+use git2::{AttrCheckFlags, Delta, Repository, Status, StatusOptions};
 
 use crate::GitError;
 
@@ -24,6 +24,7 @@ pub struct StatusEntry {
     pub path: String,
     pub old_path: Option<String>,
     pub kind: ChangeKind,
+    pub lfs: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -83,12 +84,23 @@ pub fn load_status(workdir: &Path) -> Result<WorkingTreeStatus, GitError> {
         .renames_head_to_index(true)
         .renames_index_to_workdir(true);
     let statuses = repository.statuses(Some(&mut options))?;
+    // Edits inside a submodule can't be staged from the parent, so a
+    // submodule still at its recorded commit has no unstaged entry.
+    let unchanged_submodules: HashSet<String> = repository
+        .submodules()?
+        .iter()
+        .filter(|submodule| {
+            submodule.index_id().is_some() && submodule.index_id() == submodule.workdir_id()
+        })
+        .map(|submodule| submodule.path().to_string_lossy().into_owned())
+        .collect();
     let mut status = WorkingTreeStatus::default();
     for entry in statuses.iter() {
         let flags = entry.status();
         let path = lossy(entry.path_bytes());
         if flags.contains(Status::CONFLICTED) {
             status.conflicted.push(StatusEntry {
+                lfs: is_lfs(&repository, &path),
                 path,
                 old_path: None,
                 kind: ChangeKind::Conflicted,
@@ -114,6 +126,7 @@ pub fn load_status(workdir: &Path) -> Result<WorkingTreeStatus, GitError> {
                 .map(|delta| delta_paths(&delta))
                 .unwrap_or_else(|| (path.clone(), None));
             status.staged.push(StatusEntry {
+                lfs: is_lfs(&repository, &new_path),
                 path: new_path,
                 old_path: old_path.filter(|_| kind == ChangeKind::Renamed),
                 kind,
@@ -132,12 +145,15 @@ pub fn load_status(workdir: &Path) -> Result<WorkingTreeStatus, GitError> {
         } else {
             None
         };
-        if let Some(kind) = unstaged_kind {
+        if let Some(kind) = unstaged_kind
+            && !unchanged_submodules.contains(&path)
+        {
             let (new_path, old_path) = entry
                 .index_to_workdir()
                 .map(|delta| delta_paths(&delta))
                 .unwrap_or_else(|| (path.clone(), None));
             status.unstaged.push(StatusEntry {
+                lfs: is_lfs(&repository, &new_path),
                 path: new_path,
                 old_path: old_path.filter(|_| kind == ChangeKind::Renamed),
                 kind,
@@ -152,6 +168,13 @@ pub fn load_status(workdir: &Path) -> Result<WorkingTreeStatus, GitError> {
         entries.sort_by(|left, right| left.path.cmp(&right.path));
     }
     Ok(status)
+}
+
+pub(crate) fn is_lfs(repository: &Repository, path: &str) -> bool {
+    matches!(
+        repository.get_attr(Path::new(path), "filter", AttrCheckFlags::FILE_THEN_INDEX),
+        Ok(Some("lfs"))
+    )
 }
 
 fn delta_paths(delta: &git2::DiffDelta<'_>) -> (String, Option<String>) {

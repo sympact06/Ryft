@@ -32,11 +32,12 @@ pub use history::{
 pub use operations::{
     ConflictSide, HelperCommands, Operation, OperationOutcome, PatchKind, PullStrategy,
     REBASE_TODO_FILE, REWORD_DIRECTORY, RebaseAction, RebaseEntry, ResetMode, SequenceKind,
-    SwitchTarget, clear_rebase_plan, clone_repository, init_repository,
+    SwitchTarget, clear_rebase_plan, clone_repository, folder_name, init_repository,
 };
 pub use refs::{
     BranchInfo, HeadState, RefKind, RefLabel, RemoteBranchInfo, RemoteInfo, RepoSnapshot,
-    SequenceState, StashInfo, TagInfo, UpstreamInfo, load_snapshot,
+    SequenceState, StashInfo, SubmoduleInfo, SubmoduleState, TagInfo, UpstreamInfo, WorktreeInfo,
+    load_snapshot,
 };
 pub use status::{ChangeKind, ChangedFile, StatusEntry, WorkingTreeStatus, load_status};
 pub use undo::{PendingUndo, UndoEntry, prepare_undo, sequence_finished};
@@ -140,6 +141,29 @@ pub fn discover_repository(path: &Path) -> Result<RepoLocation, GitError> {
 
 fn strip_trailing_separator(path: PathBuf) -> PathBuf {
     path.components().collect()
+}
+
+/// The repository's shared git directory, which linked worktrees have in common.
+pub fn common_dir(workdir: &Path) -> Result<PathBuf, GitError> {
+    let repository = git2::Repository::open(workdir)?;
+    Ok(strip_trailing_separator(
+        repository.commondir().to_path_buf(),
+    ))
+}
+
+pub fn is_lfs_path(workdir: &Path, path: &str) -> bool {
+    match git2::Repository::open(workdir) {
+        Ok(repository) => status::is_lfs(&repository, path),
+        Err(error) => {
+            tracing::warn!("couldn't open {}: {error}", workdir.display());
+            false
+        }
+    }
+}
+
+pub fn uses_lfs(workdir: &Path) -> bool {
+    std::fs::read_to_string(workdir.join(".gitattributes"))
+        .is_ok_and(|attributes| attributes.lines().any(|line| line.contains("filter=lfs")))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

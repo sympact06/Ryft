@@ -97,6 +97,21 @@ impl GitCli {
         self.path_env.as_deref()
     }
 
+    /// The Git LFS version from `git lfs version`, or `None` when it isn't installed.
+    pub fn lfs_version(&self) -> Option<String> {
+        let output = self
+            .run(
+                Path::new("."),
+                &[OsStr::new("lfs"), OsStr::new("version")],
+                &ExecContext::default(),
+                RunOptions::default(),
+            )
+            .ok()?;
+        let (_, rest) = output.stdout.split_once("git-lfs/")?;
+        let version = rest.split_whitespace().next()?;
+        Some(version.to_string())
+    }
+
     pub fn command(&self, cwd: &Path, args: &[&OsStr], context: &ExecContext) -> Command {
         let mut command = Command::new(&self.program);
         command.current_dir(cwd);

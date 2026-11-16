@@ -93,6 +93,8 @@ pub struct AppServices {
     pub secrets: Arc<dyn SecretStore>,
     pub git: Option<GitCli>,
     pub git_error: Option<String>,
+    /// The Git LFS version, when `git lfs` is installed.
+    pub git_lfs: Option<String>,
     pub main_window: Option<AnyWindowHandle>,
     pub workspace: Option<WeakEntity<Workspace>>,
     pub askpass: Option<AskpassServer>,
@@ -164,6 +166,7 @@ impl AppServices {
             secrets,
             git: None,
             git_error: None,
+            git_lfs: None,
             main_window: None,
             workspace: None,
             askpass: None,
@@ -325,8 +328,12 @@ fn detect_git(cx: &mut App) {
         } else {
             None
         };
-        let result =
-            GitCli::detect(explicit.as_deref(), path_env).map_err(|error| error.to_string());
+        let result = GitCli::detect(explicit.as_deref(), path_env)
+            .map(|git| {
+                let lfs = git.lfs_version();
+                (git, lfs)
+            })
+            .map_err(|error| error.to_string());
         if sender.send_blocking(result).is_err() {
             tracing::debug!("git detection finished after shutdown");
         }
@@ -338,15 +345,17 @@ fn detect_git(cx: &mut App) {
         cx.update(|cx| {
             let services = cx.global_mut::<AppServices>();
             match result {
-                Ok(git) => {
+                Ok((git, lfs)) => {
                     tracing::info!("using git at {}", git.program().display());
                     services.git = Some(git);
                     services.git_error = None;
+                    services.git_lfs = lfs;
                 }
                 Err(error) => {
                     tracing::error!("{error}");
                     services.git = None;
                     services.git_error = Some(error);
+                    services.git_lfs = None;
                 }
             }
             cx.refresh_windows();
@@ -533,6 +542,15 @@ fn init_actions(cx: &mut App) {
             MenuItem::action("New Branch…", crate::NewBranch),
             MenuItem::action("Stash Changes", crate::StashChanges),
             MenuItem::action("Pop Stash", crate::PopStash),
+            MenuItem::action(
+                "New Worktree…",
+                crate::NewWorktree {
+                    branch: SharedString::default(),
+                },
+            ),
+            MenuItem::separator(),
+            MenuItem::action("Update Submodules", crate::UpdateSubmodules),
+            MenuItem::action("Pull LFS Files", crate::PullLfsFiles),
             MenuItem::separator(),
             MenuItem::action("Refresh", crate::Refresh),
             MenuItem::action("Repository Settings…", crate::RepositorySettings),
@@ -942,11 +960,60 @@ impl Workspace {
             _subscriptions: subscriptions,
         });
         let now = chrono::Utc::now().timestamp();
+        self.warn_if_lfs_missing(workdir.clone(), window, cx);
         AppServices::update_state(cx, |state| {
             let services_profile = state.active_profile_id.clone().unwrap_or_default();
             state.push_recent(&services_profile, workdir, now);
         });
         cx.notify();
+    }
+
+    /// Large files of a repository that uses Git LFS stay pointer files
+    /// without `git lfs`, which looks like corruption unless explained.
+    fn warn_if_lfs_missing(&self, workdir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let uses_lfs = cx.background_spawn(async move { ryft_git::uses_lfs(&workdir) });
+        cx.spawn_in(window, async move |_, cx| {
+            if !uses_lfs.await {
+                return;
+            }
+            // At launch the repository can open before git detection finishes.
+            while matches!(
+                cx.update(|_, cx| {
+                    let services = AppServices::global(cx);
+                    services.git.is_none() && services.git_error.is_none()
+                }),
+                Ok(true)
+            ) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            }
+            cx.update(|window, cx| {
+                let services = AppServices::global(cx);
+                if services.git.is_none() || services.git_lfs.is_some() {
+                    return;
+                }
+                window.push_notification(
+                    Notification::warning(
+                        "This repository uses Git LFS, but Git LFS isn't installed, so large files stay as pointers.",
+                    )
+                    .title("Git LFS missing")
+                    .action(|_, _, cx| {
+                        Button::new("notification-install-lfs")
+                            .small()
+                            .outline()
+                            .label("Download Git LFS")
+                            .on_click(cx.listener(|notification, _, window, cx| {
+                                cx.open_url("https://git-lfs.com");
+                                notification.dismiss(window, cx);
+                            }))
+                    }),
+                    cx,
+                );
+            })
+            .log_err();
+        })
+        .detach();
     }
 
     fn on_repository_event(
@@ -976,6 +1043,23 @@ impl Workspace {
                     Decision::ForceDeleteBranch(name) => {
                         dialogs::confirm_force_delete_branch(repository, name.clone(), window, cx)
                     }
+                    Decision::ForceRemoveWorktree(path) => dialogs::confirm_operation(
+                        repository,
+                        dialogs::Confirmation::new(
+                            format!(
+                                "Remove {} with its uncommitted changes?",
+                                ryft_git::folder_name(path)
+                            ),
+                            "Remove",
+                        )
+                        .danger(),
+                        Operation::RemoveWorktree {
+                            path: path.clone(),
+                            force: true,
+                        },
+                        window,
+                        cx,
+                    ),
                 }
             }
         }
@@ -1362,6 +1446,33 @@ impl Workspace {
                 ));
             }
             entries.splice(0..0, history);
+            if repository
+                .snapshot()
+                .is_some_and(|snapshot| !snapshot.submodules.is_empty())
+            {
+                entries.push((
+                    "Update Submodules".into(),
+                    IconName::Package,
+                    Box::new(crate::UpdateSubmodules),
+                    false,
+                ));
+            }
+            entries.push((
+                "New Worktree…".into(),
+                IconName::FolderTree,
+                Box::new(crate::NewWorktree {
+                    branch: SharedString::default(),
+                }),
+                false,
+            ));
+            if AppServices::global(cx).git_lfs.is_some() {
+                entries.push((
+                    "Pull LFS Files".into(),
+                    IconName::HardDriveDownload,
+                    Box::new(crate::PullLfsFiles),
+                    false,
+                ));
+            }
         }
         let services = AppServices::global(cx);
         let active_id = services.active_profile().id.clone();
@@ -3065,6 +3176,56 @@ impl Render for Workspace {
                     this.open_path(PathBuf::from(action.path.as_ref()), window, cx)
                 }),
             )
+            .on_action(cx.listener(|_, action: &crate::RevealPath, _, cx| {
+                cx.reveal_path(Path::new(action.path.as_ref()))
+            }))
+            .on_action(cx.listener(|this, _: &crate::UpdateSubmodules, _, cx| {
+                this.run(Operation::SubmoduleUpdate { paths: Vec::new() }, cx)
+            }))
+            .on_action(cx.listener(|this, action: &crate::UpdateSubmodule, _, cx| {
+                this.run(
+                    Operation::SubmoduleUpdate {
+                        paths: vec![action.path.to_string()],
+                    },
+                    cx,
+                )
+            }))
+            .on_action(
+                cx.listener(|this, action: &crate::NewWorktree, window, cx| {
+                    if let Some(repository) = this.repository().cloned() {
+                        dialogs::open_new_worktree(repository, action.branch.clone(), window, cx);
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, action: &crate::RemoveWorktreePrompt, window, cx| {
+                    let path = action.path.to_string();
+                    this.confirm_run(
+                        dialogs::Confirmation::new(
+                            format!("Remove the worktree at {path}?"),
+                            "Remove",
+                        )
+                        .description("The folder is deleted. Its branch stays.")
+                        .danger(),
+                        Operation::RemoveWorktree {
+                            path: PathBuf::from(path),
+                            force: false,
+                        },
+                        window,
+                        cx,
+                    )
+                }),
+            )
+            .on_action(cx.listener(|this, _: &crate::PruneWorktrees, _, cx| {
+                this.run(Operation::PruneWorktrees, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::PullLfsFiles, window, cx| {
+                if AppServices::global(cx).git_lfs.is_some() {
+                    this.run(Operation::LfsPull, cx);
+                } else {
+                    window.push_notification(Notification::warning("Install Git LFS first."), cx);
+                }
+            }))
             .on_action(cx.listener(|_, _: &crate::SignInToGitHub, window, cx| {
                 github::sign_in_active_profile(window, cx)
             }))

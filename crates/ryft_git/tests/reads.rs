@@ -1,8 +1,11 @@
 use std::{sync::atomic::AtomicBool, time::Instant};
 
 use ryft_git::{
-    ChangeKind, HeadState, RefKind, SequenceState, blame_file, file_history, load_commit_details,
-    load_commit_summaries, load_snapshot, load_topology, search_commits, test_support::TestRepo,
+    ChangeKind, HeadState, RefKind, SequenceState, SubmoduleInfo, SubmoduleState, blame_file,
+    file_history, is_lfs_path, load_commit_details, load_commit_summaries, load_snapshot,
+    load_status, load_topology, search_commits,
+    test_support::{TestRepo, file_url},
+    uses_lfs,
 };
 
 #[test]
@@ -378,4 +381,61 @@ fn large_history_layout_performance() {
         "generate {generated:?}, topology {topology_time:?}, 2000 summaries {summaries_time:?}, layout {layout_time:?}, max lanes {max_lanes}"
     );
     assert!(topology_time + summaries_time + layout_time < std::time::Duration::from_secs(20));
+}
+
+#[test]
+fn submodules_report_their_state_and_hide_unstageable_edits() {
+    let library = TestRepo::new().unwrap();
+    library.write("lib.txt", "library\n").unwrap();
+    let library_head = library.commit_all("Library").unwrap();
+    let repo = TestRepo::new().unwrap();
+    repo.write("app.txt", "app\n").unwrap();
+    repo.commit_all("App").unwrap();
+    repo.add_submodule(&library, "sub").unwrap();
+
+    let snapshot = load_snapshot(repo.workdir()).unwrap();
+    assert_eq!(
+        snapshot.submodules,
+        [SubmoduleInfo {
+            name: "sub".into(),
+            path: "sub".into(),
+            url: Some(file_url(library.workdir())),
+            head: Some(library_head),
+            state: SubmoduleState::UpToDate,
+        }]
+    );
+    assert!(load_status(repo.workdir()).unwrap().is_clean());
+
+    repo.write("sub/lib.txt", "edited\n").unwrap();
+    let snapshot = load_snapshot(repo.workdir()).unwrap();
+    assert_eq!(snapshot.submodules[0].state, SubmoduleState::Changed);
+    let status = load_status(repo.workdir()).unwrap();
+    assert!(status.unstaged.iter().all(|entry| entry.path != "sub"));
+}
+
+#[test]
+fn lfs_files_are_flagged_by_their_attributes() {
+    let repo = TestRepo::new().unwrap();
+    assert!(!uses_lfs(repo.workdir()));
+    repo.write(
+        ".gitattributes",
+        "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    repo.write("a.bin", "binary\n").unwrap();
+    repo.write("a.txt", "text\n").unwrap();
+
+    let status = load_status(repo.workdir()).unwrap();
+    let lfs: Vec<_> = status
+        .unstaged
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry.lfs))
+        .collect();
+    assert_eq!(
+        lfs,
+        [(".gitattributes", false), ("a.bin", true), ("a.txt", false)]
+    );
+    assert!(is_lfs_path(repo.workdir(), "a.bin"));
+    assert!(!is_lfs_path(repo.workdir(), "a.txt"));
+    assert!(uses_lfs(repo.workdir()));
 }

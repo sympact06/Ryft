@@ -1157,6 +1157,15 @@ impl DetailPanel {
                             .child(entry.kind.letter()),
                     )
                     .child(div().flex_none().max_w(px(200.)).truncate().child(name))
+                    .when(entry.lfs, |this| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("LFS"),
+                        )
+                    })
                     .child(
                         div()
                             .flex_1()

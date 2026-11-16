@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    path::Path,
     rc::Rc,
     sync::Arc,
 };
@@ -18,15 +19,16 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
     Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
-use ryft_git::{HeadState, Oid, RepoSnapshot};
+use ryft_git::{HeadState, Oid, RepoSnapshot, SubmoduleState};
 use ryft_github::CheckState;
 
 use crate::{
     CheckoutBranch, CheckoutCommit, CheckoutPullRequest, CheckoutRemoteBranch, ControlWorkflowRun,
     CopyText, CreateBranchForIssue, CreatePullRequest, DeleteBranchPrompt,
     DeleteRemoteBranchPrompt, DeleteRemoteTagPrompt, DeleteTagPrompt, MergeBranch, NewBranchAt,
-    OpenUrl, PushBranch, PushTag, RebaseOntoBranch, RenameBranchPrompt, ResultExt as _,
-    SignInToGitHub, StashActionKind, StashAt,
+    NewWorktree, OpenRecentRepository, OpenUrl, PruneWorktrees, PushBranch, PushTag,
+    RebaseOntoBranch, RemoveWorktreePrompt, RenameBranchPrompt, ResultExt as _, RevealPath,
+    SignInToGitHub, StashActionKind, StashAt, UpdateSubmodule,
     github::{GitHubRepository, RunControl, check_icon, run_label},
     keyed_id,
     repository::{Repository, Selection, short_sha},
@@ -36,6 +38,8 @@ const SECTION_LOCAL: &str = "section:local";
 const SECTION_REMOTE: &str = "section:remote";
 const SECTION_TAGS: &str = "section:tags";
 const SECTION_STASHES: &str = "section:stashes";
+const SECTION_SUBMODULES: &str = "section:submodules";
+const SECTION_WORKTREES: &str = "section:worktrees";
 const SECTION_PULLS: &str = "section:pull-requests";
 const SECTION_ACTIONS: &str = "section:actions";
 const SECTION_GITHUB: &str = "section:github";
@@ -75,6 +79,18 @@ pub enum LeafKind {
         url: SharedString,
     },
     GitHubSignIn,
+    /// `path` is relative to the repository; the leaf's name is absolute.
+    Submodule {
+        path: SharedString,
+        state: SubmoduleState,
+    },
+    /// `path` is absolute, like the leaf's name.
+    Worktree {
+        path: SharedString,
+        is_main: bool,
+        is_current: bool,
+        prunable: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -136,6 +152,7 @@ struct TreeModel {
 fn build_tree(
     snapshot: &RepoSnapshot,
     github: &GitHubRepository,
+    workdir: &Path,
     filter: &str,
     collapsed: &HashSet<SharedString>,
 ) -> TreeModel {
@@ -432,6 +449,77 @@ fn build_tree(
         &mut items,
     );
 
+    if !snapshot.submodules.is_empty() {
+        let mut submodule_items = Vec::new();
+        for submodule in &snapshot.submodules {
+            if !matches(&submodule.path) {
+                continue;
+            }
+            let id: SharedString = format!("submodule:{}", submodule.path).into();
+            submodule_items.push(TreeItem::new(id.clone(), submodule.path.clone()));
+            leaves.insert(
+                id,
+                Leaf {
+                    kind: LeafKind::Submodule {
+                        path: submodule.path.clone().into(),
+                        state: submodule.state,
+                    },
+                    name: workdir.join(&submodule.path).display().to_string().into(),
+                    label: submodule.path.clone().into(),
+                    oid: submodule.head.unwrap_or(Oid::ZERO_SHA1),
+                },
+            );
+        }
+        let submodule_count = submodule_items.len();
+        section(
+            SECTION_SUBMODULES,
+            "SUBMODULES",
+            submodule_items,
+            submodule_count,
+            &mut items,
+        );
+    }
+
+    if !snapshot.worktrees.is_empty() {
+        let mut worktree_items = Vec::new();
+        for worktree in &snapshot.worktrees {
+            let path = worktree.path.display().to_string();
+            let suffix = if worktree.prunable {
+                "missing"
+            } else {
+                worktree.branch.as_deref().unwrap_or("detached")
+            };
+            let label = format!("{} · {suffix}", ryft_git::folder_name(&worktree.path));
+            if !matches(&path) && !matches(&label) {
+                continue;
+            }
+            let id: SharedString = format!("worktree:{path}").into();
+            worktree_items.push(TreeItem::new(id.clone(), label.clone()));
+            leaves.insert(
+                id,
+                Leaf {
+                    kind: LeafKind::Worktree {
+                        path: path.clone().into(),
+                        is_main: worktree.is_main,
+                        is_current: worktree.is_current,
+                        prunable: worktree.prunable,
+                    },
+                    name: path.into(),
+                    label: label.into(),
+                    oid: worktree.head.unwrap_or(Oid::ZERO_SHA1),
+                },
+            );
+        }
+        let worktree_count = worktree_items.len();
+        section(
+            SECTION_WORKTREES,
+            "WORKTREES",
+            worktree_items,
+            worktree_count,
+            &mut items,
+        );
+    }
+
     TreeModel {
         items,
         leaves,
@@ -499,9 +587,11 @@ impl Sidebar {
     }
 
     fn rebuild(&mut self, force: bool, cx: &mut Context<Self>) {
-        let Some(snapshot) = self.repository.read(cx).snapshot().cloned() else {
+        let repository = self.repository.read(cx);
+        let Some(snapshot) = repository.snapshot().cloned() else {
             return;
         };
+        let workdir = repository.workdir().to_path_buf();
         let filter = self.filter.read(cx).value();
         let github = self.github.read(cx);
         let key = (
@@ -513,7 +603,7 @@ impl Sidebar {
             return;
         }
         self.built_for = Some(key);
-        let model = build_tree(&snapshot, github, &filter, &self.collapsed);
+        let model = build_tree(&snapshot, github, &workdir, &filter, &self.collapsed);
         self.leaves = Rc::new(model.leaves);
         self.counts = Rc::new(model.counts);
         self.tree
@@ -533,7 +623,8 @@ impl Sidebar {
             LeafKind::PullRequest { number, .. } => Selection::PullRequest(number),
             LeafKind::WorkflowRun { id, .. } => Selection::WorkflowRun(id),
             LeafKind::Issue { number, .. } => Selection::Issue(number),
-            LeafKind::GitHubSignIn => return,
+            LeafKind::GitHubSignIn | LeafKind::Submodule { .. } => return,
+            LeafKind::Worktree { .. } if leaf.oid.is_zero() => return,
             _ => Selection::Commit(leaf.oid),
         };
         self.repository
@@ -659,6 +750,8 @@ fn render_tree_row(
             SECTION_REMOTE => Some(Lucide::Cloud),
             SECTION_TAGS => Some(Lucide::Tag),
             SECTION_STASHES => Some(Lucide::Archive),
+            SECTION_SUBMODULES => Some(Lucide::Package),
+            SECTION_WORKTREES => Some(Lucide::FolderTree),
             SECTION_PULLS => Some(Lucide::GitPullRequest),
             SECTION_ACTIONS => Some(Lucide::Workflow),
             SECTION_ISSUES => Some(Lucide::CircleDot),
@@ -730,6 +823,44 @@ fn render_tree_row(
         LeafKind::Remote { .. } => (gpui_kit::assets::IconName::Cloud, false),
         LeafKind::Tag => (gpui_kit::assets::IconName::Tag, false),
         LeafKind::Stash { .. } => (gpui_kit::assets::IconName::Archive, false),
+        LeafKind::Worktree { is_current, .. } => {
+            (gpui_kit::assets::IconName::FolderTree, *is_current)
+        }
+        LeafKind::Submodule { state, .. } => {
+            let state_text = match state {
+                SubmoduleState::Uninitialized => Some("not initialized"),
+                SubmoduleState::OutOfDate => Some("out of date"),
+                SubmoduleState::Changed => Some("changes"),
+                SubmoduleState::UpToDate => None,
+            };
+            return row.child(
+                h_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .text_sm()
+                    .child(
+                        Icon::new(gpui_kit::assets::IconName::Package)
+                            .small()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(leaf.label.clone()),
+                    )
+                    .when_some(state_text, |this, state_text| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(state_text),
+                        )
+                    }),
+            );
+        }
         LeafKind::PullRequest { draft, checks, .. } => {
             return render_pull_request_row(row, leaf, *draft, *checks, cx);
         }
@@ -871,6 +1002,19 @@ fn leaf_checkout_action(leaf: &Leaf) -> Option<Box<dyn Action>> {
             Some(Box::new(CheckoutPullRequest { number: *number }))
         }
         LeafKind::GitHubSignIn => Some(Box::new(SignInToGitHub)),
+        LeafKind::Submodule { path, state } => Some(if *state == SubmoduleState::Uninitialized {
+            Box::new(UpdateSubmodule { path: path.clone() }) as Box<dyn Action>
+        } else {
+            Box::new(OpenRecentRepository {
+                path: leaf.name.clone(),
+            })
+        }),
+        LeafKind::Worktree {
+            path,
+            is_current: false,
+            prunable: false,
+            ..
+        } => Some(Box::new(OpenRecentRepository { path: path.clone() })),
         _ => None,
     }
 }
@@ -953,6 +1097,12 @@ fn leaf_menu(
                 *is_head || head.is_none(),
             )
             .separator()
+            .menu(
+                "New Worktree…",
+                Box::new(NewWorktree {
+                    branch: leaf.name.clone(),
+                }),
+            )
             .menu("Copy Name", copy),
         LeafKind::Remote { remote, branch } => menu
             .menu(
@@ -1045,6 +1195,50 @@ fn leaf_menu(
             .menu("Open on GitHub", Box::new(OpenUrl { url: url.clone() }))
             .menu("Copy Link", Box::new(CopyText { text: url.clone() })),
         LeafKind::GitHubSignIn => menu.menu("Sign In to GitHub…", Box::new(SignInToGitHub)),
+        LeafKind::Submodule { path, state } => menu
+            .menu_with_disabled(
+                "Open",
+                Box::new(OpenRecentRepository {
+                    path: leaf.name.clone(),
+                }),
+                *state == SubmoduleState::Uninitialized,
+            )
+            .menu("Update", Box::new(UpdateSubmodule { path: path.clone() }))
+            .menu(
+                "Reveal",
+                Box::new(RevealPath {
+                    path: leaf.name.clone(),
+                }),
+            )
+            .separator()
+            .menu("Copy Path", Box::new(CopyText { text: path.clone() })),
+        LeafKind::Worktree {
+            path,
+            is_main,
+            is_current,
+            prunable,
+        } => menu
+            .menu_with_disabled(
+                "Open",
+                Box::new(OpenRecentRepository { path: path.clone() }),
+                *is_current || *prunable,
+            )
+            .menu_with_disabled(
+                "Reveal",
+                Box::new(RevealPath { path: path.clone() }),
+                *prunable,
+            )
+            .separator()
+            .menu_with_disabled(
+                "Remove…",
+                Box::new(RemoveWorktreePrompt { path: path.clone() }),
+                *is_main || *is_current,
+            )
+            .when(*prunable, |menu| {
+                menu.menu("Prune", Box::new(PruneWorktrees))
+            })
+            .separator()
+            .menu("Copy Path", Box::new(CopyText { text: path.clone() })),
     }
 }
 

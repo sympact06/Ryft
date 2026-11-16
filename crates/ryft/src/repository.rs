@@ -234,6 +234,7 @@ pub struct OperationError {
 pub enum Decision {
     StashAndSwitch(SwitchTarget),
     ForceDeleteBranch(String),
+    ForceRemoveWorktree(PathBuf),
 }
 
 /// A button offered next to a success notification.
@@ -1027,6 +1028,11 @@ impl Repository {
                     ) => cx.emit(RepositoryEvent::NeedsDecision(Decision::ForceDeleteBranch(
                         name.clone(),
                     ))),
+                    (_, Operation::RemoveWorktree { path, force: false }) if matches!(&error, GitError::Command(command) if command.stderr.contains("--force")) => {
+                        cx.emit(RepositoryEvent::NeedsDecision(
+                            Decision::ForceRemoveWorktree(path.clone()),
+                        ))
+                    }
                     _ => {
                         let (summary, details) = match &error {
                             GitError::Command(command) => {
@@ -1080,6 +1086,14 @@ impl Repository {
                 self.undo_stack.push(entry.clone());
                 Some(SuccessAction::Undo)
             }
+            Operation::AddWorktree { path, .. } => Some(SuccessAction::Open(
+                self.location
+                    .workdir
+                    .join(path)
+                    .display()
+                    .to_string()
+                    .into(),
+            )),
             _ => {
                 self.undo_stack.push(undo_entry?);
                 let excess = self.undo_stack.len().saturating_sub(MAX_UNDO_ENTRIES);
@@ -1127,9 +1141,14 @@ impl Repository {
         let (sender, receiver) = smol::channel::unbounded::<RefreshScope>();
         let workdir = self.location.workdir.clone();
         let git_dir = self.location.git_dir.clone();
+        // A linked worktree keeps its refs in the main repository's git dir.
+        let common_dir = ryft_git::common_dir(&workdir)
+            .log_err()
+            .unwrap_or_else(|| git_dir.clone());
         let checker = IgnoreChecker::open(&workdir)?;
         let classify_workdir = workdir.clone();
         let classify_git_dir = git_dir.clone();
+        let classify_common_dir = common_dir.clone();
         let mut watcher =
             notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
                 let event = match result {
@@ -1143,7 +1162,13 @@ impl Repository {
                     .paths
                     .iter()
                     .map(|path| {
-                        classify_change(path, &classify_workdir, &classify_git_dir, &checker)
+                        classify_change(
+                            path,
+                            &classify_workdir,
+                            &classify_git_dir,
+                            &classify_common_dir,
+                            &checker,
+                        )
                     })
                     .fold(RefreshScope::default(), RefreshScope::union);
                 if (scope.refs || scope.status) && sender.try_send(scope).is_err() {
@@ -1151,7 +1176,10 @@ impl Repository {
                 }
             })?;
         watcher.watch(&workdir, notify::RecursiveMode::Recursive)?;
-        if !git_dir.starts_with(&workdir) {
+        if !common_dir.starts_with(&workdir) {
+            watcher.watch(&common_dir, notify::RecursiveMode::Recursive)?;
+        }
+        if !git_dir.starts_with(&workdir) && !git_dir.starts_with(&common_dir) {
             watcher.watch(&git_dir, notify::RecursiveMode::Recursive)?;
         }
         let task = cx.spawn(async move |this, cx| {
@@ -1199,26 +1227,14 @@ fn classify_change(
     path: &Path,
     workdir: &Path,
     git_dir: &Path,
+    common_dir: &Path,
     checker: &IgnoreChecker,
 ) -> RefreshScope {
     if let Ok(relative) = path.strip_prefix(git_dir) {
-        let is_lock = path
-            .extension()
-            .is_some_and(|extension| extension == "lock");
-        if is_lock || relative.starts_with("objects") || relative.starts_with("logs") {
-            return RefreshScope::default();
-        }
-        let is_ref_state = REF_STATE_FILES
-            .iter()
-            .any(|name| relative == Path::new(name))
-            || relative.starts_with("refs")
-            || relative.starts_with("rebase-merge")
-            || relative.starts_with("rebase-apply");
-        return if is_ref_state {
-            RefreshScope::ALL
-        } else {
-            RefreshScope::default()
-        };
+        return classify_git_change(path, relative, true);
+    }
+    if let Ok(relative) = path.strip_prefix(common_dir) {
+        return classify_git_change(path, relative, false);
     }
     match path.strip_prefix(workdir) {
         Ok(relative) if relative.as_os_str().is_empty() => RefreshScope::default(),
@@ -1227,6 +1243,31 @@ fn classify_change(
             refs: false,
             status: true,
         },
+    }
+}
+
+/// Classifies a change inside a git dir: this worktree's own (`own`), or
+/// the common one shared by every worktree, whose refs and worktree list
+/// matter but whose HEAD and index belong to another worktree.
+fn classify_git_change(path: &Path, relative: &Path, own: bool) -> RefreshScope {
+    let is_lock = path
+        .extension()
+        .is_some_and(|extension| extension == "lock");
+    if is_lock || relative.starts_with("objects") || relative.starts_with("logs") {
+        return RefreshScope::default();
+    }
+    let shared_state = relative.starts_with("refs")
+        || relative == Path::new("packed-refs")
+        || relative.starts_with("worktrees");
+    let own_state = REF_STATE_FILES
+        .iter()
+        .any(|name| relative == Path::new(name))
+        || relative.starts_with("rebase-merge")
+        || relative.starts_with("rebase-apply");
+    if shared_state || (own && own_state) {
+        RefreshScope::ALL
+    } else {
+        RefreshScope::default()
     }
 }
 
@@ -1302,6 +1343,15 @@ fn success_message(operation: &Operation, head: Option<Oid>) -> Option<String> {
         Operation::AddRemote { name, .. } => Some(format!("Added remote {name}")),
         Operation::SetRemoteUrl { name, .. } => Some(format!("Updated remote {name}")),
         Operation::RemoveRemote { name } => Some(format!("Removed remote {name}")),
+        Operation::SubmoduleUpdate { .. } => Some("Updated submodules".to_string()),
+        Operation::AddWorktree { path, .. } => {
+            Some(format!("Created worktree at {}", path.display()))
+        }
+        Operation::RemoveWorktree { path, .. } => {
+            Some(format!("Removed worktree {}", ryft_git::folder_name(path)))
+        }
+        Operation::PruneWorktrees => Some("Pruned missing worktrees".to_string()),
+        Operation::LfsPull => Some("Pulled LFS files".to_string()),
     }
 }
 

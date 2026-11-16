@@ -55,7 +55,13 @@ enum Content {
     Ready,
     Empty,
     TooLarge(usize),
+    Lfs,
     Error(SharedString),
+}
+
+enum Loaded {
+    Patch(FilePatch),
+    Lfs,
 }
 
 /// The position of a patch line in display order, counting every line of
@@ -229,6 +235,9 @@ impl DiffView {
         let workdir = self.repository.read(cx).workdir().to_path_buf();
         let task = cx.background_spawn(async move {
             let path = open.path.as_str();
+            if ryft_git::is_lfs_path(&workdir, path) {
+                return Ok(Loaded::Lfs);
+            }
             let patch = match open.source {
                 FileSource::Commit(oid) | FileSource::Stash(oid) => {
                     commit_file_patch(&workdir, oid, path, open.force)?
@@ -238,7 +247,7 @@ impl DiffView {
                     unstaged_file_patch(&workdir, path, open.force)?
                 }
             };
-            Ok::<_, ryft_git::GitError>(patch)
+            Ok::<_, ryft_git::GitError>(Loaded::Patch(patch))
         });
         self.load_task = cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -247,7 +256,7 @@ impl DiffView {
                     return;
                 }
                 match result {
-                    Ok(patch) => this.install(patch, cx),
+                    Ok(loaded) => this.install(loaded, cx),
                     Err(error) => this.content = Content::Error(error.to_string().into()),
                 }
                 cx.notify();
@@ -257,8 +266,16 @@ impl DiffView {
         cx.notify();
     }
 
-    fn install(&mut self, patch: FilePatch, cx: &mut Context<Self>) {
+    fn install(&mut self, loaded: Loaded, cx: &mut Context<Self>) {
         self.patch = None;
+        let patch = match loaded {
+            Loaded::Patch(patch) => patch,
+            Loaded::Lfs => {
+                self.content = Content::Lfs;
+                self.state.update(cx, |state, cx| state.set_files([], cx));
+                return;
+            }
+        };
         let parsed = match patch {
             FilePatch::TooLarge { bytes } => {
                 self.content = Content::TooLarge(bytes);
@@ -669,6 +686,31 @@ impl DiffView {
                         .on_click(cx.listener(|this, _, _, cx| this.show_anyway(cx))),
                 )
                 .into_any_element(),
+            Content::Lfs => {
+                let repository = self.repository.read(cx);
+                let open = repository.open_file();
+                let path = open.map(|open| open.path.clone()).unwrap_or_default();
+                let working_copy = open
+                    .filter(|open| matches!(open.source, FileSource::Staged | FileSource::Unstaged))
+                    .map(|open| repository.workdir().join(&open.path));
+                centered()
+                    .child(format!("{path} is stored in Git LFS."))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Ryft doesn't show changes to LFS files."),
+                    )
+                    .when_some(working_copy, |this, full_path| {
+                        this.child(
+                            Button::new("diff-open-file")
+                                .outline()
+                                .label("Open file")
+                                .on_click(move |_, _, cx| cx.open_with_system(&full_path)),
+                        )
+                    })
+                    .into_any_element()
+            }
             Content::Error(message) => {
                 let path = self
                     .repository

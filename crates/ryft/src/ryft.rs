@@ -61,6 +61,9 @@ gpui_kit::actions!(
         UndoLastCommit,
         UndoOperation,
         RedoOperation,
+        UpdateSubmodules,
+        PruneWorktrees,
+        PullLfsFiles,
         ToggleSidebar,
         Quit,
         About,
@@ -183,6 +186,35 @@ pub struct InspectFile {
 #[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
 #[action(namespace = ryft, no_json)]
 pub struct OpenRecentRepository {
+    pub path: SharedString,
+}
+
+/// Shows an absolute path in Finder or the platform's file manager.
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct RevealPath {
+    pub path: SharedString,
+}
+
+/// Initializes and updates the submodule at `path`, relative to the
+/// repository.
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct UpdateSubmodule {
+    pub path: SharedString,
+}
+
+/// Opens the new-worktree dialog for `branch`, or for a new branch from HEAD
+/// when empty.
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct NewWorktree {
+    pub branch: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct RemoveWorktreePrompt {
     pub path: SharedString,
 }
 

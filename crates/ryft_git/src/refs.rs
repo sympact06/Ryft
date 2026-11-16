@@ -1,12 +1,15 @@
 use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
-use git2::{ErrorCode, Oid, ReferenceType, Repository, RepositoryState};
+use git2::{
+    ErrorCode, Oid, ReferenceType, Repository, RepositoryState, SubmoduleIgnore, SubmoduleStatus,
+    WorktreeLockStatus,
+};
 
-use crate::{GitError, Identity, identity_from_config, status::lossy};
+use crate::{GitError, Identity, identity_from_config, status::lossy, strip_trailing_separator};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepoSnapshot {
@@ -17,6 +20,8 @@ pub struct RepoSnapshot {
     pub remotes: Vec<RemoteInfo>,
     pub tags: Vec<TagInfo>,
     pub stashes: Vec<StashInfo>,
+    pub submodules: Vec<SubmoduleInfo>,
+    pub worktrees: Vec<WorktreeInfo>,
     pub state: SequenceState,
     pub identity: Option<Identity>,
     pub labels_by_oid: HashMap<Oid, Vec<RefLabel>>,
@@ -117,6 +122,34 @@ pub struct StashInfo {
     pub index: usize,
     pub message: String,
     pub oid: Oid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubmoduleInfo {
+    pub name: String,
+    pub path: String,
+    pub url: Option<String>,
+    pub head: Option<Oid>,
+    pub state: SubmoduleState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmoduleState {
+    Uninitialized,
+    OutOfDate,
+    Changed,
+    UpToDate,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeInfo {
+    pub path: PathBuf,
+    pub branch: Option<String>,
+    pub head: Option<Oid>,
+    pub is_main: bool,
+    pub is_current: bool,
+    pub locked: bool,
+    pub prunable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -225,6 +258,9 @@ pub fn load_snapshot(workdir: &Path) -> Result<RepoSnapshot, GitError> {
         true
     })?;
 
+    let submodules = load_submodules(&repository)?;
+    let worktrees = load_worktrees(&repository)?;
+
     let state = match repository.state() {
         RepositoryState::Clean => SequenceState::Clean,
         RepositoryState::Merge => SequenceState::Merge,
@@ -301,11 +337,129 @@ pub fn load_snapshot(workdir: &Path) -> Result<RepoSnapshot, GitError> {
         remotes,
         tags,
         stashes,
+        submodules,
+        worktrees,
         state,
         identity,
         labels_by_oid,
         refs_fingerprint: fingerprint.finish(),
     })
+}
+
+fn load_submodules(repository: &Repository) -> Result<Vec<SubmoduleInfo>, GitError> {
+    let mut submodules = Vec::new();
+    for submodule in repository.submodules()? {
+        let name = lossy(submodule.name_bytes());
+        let state = match repository.submodule_status(&name, SubmoduleIgnore::None) {
+            Ok(status) => submodule_state(status),
+            Err(error) => {
+                tracing::warn!("couldn't read the status of submodule {name}: {error}");
+                SubmoduleState::Uninitialized
+            }
+        };
+        submodules.push(SubmoduleInfo {
+            path: submodule.path().to_string_lossy().into_owned(),
+            url: submodule.opt_url_bytes().map(lossy),
+            head: submodule.workdir_id(),
+            name,
+            state,
+        });
+    }
+    submodules.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(submodules)
+}
+
+fn submodule_state(status: SubmoduleStatus) -> SubmoduleState {
+    if status.contains(SubmoduleStatus::WD_UNINITIALIZED)
+        || !status.contains(SubmoduleStatus::IN_WD)
+    {
+        SubmoduleState::Uninitialized
+    } else if status.contains(SubmoduleStatus::WD_MODIFIED) {
+        SubmoduleState::OutOfDate
+    } else if status.intersects(
+        SubmoduleStatus::WD_INDEX_MODIFIED
+            | SubmoduleStatus::WD_WD_MODIFIED
+            | SubmoduleStatus::WD_UNTRACKED,
+    ) {
+        SubmoduleState::Changed
+    } else {
+        SubmoduleState::UpToDate
+    }
+}
+
+fn load_worktrees(repository: &Repository) -> Result<Vec<WorktreeInfo>, GitError> {
+    let opened_main;
+    let main = if repository.is_worktree() {
+        opened_main = Repository::open(repository.commondir())?;
+        &opened_main
+    } else {
+        repository
+    };
+    let names = main.worktrees()?;
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let current = repository.workdir().map(Path::to_path_buf);
+    let is_current = |path: &Path| {
+        let Some(current) = &current else {
+            return false;
+        };
+        match (std::fs::canonicalize(path), std::fs::canonicalize(current)) {
+            (Ok(path), Ok(current)) => path == current,
+            _ => {
+                strip_trailing_separator(path.to_path_buf())
+                    == strip_trailing_separator(current.clone())
+            }
+        }
+    };
+
+    let mut worktrees = Vec::new();
+    if let Some(workdir) = main.workdir() {
+        let (branch, head) = head_of(main);
+        worktrees.push(WorktreeInfo {
+            path: strip_trailing_separator(workdir.to_path_buf()),
+            branch,
+            head,
+            is_main: true,
+            is_current: is_current(workdir),
+            locked: false,
+            prunable: false,
+        });
+    }
+    for name in names.iter_bytes().map(lossy) {
+        let worktree = main.find_worktree(&name)?;
+        let prunable = worktree.validate().is_err();
+        let (branch, head) = if prunable {
+            (None, None)
+        } else {
+            match Repository::open_from_worktree(&worktree) {
+                Ok(opened) => head_of(&opened),
+                Err(error) => {
+                    tracing::warn!("couldn't open worktree {name}: {error}");
+                    (None, None)
+                }
+            }
+        };
+        worktrees.push(WorktreeInfo {
+            path: strip_trailing_separator(worktree.path().to_path_buf()),
+            branch,
+            head,
+            is_main: false,
+            is_current: is_current(worktree.path()),
+            locked: !matches!(worktree.is_locked(), Ok(WorktreeLockStatus::Unlocked)),
+            prunable,
+        });
+    }
+    Ok(worktrees)
+}
+
+/// The checked-out branch and commit; both `None` for an unborn branch.
+fn head_of(repository: &Repository) -> (Option<String>, Option<Oid>) {
+    let Ok(head) = repository.head() else {
+        return (None, None);
+    };
+    let branch = head.is_branch().then(|| head.shorthand_bytes()).map(lossy);
+    (branch, head.target())
 }
 
 fn head_state(repository: &Repository) -> Result<HeadState, GitError> {

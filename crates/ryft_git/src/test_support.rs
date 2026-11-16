@@ -160,6 +160,34 @@ impl TestRepo {
             clock: AtomicU32::new(self.clock.load(Ordering::Relaxed) + 2000),
         })
     }
+
+    /// A context that lets git clone `file://` submodules, which it refuses by default.
+    pub fn submodule_context(&self) -> ExecContext {
+        let mut context = self.context();
+        context
+            .config_overrides
+            .push(("protocol.file.allow".to_string(), "always".to_string()));
+        context
+    }
+
+    /// Adds `source` as a submodule at `path` and commits it.
+    pub fn add_submodule(&self, source: &TestRepo, path: &str) -> Result<Oid, GitError> {
+        let url = file_url(source.workdir());
+        let args = [
+            OsStr::new("submodule"),
+            OsStr::new("--quiet"),
+            OsStr::new("add"),
+            OsStr::new(&url),
+            OsStr::new(path),
+        ];
+        self.git.run(
+            &self.location.workdir,
+            &args,
+            &self.submodule_context(),
+            RunOptions::default(),
+        )?;
+        self.commit_all(&format!("Add submodule {path}"))
+    }
 }
 
 pub fn file_url(path: &Path) -> String {
