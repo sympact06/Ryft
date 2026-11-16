@@ -1,4 +1,5 @@
 mod cli;
+mod conflicts;
 mod diff;
 mod history;
 mod operations;
@@ -13,6 +14,10 @@ use std::{
 };
 
 pub use cli::{CommandOutput, ExecContext, GitCli, Progress, RunOptions, classify};
+pub use conflicts::{
+    ConflictChoice, ConflictMarkerError, ConflictRegion, conflict_replacement,
+    parse_conflict_markers,
+};
 pub use diff::{
     FilePatch, MAX_PATCH_BYTES, ParsedPatch, PatchHunk, PatchLine, commit_file_patch, parse_patch,
     partial_patch, staged_file_patch, unstaged_file_patch,

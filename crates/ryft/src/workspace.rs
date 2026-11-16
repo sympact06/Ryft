@@ -52,6 +52,7 @@ use ryft_git::{
 use crate::{
     CloneRepository, InitRepository, OpenRepository, OpenSettings, Quit, ResultExt as _,
     ToggleSidebar, brand,
+    conflict_view::ConflictView,
     detail_panel::DetailPanel,
     dialogs::{self, BranchChoice, BranchPicker, BranchStart},
     diff_view::DiffView,
@@ -64,8 +65,8 @@ use crate::{
     onboarding::{FinishAction, Onboarding, OnboardingEvent},
     profile, rebase_editor,
     repository::{
-        Decision, FileInspection, OperationError, RefreshScope, Repository, RepositoryEvent,
-        Selection, short_sha,
+        Decision, FileInspection, FileSource, OperationError, RefreshScope, Repository,
+        RepositoryEvent, Selection, short_sha,
     },
     repository_settings,
     repository_switcher::{RepositoryChoice, RepositorySwitcher, repository_name},
@@ -639,6 +640,7 @@ struct OpenProject {
     graph: Entity<GraphView>,
     detail: Entity<DetailPanel>,
     diff: Entity<DiffView>,
+    conflict: Entity<ConflictView>,
     branch_picker: Entity<ListState<BranchPicker>>,
     github: Entity<GitHubRepository>,
     log_view: Entity<LogView>,
@@ -823,6 +825,11 @@ impl Workspace {
         self.project.as_ref().map(|project| &project.github)
     }
 
+    #[cfg(test)]
+    pub(crate) fn conflict_view(&self) -> Option<&Entity<ConflictView>> {
+        self.project.as_ref().map(|project| &project.conflict)
+    }
+
     pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let discovery = cx.background_spawn(async move { ryft_git::discover_repository(&path) });
         cx.spawn_in(window, async move |this, cx| {
@@ -855,6 +862,7 @@ impl Workspace {
         let graph = cx.new(|cx| GraphView::new(repository.clone(), github.clone(), window, cx));
         let detail = cx.new(|cx| DetailPanel::new(repository.clone(), github.clone(), window, cx));
         let diff = cx.new(|cx| DiffView::new(repository.clone(), cx));
+        let conflict = cx.new(|cx| ConflictView::new(repository.clone(), window, cx));
         let workspace = cx.entity().downgrade();
         let branch_picker =
             cx.new(|cx| ListState::new(BranchPicker::new(workspace), window, cx).searchable(true));
@@ -918,6 +926,7 @@ impl Workspace {
             graph,
             detail,
             diff,
+            conflict,
             branch_picker,
             github,
             log_view,
@@ -2575,8 +2584,12 @@ impl Workspace {
             .child(resizable_panel().size_range(px(480.)..px(10_000.)).child(
                 if project.github.read(cx).log().is_some() {
                     project.log_view.clone().into_any_element()
-                } else if project.repository.read(cx).open_file().is_some() {
-                    project.diff.clone().into_any_element()
+                } else if let Some(open) = project.repository.read(cx).open_file() {
+                    if open.source == FileSource::Conflict {
+                        project.conflict.clone().into_any_element()
+                    } else {
+                        project.diff.clone().into_any_element()
+                    }
                 } else if project.repository.read(cx).inspection().is_some() {
                     project.file_view.clone().into_any_element()
                 } else {

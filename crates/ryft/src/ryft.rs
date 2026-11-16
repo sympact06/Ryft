@@ -2,6 +2,7 @@ extern crate gpui_kit as gpui;
 
 pub mod about;
 pub mod brand;
+pub mod conflict_view;
 pub mod detail_panel;
 pub mod dialogs;
 pub mod diff_view;

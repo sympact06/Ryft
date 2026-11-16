@@ -18,8 +18,8 @@ use gpui_kit::{
 };
 use ryft_config::DiffLayout;
 use ryft_git::{
-    ConflictSide, FilePatch, Operation, ParsedPatch, PatchKind, PatchLine, commit_file_patch,
-    parse_patch, partial_patch, staged_file_patch, unstaged_file_patch,
+    FilePatch, Operation, ParsedPatch, PatchKind, PatchLine, commit_file_patch, parse_patch,
+    partial_patch, staged_file_patch, unstaged_file_patch,
 };
 
 use crate::{
@@ -56,11 +56,6 @@ enum Content {
     Empty,
     TooLarge(usize),
     Error(SharedString),
-}
-
-enum Loaded {
-    Patch(FilePatch),
-    Conflict(String),
 }
 
 /// The position of a patch line in display order, counting every line of
@@ -191,13 +186,17 @@ impl DiffView {
         &self.state
     }
 
+    /// Conflicted files belong to the conflict editor, so they count as no file.
     fn sync(&mut self, cx: &mut Context<Self>) {
         let repository = self.repository.read(cx);
-        let open = repository.open_file().cloned();
+        let open = repository
+            .open_file()
+            .filter(|open| open.source != FileSource::Conflict)
+            .cloned();
         let status = Arc::as_ptr(repository.status()) as usize;
         let working_tree_source = matches!(
             open.as_ref().map(|open| open.source),
-            Some(FileSource::Staged | FileSource::Unstaged | FileSource::Conflict)
+            Some(FileSource::Staged | FileSource::Unstaged)
         );
         let stale =
             open != self.loaded_for || (working_tree_source && status != self.loaded_status);
@@ -230,20 +229,16 @@ impl DiffView {
         let workdir = self.repository.read(cx).workdir().to_path_buf();
         let task = cx.background_spawn(async move {
             let path = open.path.as_str();
-            let loaded = match open.source {
+            let patch = match open.source {
                 FileSource::Commit(oid) | FileSource::Stash(oid) => {
-                    Loaded::Patch(commit_file_patch(&workdir, oid, path, open.force)?)
+                    commit_file_patch(&workdir, oid, path, open.force)?
                 }
-                FileSource::Staged => Loaded::Patch(staged_file_patch(&workdir, path, open.force)?),
-                FileSource::Unstaged => {
-                    Loaded::Patch(unstaged_file_patch(&workdir, path, open.force)?)
-                }
-                FileSource::Conflict => {
-                    let bytes = std::fs::read(workdir.join(path))?;
-                    Loaded::Conflict(String::from_utf8_lossy(&bytes).into_owned())
+                FileSource::Staged => staged_file_patch(&workdir, path, open.force)?,
+                FileSource::Unstaged | FileSource::Conflict => {
+                    unstaged_file_patch(&workdir, path, open.force)?
                 }
             };
-            Ok::<_, ryft_git::GitError>((open, loaded))
+            Ok::<_, ryft_git::GitError>(patch)
         });
         self.load_task = cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -252,7 +247,7 @@ impl DiffView {
                     return;
                 }
                 match result {
-                    Ok((open, loaded)) => this.install(open, loaded, cx),
+                    Ok(patch) => this.install(patch, cx),
                     Err(error) => this.content = Content::Error(error.to_string().into()),
                 }
                 cx.notify();
@@ -262,25 +257,22 @@ impl DiffView {
         cx.notify();
     }
 
-    fn install(&mut self, open: OpenFile, loaded: Loaded, cx: &mut Context<Self>) {
+    fn install(&mut self, patch: FilePatch, cx: &mut Context<Self>) {
         self.patch = None;
-        let parsed = match loaded {
-            Loaded::Patch(FilePatch::TooLarge { bytes }) => {
+        let parsed = match patch {
+            FilePatch::TooLarge { bytes } => {
                 self.content = Content::TooLarge(bytes);
                 return;
             }
-            Loaded::Patch(FilePatch::Text(text)) if text.trim().is_empty() => {
+            FilePatch::Text(text) if text.trim().is_empty() => {
                 self.content = Content::Empty;
                 self.state.update(cx, |state, cx| state.set_files([], cx));
                 return;
             }
-            Loaded::Patch(FilePatch::Text(text)) => {
+            FilePatch::Text(text) => {
                 let parsed = DiffFile::parse(&text);
                 self.patch = Some(Rc::new(parse_patch(&text)));
                 parsed
-            }
-            Loaded::Conflict(text) => {
-                DiffFile::parse_conflicts(open.path.clone(), &text).map(|file| vec![file])
             }
         };
         match parsed {
@@ -391,71 +383,6 @@ impl DiffView {
         }
     }
 
-    /// Shows the staged result after a conflict is resolved, since the file
-    /// leaves the conflicted list.
-    fn resolved(&self, path: String, operation: Operation, cx: &mut Context<Self>) {
-        self.repository.update(cx, |repository, cx| {
-            repository.run(operation, cx);
-            repository.set_open_file(
-                Some(OpenFile {
-                    source: FileSource::Staged,
-                    path,
-                    force: false,
-                }),
-                cx,
-            );
-        });
-    }
-
-    fn take_side(&mut self, side: ConflictSide, cx: &mut Context<Self>) {
-        let Some(open) = self.repository.read(cx).open_file().cloned() else {
-            return;
-        };
-        let operation = Operation::TakeSide {
-            path: open.path.clone(),
-            side,
-        };
-        self.resolved(open.path, operation, cx);
-    }
-
-    /// Writes the resolutions chosen with the Accept buttons, then stages the
-    /// file. A file the resolver can't parse is staged as it is on disk.
-    fn mark_resolved(&mut self, cx: &mut Context<Self>) {
-        let Some(open) = self.repository.read(cx).open_file().cloned() else {
-            return;
-        };
-        let resolved = match &self.content {
-            Content::Ready => match self.state.read(cx).resolved_text(&open.path) {
-                Some(text) => Some(text),
-                None => return,
-            },
-            _ => None,
-        };
-        let full_path = self.repository.read(cx).workdir().join(&open.path);
-        let write = cx.background_spawn(async move {
-            match resolved {
-                Some(text) => std::fs::write(full_path, text),
-                None => Ok(()),
-            }
-        });
-        cx.spawn(async move |this, cx| {
-            let written = write.await;
-            this.update(cx, |this, cx| match written {
-                Ok(()) => {
-                    let operation = Operation::MarkResolved(vec![open.path.clone()]);
-                    this.resolved(open.path, operation, cx);
-                }
-                Err(error) => {
-                    this.content =
-                        Content::Error(format!("Couldn't write {}: {error}", open.path).into());
-                    cx.notify();
-                }
-            })
-            .log_err();
-        })
-        .detach();
-    }
-
     /// Stages, unstages or discards one hunk, or the selected lines when
     /// `hunk` is `None`.
     fn apply_patch(&mut self, kind: PatchKind, hunk: Option<usize>, cx: &mut Context<Self>) {
@@ -550,7 +477,7 @@ impl DiffView {
                     .font_family(cx.theme().mono_font_family.clone())
                     .child(path.clone()),
             )
-            .when(source != Some(FileSource::Conflict), |this| {
+            .map(|this| {
                 let history_path = path.clone();
                 let blame_path = path.clone();
                 this.child(
@@ -706,42 +633,6 @@ impl DiffView {
                         .on_click(cx.listener(|this, _, _, cx| this.stage_toggle(cx))),
                 )
             })
-            .when(source == Some(FileSource::Conflict), |this| {
-                let resolvable = match &self.content {
-                    Content::Ready => open.as_ref().is_some_and(|open| {
-                        self.state.read(cx).resolved_text(&open.path).is_some()
-                    }),
-                    Content::Error(_) => true,
-                    _ => false,
-                };
-                this.child(
-                    Button::new("conflict-use-ours")
-                        .small()
-                        .outline()
-                        .label("Use Ours")
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.take_side(ConflictSide::Ours, cx)),
-                        ),
-                )
-                .child(
-                    Button::new("conflict-use-theirs")
-                        .small()
-                        .outline()
-                        .label("Use Theirs")
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.take_side(ConflictSide::Theirs, cx)),
-                        ),
-                )
-                .child(
-                    Button::new("conflict-mark-resolved")
-                        .small()
-                        .primary()
-                        .label("Mark Resolved")
-                        .disabled(!resolvable)
-                        .tooltip("Resolve every conflict with the Accept buttons first")
-                        .on_click(cx.listener(|this, _, _, cx| this.mark_resolved(cx))),
-                )
-            })
     }
 
     fn render_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -767,9 +658,11 @@ impl DiffView {
                 )
                 .into_any_element(),
             Content::Error(message) => {
-                let open = self.repository.read(cx).open_file();
-                let is_conflict = open.is_some_and(|open| open.source == FileSource::Conflict);
-                let path = open.map(|open| self.repository.read(cx).workdir().join(&open.path));
+                let path = self
+                    .repository
+                    .read(cx)
+                    .open_file()
+                    .map(|open| self.repository.read(cx).workdir().join(&open.path));
                 centered()
                     .child(div().font_semibold().child("Couldn't show this diff"))
                     .child(
@@ -782,11 +675,7 @@ impl DiffView {
                         this.child(
                             Button::new("diff-open-file")
                                 .outline()
-                                .label(if is_conflict {
-                                    "Open in Editor"
-                                } else {
-                                    "Open file"
-                                })
+                                .label("Open file")
                                 .on_click(move |_, _, cx| cx.open_with_system(&path)),
                         )
                     })
