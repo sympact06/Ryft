@@ -51,7 +51,9 @@ use ryft_git::{
 
 use crate::{
     CloneRepository, InitRepository, OpenRepository, OpenSettings, Quit, ResultExt as _,
-    ToggleSidebar, brand,
+    ToggleSidebar,
+    account::{AccountServices, GateReason},
+    brand,
     conflict_view::ConflictView,
     detail_panel::DetailPanel,
     dialogs::{self, BranchChoice, BranchPicker, BranchStart},
@@ -72,6 +74,7 @@ use crate::{
     repository_switcher::{RepositoryChoice, RepositorySwitcher, repository_name},
     settings_window::{SettingsPage, open_settings, switch_profile},
     sidebar::Sidebar,
+    sign_in::{SignIn, SignInEvent},
     theme::{self, lane_color},
     ui,
 };
@@ -102,6 +105,7 @@ pub struct AppServices {
     /// helper mode (tests point it at the built `ryft` binary).
     pub helper_program: Option<PathBuf>,
     pub github: GitHubServices,
+    pub account: AccountServices,
 }
 
 impl Global for AppServices {}
@@ -172,6 +176,7 @@ impl AppServices {
             askpass: None,
             helper_program: std::env::current_exe().log_err(),
             github,
+            account: AccountServices::new(),
         };
         (services, warnings)
     }
@@ -280,6 +285,7 @@ pub fn run_app(path: Option<PathBuf>) {
             start_askpass(cx);
             detect_git(cx);
             crate::updater::init(cx);
+            crate::account::init(cx);
             open_main_window(path, startup_warnings, cx).log_err();
             cx.activate(true);
         });
@@ -466,13 +472,30 @@ fn init_actions(cx: &mut App) {
         ]);
     }
     cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.on_action(|_: &OpenSettings, cx| open_settings(SettingsPage::General, cx));
-    cx.on_action(|_: &crate::ManageProfiles, cx| open_settings(SettingsPage::Profiles, cx));
-    cx.on_action(|_: &crate::ShowShortcuts, cx| open_settings(SettingsPage::Shortcuts, cx));
+    cx.on_action(|_: &OpenSettings, cx| {
+        if !crate::account::is_locked(cx) {
+            open_settings(SettingsPage::General, cx)
+        }
+    });
+    cx.on_action(|_: &crate::ManageProfiles, cx| {
+        if !crate::account::is_locked(cx) {
+            open_settings(SettingsPage::Profiles, cx)
+        }
+    });
+    cx.on_action(|_: &crate::ShowShortcuts, cx| {
+        if !crate::account::is_locked(cx) {
+            open_settings(SettingsPage::Shortcuts, cx)
+        }
+    });
     cx.on_action(|_: &crate::About, cx| crate::about::open_about(cx));
     cx.on_action(|_: &crate::CheckForUpdates, cx| crate::updater::check_now(cx));
     cx.on_action(|_: &crate::RestartToUpdate, cx| crate::updater::restart_to_update(cx));
-    cx.on_action(|_: &crate::ShowOnboarding, cx| show_onboarding(cx));
+    cx.on_action(|_: &crate::ShowOnboarding, cx| {
+        if !crate::account::is_locked(cx) {
+            show_onboarding(cx)
+        }
+    });
+    cx.on_action(|_: &crate::SignOutOfRyft, cx| crate::account::sign_out(cx));
     cx.on_action(|action: &crate::SwitchToProfile, cx| switch_profile(&action.id, cx));
     cx.on_action(|action: &crate::OpenUrl, cx| cx.open_url(&action.url));
     cx.on_action(|_: &crate::HideRyft, cx| cx.hide());
@@ -498,6 +521,7 @@ fn init_actions(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("Settings…", OpenSettings),
             MenuItem::action("Set Up Ryft…", crate::ShowOnboarding),
+            MenuItem::action("Sign Out of Ryft", crate::SignOutOfRyft),
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
@@ -602,6 +626,22 @@ pub fn show_onboarding(cx: &mut App) {
         .log_err();
 }
 
+/// Locks the main window behind the Ryft sign-in screen.
+pub fn show_sign_in(reason: GateReason, cx: &mut App) {
+    let services = AppServices::global(cx);
+    let workspace = services.workspace.as_ref().and_then(WeakEntity::upgrade);
+    let (Some(workspace), Some(handle)) = (workspace, services.main_window) else {
+        return;
+    };
+    handle
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_sign_in(reason, window, cx)
+            })
+        })
+        .log_err();
+}
+
 fn update_active_window(cx: &mut App, update: impl FnOnce(&Window)) {
     if let Some(window) = cx.active_window() {
         window.update(cx, |_, window, _| update(window)).log_err();
@@ -685,7 +725,9 @@ pub struct Workspace {
     repository_switcher: Entity<ListState<RepositorySwitcher>>,
     onboarding: Option<Entity<Onboarding>>,
     onboarding_subscription: Option<Subscription>,
-    /// The repository to open once the first-run assistant closes.
+    sign_in: Option<Entity<SignIn>>,
+    sign_in_subscription: Option<Subscription>,
+    /// The repository to open once the sign-in screen or first-run assistant closes.
     pending_startup_path: Option<PathBuf>,
     placement_task: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -763,6 +805,8 @@ impl Workspace {
             repository_switcher,
             onboarding: None,
             onboarding_subscription: None,
+            sign_in: None,
+            sign_in_subscription: None,
             pending_startup_path: None,
             placement_task: Task::ready(()),
             _subscriptions: subscriptions,
@@ -776,7 +820,10 @@ impl Workspace {
                 .map(|recent| recent.path.clone())
                 .filter(|path| path.exists())
         });
-        if !AppServices::global(cx).state.onboarding_completed {
+        if let Some(reason) = crate::account::gate_reason(cx) {
+            workspace.pending_startup_path = startup_path;
+            workspace.show_sign_in(reason, window, cx);
+        } else if !AppServices::global(cx).state.onboarding_completed {
             workspace.pending_startup_path = startup_path;
             workspace.show_onboarding(window, cx);
         } else if let Some(path) = startup_path {
@@ -785,9 +832,43 @@ impl Workspace {
         workspace
     }
 
+    /// Shows the Ryft sign-in screen in place of the workspace until the
+    /// account is confirmed.
+    pub fn show_sign_in(
+        &mut self,
+        reason: GateReason,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(sign_in) = &self.sign_in {
+            sign_in.update(cx, |sign_in, cx| sign_in.set_reason(reason, cx));
+            return;
+        }
+        let sign_in = cx.new(|cx| SignIn::new(reason, cx));
+        sign_in.focus_handle(cx).focus(window, cx);
+        self.sign_in_subscription = Some(cx.subscribe_in(
+            &sign_in,
+            window,
+            |this, _, event: &SignInEvent, window, cx| {
+                let SignInEvent::Unlocked = event;
+                this.sign_in = None;
+                this.sign_in_subscription = None;
+                this.focus_handle.focus(window, cx);
+                if !AppServices::global(cx).state.onboarding_completed {
+                    this.show_onboarding(window, cx);
+                } else if let Some(path) = this.pending_startup_path.take() {
+                    this.open_path(path, window, cx);
+                }
+                cx.notify();
+            },
+        ));
+        self.sign_in = Some(sign_in);
+        cx.notify();
+    }
+
     /// Shows the setup assistant in place of the workspace until it finishes.
     pub fn show_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.onboarding.is_some() {
+        if self.onboarding.is_some() || self.sign_in.is_some() {
             return;
         }
         let onboarding = cx.new(|cx| Onboarding::new(window, cx));
@@ -2920,17 +3001,26 @@ pub fn color_dot(color: u8) -> impl IntoElement {
         .bg(lane_color(color))
 }
 
+/// The window shell around the sign-in screen and the setup assistant, which
+/// stand in for the whole workspace.
+fn render_gate(content: AnyElement, cx: &App) -> AnyElement {
+    v_flex()
+        .id("workspace")
+        .size_full()
+        .bg(cx.theme().background)
+        .text_color(cx.theme().foreground)
+        .child(TitleBar::new().child(div()))
+        .child(div().flex_1().min_h_0().child(content))
+        .into_any_element()
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(sign_in) = &self.sign_in {
+            return render_gate(sign_in.clone().into_any_element(), cx);
+        }
         if let Some(onboarding) = &self.onboarding {
-            return v_flex()
-                .id("workspace")
-                .size_full()
-                .bg(cx.theme().background)
-                .text_color(cx.theme().foreground)
-                .child(TitleBar::new().child(div()))
-                .child(div().flex_1().min_h_0().child(onboarding.clone()))
-                .into_any_element();
+            return render_gate(onboarding.clone().into_any_element(), cx);
         }
         let body = match &self.project {
             Some(project) => self.render_project(project, cx).into_any_element(),
@@ -3292,7 +3382,7 @@ pub(crate) mod tests {
         component::WindowExt as _,
         test::{TestAppContextExt as _, TestWindowExt as _},
     };
-    use ryft_config::{ConfigStore, MemorySecretStore, Profile};
+    use ryft_config::{ConfigStore, MemorySecretStore, Profile, RyftAccount};
     use ryft_git::{GitCli, Operation, test_support::TestRepo};
 
     use super::{AppServices, Workspace, init, restored_bounds};
@@ -3353,7 +3443,16 @@ pub(crate) mod tests {
             Arc::new(MemorySecretStore::default()),
         );
         init(services, cx);
-        AppServices::update_state(cx, |state| state.onboarding_completed = true);
+        AppServices::update_state(cx, |state| {
+            state.onboarding_completed = true;
+            state.ryft_account = Some(RyftAccount {
+                id: 1,
+                name: PROFILE_NAME.into(),
+                login: "ui-tester".into(),
+                avatar_url: None,
+                verified_at: chrono::Utc::now().timestamp(),
+            });
+        });
         cx.global_mut::<AppServices>().git = GitCli::detect(None, None).ok();
         AppServices::update_profiles(cx, |profiles, _| {
             for profile in &mut profiles.profiles {

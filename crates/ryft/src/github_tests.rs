@@ -113,14 +113,14 @@ fn github_entity(
     cx.update(|cx| workspace.read(cx).github().cloned().unwrap())
 }
 
-fn requested(server: &MockServer, method: &str, path: &str) -> Option<Recorded> {
+pub(crate) fn requested(server: &MockServer, method: &str, path: &str) -> Option<Recorded> {
     server
         .requests()
         .into_iter()
         .find(|request| request.method == method && request.path == path)
 }
 
-async fn click_when_present(
+pub(crate) async fn click_when_present(
     handle: AnyWindowHandle,
     id: gpui_kit::ElementId,
     cx: &mut TestAppContext,

@@ -247,8 +247,31 @@ impl SettingsView {
         let updates = cx
             .try_global::<Updater>()
             .map(|updater| updates_card(updater.status(), settings.check_for_updates, cx));
+        let account = AppServices::global(cx)
+            .state
+            .ryft_account
+            .clone()
+            .map(|account| {
+                ui::card(
+                    "settings-ryft-account",
+                    Some("Ryft account"),
+                    vec![ui::setting_row(
+                        account.name.clone(),
+                        Some(format!("@{} · Closed beta", account.login).into()),
+                        Button::new("settings-ryft-sign-out")
+                            .ghost()
+                            .small()
+                            .label("Sign Out")
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(crate::SignOutOfRyft), cx)
+                            }),
+                        cx,
+                    )],
+                )
+            });
         v_flex()
             .gap_6()
+            .children(account)
             .children(updates)
             .child(ui::card(
                 "settings-repositories",

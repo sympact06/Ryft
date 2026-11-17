@@ -16,6 +16,8 @@
 //! RYFT_SCREENSHOT_CROP=x,y,width,height (image pixels, final shot only),
 //! RYFT_SCREENSHOT_ONBOARDING (set: the workspace opens on the setup
 //! assistant; unset: setup counts as completed),
+//! RYFT_SCREENSHOT_SIGN_IN (set: the workspace opens on the Ryft sign-in
+//! screen; unset: a signed-in account is assumed),
 //! RYFT_SCREENSHOT_WINDOW=general|appearance|git|profiles|shortcuts (that
 //! Settings page) or `about` (the About window) instead of the workspace.
 
@@ -37,7 +39,7 @@ use ryft::{
     updater::{Updater, UpdaterConfig},
     workspace::{AppServices, Workspace, init, start_askpass},
 };
-use ryft_config::{ConfigStore, MemorySecretStore};
+use ryft_config::{ConfigStore, MemorySecretStore, RyftAccount};
 use ryft_git::GitCli;
 use ryft_github::Endpoints;
 use semver::Version;
@@ -124,7 +126,16 @@ fn main() {
             staging_directory: config_dir.path().join("updates"),
         }));
         AppServices::update_state(cx, |state| {
-            state.onboarding_completed = std::env::var_os("RYFT_SCREENSHOT_ONBOARDING").is_none()
+            state.onboarding_completed = std::env::var_os("RYFT_SCREENSHOT_ONBOARDING").is_none();
+            if std::env::var_os("RYFT_SCREENSHOT_SIGN_IN").is_none() {
+                state.ryft_account = Some(RyftAccount {
+                    id: 1,
+                    name: "Ryft".into(),
+                    login: "ryft".into(),
+                    avatar_url: None,
+                    verified_at: chrono::Utc::now().timestamp(),
+                });
+            }
         });
         cx.global_mut::<AppServices>().helper_program =
             Some(PathBuf::from(env!("CARGO_BIN_EXE_ryft")));

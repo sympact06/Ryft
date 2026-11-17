@@ -1,6 +1,9 @@
 extern crate gpui_kit as gpui;
 
 pub mod about;
+pub mod account;
+#[cfg(test)]
+mod account_tests;
 pub mod brand;
 pub mod conflict_view;
 pub mod detail_panel;
@@ -22,6 +25,7 @@ pub mod repository_switcher;
 pub mod settings_window;
 pub mod shortcuts;
 pub mod sidebar;
+pub mod sign_in;
 pub mod theme;
 pub mod ui;
 pub mod updater;
@@ -70,6 +74,7 @@ gpui_kit::actions!(
         CheckForUpdates,
         RestartToUpdate,
         ShowOnboarding,
+        SignOutOfRyft,
         ShowShortcuts,
         HideRyft,
         HideOthers,

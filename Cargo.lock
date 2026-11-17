@@ -6455,6 +6455,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "ureq",
  "uuid",
  "which",
 ]

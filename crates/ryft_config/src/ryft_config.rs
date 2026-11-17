@@ -168,6 +168,8 @@ pub struct AppState {
     pub onboarding_completed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window_placement: Option<WindowPlacement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ryft_account: Option<RyftAccount>,
 }
 
 impl Default for AppState {
@@ -181,6 +183,7 @@ impl Default for AppState {
             dismissed_identity_banners: BTreeSet::new(),
             onboarding_completed: false,
             window_placement: None,
+            ryft_account: None,
         }
     }
 }
@@ -193,6 +196,18 @@ pub struct WindowPlacement {
     pub width: f32,
     pub height: f32,
     pub maximized: bool,
+}
+
+/// The Ryft account this computer is signed in with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RyftAccount {
+    pub id: u64,
+    pub name: String,
+    pub login: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    /// Unix seconds of the last time the website confirmed the invite.
+    pub verified_at: i64,
 }
 
 impl AppState {
