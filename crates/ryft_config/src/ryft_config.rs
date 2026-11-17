@@ -108,7 +108,8 @@ pub struct HttpsAccount {
 }
 
 /// The GitHub account a profile is signed in to. Its token lives in the
-/// keychain under the `github.com` HTTPS account of the same login.
+/// keychain under the `github.com` HTTPS account of the same login, unless it
+/// comes from the GitHub CLI.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitHubAccount {
     pub login: String,
@@ -116,6 +117,25 @@ pub struct GitHubAccount {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub avatar_url: String,
+    #[serde(default, skip_serializing_if = "TokenSource::is_keychain")]
+    pub token_source: TokenSource,
+}
+
+/// Where a GitHub account's token comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TokenSource {
+    /// Ryft's keychain, with a refresh token when the token expires.
+    #[default]
+    Keychain,
+    /// `gh auth token`, read on every use because `gh` replaces its tokens.
+    GithubCli,
+}
+
+impl TokenSource {
+    fn is_keychain(&self) -> bool {
+        *self == TokenSource::Keychain
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -503,6 +523,7 @@ mod tests {
                 user_id: 1815,
                 name: Some("Ada Lovelace".to_string()),
                 avatar_url: "https://avatars.githubusercontent.com/u/1815".to_string(),
+                token_source: TokenSource::GithubCli,
             }),
         }
     }

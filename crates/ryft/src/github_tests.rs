@@ -101,6 +101,7 @@ fn sign_in_as_octo(server: &MockServer, cx: &mut App) {
                 user_id: 1,
                 name: None,
                 avatar_url: String::new(),
+                token_source: ryft_config::TokenSource::Keychain,
             });
         }
     });
@@ -132,6 +133,63 @@ pub(crate) async fn click_when_present(
     .await;
     cx.update_window(handle, |_, window, cx| window.click(id, cx))
         .unwrap();
+}
+
+#[gpui_kit::test]
+async fn a_rejected_sign_in_asks_to_sign_in_again(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let config_dir = tempfile::tempdir().unwrap();
+    cx.update(|cx| init_test_app(config_dir.path(), cx));
+    let repo = TestRepo::new().unwrap();
+    repo.write("a.txt", "one\n").unwrap();
+    let head = repo.commit_all("Add widgets").unwrap().to_string();
+    repo.git(&["remote", "add", "origin", REMOTE_URL]).unwrap();
+    let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server_accepted = accepted.clone();
+    let server = Arc::new(
+        MockServer::start(move |request, _| {
+            if !server_accepted.load(std::sync::atomic::Ordering::SeqCst) {
+                return reply(401, r#"{"message":"Bad credentials"}"#);
+            }
+            match request.path.as_str() {
+                "/user" => reply(
+                    200,
+                    r#"{"login":"octo","id":1,"name":null,"avatar_url":"http://127.0.0.1:9/avatar"}"#,
+                ),
+                "/user/emails" => reply(200, "[]"),
+                _ => repository_api(request, &head),
+            }
+        })
+        .unwrap(),
+    );
+    cx.update(|cx| sign_in_as_octo(&server, cx));
+
+    let (handle, workspace) = open_workspace(&repo, cx);
+    cx.wait_for(handle, TIMEOUT, |window, _| {
+        window
+            .try_find(keyed_id("branch-item", "github:sign-in"))
+            .is_some()
+    })
+    .await;
+    let github = github_entity(&workspace, cx);
+    assert!(cx.update(|cx| github.read(cx).sign_in_rejected()));
+
+    // Signing the same account in again reloads the GitHub views.
+    accepted.store(true, std::sync::atomic::Ordering::SeqCst);
+    let sign_in = cx.update(|cx| {
+        let profile_id = AppServices::global(cx).active_profile().id.clone();
+        crate::github::finish_sign_in(
+            profile_id,
+            crate::github::SignInToken::Pasted("fresh-token".into()),
+            cx,
+        )
+    });
+    assert_eq!(sign_in.await.as_deref(), Ok("octo"));
+    cx.wait_for(handle, TIMEOUT, |window, _| {
+        window.try_find(keyed_id("branch-item", "pr:7")).is_some()
+    })
+    .await;
+    assert!(cx.update(|cx| !github.read(cx).sign_in_rejected()));
 }
 
 #[gpui_kit::test]

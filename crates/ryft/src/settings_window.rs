@@ -1544,7 +1544,13 @@ impl ProfilesEditor {
                     .token_states
                     .get(&(account.host.clone(), account.username.clone()))
                     .copied();
+                let from_github_cli = profile.github.as_ref().is_some_and(|github| {
+                    github.token_source == ryft_config::TokenSource::GithubCli
+                        && account.host == github::HOST
+                        && account.username == github.login
+                });
                 let (state, color) = match saved {
+                    _ if from_github_cli => ("From GitHub CLI", cx.theme().success),
                     Some(true) => ("Token saved", cx.theme().success),
                     Some(false) => ("No token", cx.theme().muted_foreground),
                     None => ("Checking…", cx.theme().muted_foreground),
@@ -1657,7 +1663,7 @@ fn delete_profile(profile: &Profile, cx: &mut App) {
         .collect();
     cx.background_spawn(async move {
         for key in keys {
-            secrets.delete(&key).log_err();
+            github::delete_https_token(&*secrets, &key).log_err();
         }
     })
     .detach();
@@ -1665,7 +1671,8 @@ fn delete_profile(profile: &Profile, cx: &mut App) {
 
 fn store_token(key: SecretKey, token: String, editor: WeakEntity<ProfilesEditor>, cx: &mut App) {
     let secrets = AppServices::global(cx).secrets.clone();
-    let task = cx.background_spawn(async move { secrets.set(&key, &token) });
+    let task =
+        cx.background_spawn(async move { github::store_https_token(&*secrets, &key, &token) });
     cx.spawn(async move |cx| {
         task.await.log_err();
         editor
@@ -1741,7 +1748,7 @@ fn confirm_remove_account(
             });
             let secrets = AppServices::global(cx).secrets.clone();
             cx.background_spawn(async move {
-                secrets.delete(&key).log_err();
+                github::delete_https_token(&*secrets, &key).log_err();
             })
             .detach();
         },

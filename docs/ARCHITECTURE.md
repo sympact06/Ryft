@@ -47,6 +47,9 @@ Settings and About are single-instance windows. Shared building blocks (icon til
 - `ryft_github` is a blocking `ureq` client (rustls) run on GPUI's background executor.
 - Sign-in uses the OAuth device flow of Ryft's GitHub OAuth app (a public client id, no secret), with the GitHub CLI token or a pasted token as alternatives. The requested scopes are `repo workflow read:org user:email`.
 - The token is stored in the keychain as the profile's `github.com/<login>` HTTPS account, so the same token answers git's HTTPS prompts for github.com. Sign Out removes both.
+- GitHub issues expiring tokens to new OAuth apps: the access token lasts eight hours, with a refresh token for six months. Ryft keeps the refresh token next to the access token (`github.com#refresh`) and renews both ten minutes before expiry, one renewal at a time because GitHub rotates the refresh token on use. Device-flow tokens renew without the client secret.
+- An account signed in through the GitHub CLI stores no token: git and the API read `gh auth token --user <login>` on every use, because `gh` replaces and refreshes its own tokens.
+- When GitHub rejects the sign-in (git authentication failing on an HTTPS github.com remote, or a 401 from the API), Ryft says so and offers to sign in again, instead of pointing at SSH keys.
 - The repository's GitHub remote is the current branch's upstream remote, then `origin`, then any other github.com remote. SSH host aliases are resolved with `ssh -G`.
 - The CI status of the commits in the graph comes from one workflow-runs request per refresh (the latest run per workflow and head commit), not one request per commit. A repository refreshes when it opens, when refs change, on Refresh, every 10 seconds while a run is in progress and every 60 seconds otherwise.
 

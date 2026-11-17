@@ -17,8 +17,9 @@ use ryft_graph::{GraphBuilder, GraphRow};
 use crate::{
     ResultExt as _,
     git_helpers::PendingToken,
+    github::{self, GitHubTokens},
     profile,
-    workspace::{AppServices, save_pending_tokens},
+    workspace::{AppServices, failure_message, save_pending_tokens},
 };
 
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -228,6 +229,9 @@ pub struct OperationError {
     pub details: String,
     pub remote: Option<String>,
     pub is_network: bool,
+    /// The GitHub login whose sign-in the remote rejected: authentication
+    /// failed on an HTTPS github.com remote of a signed-in profile.
+    pub github_login: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -819,12 +823,13 @@ impl Repository {
                     summary,
                     remote,
                     is_network: operation.is_network(),
+                    github_login: None,
                 },
             });
             return;
         };
         let profile = services.active_profile().clone();
-        let secrets = services.secrets.clone();
+        let tokens = GitHubTokens::for_app(cx);
         let askpass = services.askpass.clone();
         let remote_url = remote.as_ref().and_then(|remote| {
             self.snapshot
@@ -855,7 +860,7 @@ impl Repository {
                 let (context, session) = profile::exec_context(
                     &profile,
                     remote_url.as_deref(),
-                    &*secrets,
+                    &tokens,
                     askpass.as_ref(),
                     interactive,
                 )
@@ -1040,18 +1045,34 @@ impl Repository {
                             }
                             other => (other.to_string(), other.to_string()),
                         };
+                        let github_login = (kind == Some(CommandErrorKind::Authentication))
+                            .then(|| {
+                                let url = self.snapshot.as_ref()?.remote_url(remote.as_ref()?)?;
+                                github::signed_in_login(
+                                    AppServices::global(cx).active_profile(),
+                                    url,
+                                )
+                            })
+                            .flatten();
                         let error = OperationError {
                             kind,
                             summary,
                             details,
                             remote,
                             is_network: operation.is_network(),
+                            github_login,
                         };
                         if interactive {
                             cx.emit(RepositoryEvent::OperationFailed { label, error });
                         } else {
+                            let reason = if error.github_login.is_some() {
+                                let profile = AppServices::global(cx).active_profile();
+                                failure_message(&error, &profile.name)
+                            } else {
+                                error.summary.clone()
+                            };
                             self.background_error =
-                                Some(format!("Auto-fetch failed: {}", error.summary).into());
+                                Some(format!("Auto-fetch failed: {reason}").into());
                         }
                     }
                 }

@@ -1,7 +1,10 @@
-use ryft_config::{ConfigError, Profile, SecretKey, SecretStore};
+use ryft_config::{ConfigError, Profile, SecretKey};
 use ryft_git::{ExecContext, Identity, RepoSnapshot};
 
-use crate::git_helpers::{AskpassServer, AskpassSessionHandle, SessionContext};
+use crate::{
+    git_helpers::{AskpassServer, AskpassSessionHandle, SessionContext},
+    github::{self, GitHubTokens},
+};
 
 pub fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
@@ -26,7 +29,7 @@ pub fn profile_identity(profile: &Profile) -> Option<Identity> {
 pub fn exec_context(
     profile: &Profile,
     remote_url: Option<&str>,
-    secrets: &dyn SecretStore,
+    tokens: &GitHubTokens,
     askpass: Option<&AskpassServer>,
     interactive: bool,
 ) -> Result<(ExecContext, Option<AskpassSessionHandle>), ConfigError> {
@@ -54,7 +57,7 @@ pub fn exec_context(
             .env
             .push(("GIT_SSH_COMMAND".into(), ssh_command(key_path)));
     }
-    let mut tokens = Vec::new();
+    let mut answers = Vec::new();
     for account in &profile.https_accounts {
         context.config_overrides.push((
             format!("credential.https://{}.username", account.host),
@@ -65,16 +68,27 @@ pub fn exec_context(
             host: account.host.clone(),
             username: account.username.clone(),
         };
+        let token = match &profile.github {
+            Some(github) if account.host == github::HOST && account.username == github.login => {
+                tokens
+                    .token(&profile.id, github)
+                    .map_err(|error| error.to_string())
+            }
+            _ => tokens
+                .secrets()
+                .get(&key)
+                .map_err(|error| error.to_string()),
+        };
         // An empty helper value clears every earlier helper for this host, so
         // the profile's token wins over osxkeychain/store entries of another
         // identity.
-        match secrets.get(&key) {
+        match token {
             Ok(Some(token)) => {
                 context.config_overrides.push((
                     format!("credential.https://{}.helper", account.host),
                     String::new(),
                 ));
-                tokens.push((account.host.clone(), account.username.clone(), token));
+                answers.push((account.host.clone(), account.username.clone(), token));
             }
             Ok(None) => {}
             Err(error) => tracing::warn!("couldn't read the token for {}: {error}", account.host),
@@ -90,7 +104,7 @@ pub fn exec_context(
                 .iter()
                 .map(|account| (account.host.clone(), account.username.clone()))
                 .collect(),
-            tokens,
+            tokens: answers,
             interactive,
         });
         context.env.extend(server.env(&handle));
@@ -182,11 +196,16 @@ pub fn detect_home_ssh_keys() -> Vec<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{path::PathBuf, sync::Arc};
 
-    use ryft_config::{HttpsAccount, MemorySecretStore, SigningConfig, SigningFormat};
+    use ryft_config::{HttpsAccount, MemorySecretStore, SecretStore, SigningConfig, SigningFormat};
+    use ryft_github::Endpoints;
 
     use super::*;
+
+    fn tokens(secrets: Arc<MemorySecretStore>) -> GitHubTokens {
+        GitHubTokens::new(secrets, Endpoints::default(), None)
+    }
 
     #[test]
     fn exec_context_carries_identity_signing_and_ssh_key() {
@@ -203,7 +222,7 @@ mod tests {
             ..Profile::default()
         };
         let (context, _) =
-            exec_context(&profile, None, &MemorySecretStore::default(), None, true).unwrap();
+            exec_context(&profile, None, &tokens(Arc::default()), None, true).unwrap();
         assert_eq!(
             context.identity,
             Some(Identity {
@@ -234,7 +253,7 @@ mod tests {
     fn empty_identity_is_not_forced() {
         let profile = Profile::default();
         let (context, session) =
-            exec_context(&profile, None, &MemorySecretStore::default(), None, true).unwrap();
+            exec_context(&profile, None, &tokens(Arc::default()), None, true).unwrap();
         assert!(context.identity.is_none());
         assert!(context.config_overrides.is_empty());
         assert!(session.is_none());
@@ -250,8 +269,9 @@ mod tests {
             }],
             ..Profile::default()
         };
-        let secrets = MemorySecretStore::default();
-        let (context, _) = exec_context(&profile, None, &secrets, None, true).unwrap();
+        let secrets = Arc::new(MemorySecretStore::default());
+        let (context, _) =
+            exec_context(&profile, None, &tokens(secrets.clone()), None, true).unwrap();
         assert_eq!(
             context.config_overrides,
             vec![(
@@ -272,7 +292,7 @@ mod tests {
             .unwrap();
         let (server, _prompts) = AskpassServer::start(PathBuf::from("/usr/bin/false")).unwrap();
         let (context, session) =
-            exec_context(&profile, None, &secrets, Some(&server), true).unwrap();
+            exec_context(&profile, None, &tokens(secrets), Some(&server), true).unwrap();
         assert!(
             context
                 .config_overrides

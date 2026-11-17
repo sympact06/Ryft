@@ -242,7 +242,7 @@ pub fn save_pending_tokens(tokens: Vec<PendingToken>, cx: &mut App) {
                 host: token.host,
                 username: token.username,
             };
-            secrets.set(&key, &token.token).log_err();
+            github::store_https_token(&*secrets, &key, &token.token).log_err();
         }
     })
     .detach();
@@ -1811,7 +1811,8 @@ impl Workspace {
             return;
         };
         let profile = services.active_profile().clone();
-        let secrets = services.secrets.clone();
+        let tokens = github::GitHubTokens::for_app(cx);
+        let signed_in_login = github::signed_in_login(&profile, &url);
         let askpass = services.askpass.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let label: SharedString = format!("Cloning {name}").into();
@@ -1823,7 +1824,7 @@ impl Workspace {
         let (progress_sender, progress_receiver) = smol::channel::unbounded::<Progress>();
         let task = cx.background_spawn(async move {
             let (context, session) =
-                profile::exec_context(&profile, Some(&url), &*secrets, askpass.as_ref(), true)
+                profile::exec_context(&profile, Some(&url), &tokens, askpass.as_ref(), true)
                     .map_err(|error| GitError::Invalid(error.to_string()))?;
             let mut on_progress = move |progress: Progress| {
                 if progress_sender.try_send(progress).is_err() {
@@ -1878,12 +1879,16 @@ impl Workspace {
                             }
                             other => (other.to_string(), other.to_string()),
                         };
+                        let kind = error.command_kind();
                         let error = OperationError {
-                            kind: error.command_kind(),
+                            kind,
                             summary,
                             details,
                             remote: None,
                             is_network: true,
+                            github_login: signed_in_login
+                                .clone()
+                                .filter(|_| kind == Some(CommandErrorKind::Authentication)),
                         };
                         push_failure("Clone failed".into(), &error, window, cx);
                     }
@@ -2870,9 +2875,14 @@ impl Workspace {
 pub fn failure_message(error: &OperationError, profile_name: &str) -> String {
     let remote = error.remote.as_deref().unwrap_or("the remote");
     match error.kind {
-        Some(CommandErrorKind::Authentication) => format!(
-            "Authentication failed for {remote}. Check the SSH key or HTTPS token of profile “{profile_name}” in Settings → Profiles, or add your key to the agent with ssh-add."
-        ),
+        Some(CommandErrorKind::Authentication) => match &error.github_login {
+            Some(login) => format!(
+                "GitHub no longer accepts the sign-in of {login} for profile “{profile_name}”. Sign in to GitHub again to fetch and push."
+            ),
+            None => format!(
+                "Authentication failed for {remote}. Check the SSH key or HTTPS token of profile “{profile_name}” in Settings → Profiles, or add your key to the agent with ssh-add."
+            ),
+        },
         Some(CommandErrorKind::Network) => {
             format!("Couldn't reach {remote}. Check your connection.")
         }
@@ -2935,6 +2945,17 @@ fn push_failure(label: SharedString, error: &OperationError, window: &mut Window
                 .label("Pull")
                 .on_click(cx.listener(|notification, _, window, cx| {
                     window.dispatch_action(Box::new(crate::Pull), cx);
+                    notification.dismiss(window, cx);
+                }))
+        });
+    } else if error.github_login.is_some() {
+        notification = notification.action(|_, _, cx| {
+            Button::new("notification-sign-in")
+                .small()
+                .primary()
+                .label("Sign In Again")
+                .on_click(cx.listener(|notification, _, window, cx| {
+                    window.dispatch_action(Box::new(crate::SignInToGitHub), cx);
                     notification.dismiss(window, cx);
                 }))
         });

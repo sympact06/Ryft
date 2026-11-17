@@ -2,8 +2,8 @@ use std::sync::{Arc, Mutex};
 
 use ryft_github::{
     DevicePoll, GitHubClient, GitHubError, MergeMethod, NewPullRequest, Release, ReleaseAsset,
-    RepoSlug, download_to_file, latest_release, poll_device_code, request_device_code,
-    review_summary,
+    RepoSlug, TokenGrant, download_to_file, latest_release, poll_device_code, refresh_access_token,
+    request_device_code, review_summary,
     test_support::{MockServer, Reply, reply},
 };
 
@@ -231,7 +231,7 @@ fn device_flow_polls_until_authorized() {
                 2 => reply(200, r#"{"error":"slow_down","interval":10}"#),
                 _ => reply(
                     200,
-                    r#"{"access_token":"gho_new","token_type":"bearer","scope":"repo"}"#,
+                    r#"{"access_token":"gho_new","expires_in":28800,"refresh_token":"ghr_new","refresh_token_expires_in":15897600,"token_type":"bearer","scope":"repo"}"#,
                 ),
             }
         }
@@ -250,7 +250,11 @@ fn device_flow_polls_until_authorized() {
     );
     assert_eq!(
         poll_device_code(&endpoints, "client", &code.device_code).unwrap(),
-        DevicePoll::Authorized("gho_new".into())
+        DevicePoll::Authorized(TokenGrant {
+            access_token: "gho_new".into(),
+            expires_in: Some(28800),
+            refresh_token: Some("ghr_new".into()),
+        })
     );
     let requests = server.requests();
     assert!(requests[0].body.contains("client_id=client"));
@@ -263,6 +267,42 @@ fn device_flow_polls_until_authorized() {
             .body
             .contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code")
     );
+}
+
+#[test]
+fn refreshing_rotates_the_token_pair() {
+    let server = MockServer::start(|request, _| {
+        if request.body.contains("refresh_token=ghr_old") {
+            reply(
+                200,
+                r#"{"access_token":"gho_fresh","expires_in":28800,"refresh_token":"ghr_fresh","refresh_token_expires_in":15897600,"token_type":"bearer"}"#,
+            )
+        } else {
+            reply(
+                200,
+                r#"{"error":"bad_refresh_token","error_description":"The refresh token passed is incorrect or expired."}"#,
+            )
+        }
+    })
+    .unwrap();
+    let endpoints = server.endpoints();
+    assert_eq!(
+        refresh_access_token(&endpoints, "client", "ghr_old").unwrap(),
+        TokenGrant {
+            access_token: "gho_fresh".into(),
+            expires_in: Some(28800),
+            refresh_token: Some("ghr_fresh".into()),
+        }
+    );
+    let request = &server.requests()[0];
+    assert_eq!(request.path, "/login/oauth/access_token");
+    assert!(request.body.contains("client_id=client"));
+    assert!(request.body.contains("grant_type=refresh_token"));
+    assert!(!request.body.contains("client_secret"));
+    assert!(matches!(
+        refresh_access_token(&endpoints, "client", "ghr_used"),
+        Err(GitHubError::Unauthorized)
+    ));
 }
 
 #[test]

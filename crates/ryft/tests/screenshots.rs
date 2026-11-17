@@ -151,7 +151,8 @@ fn main() {
         // A real token makes the GitHub views show live, read-only data.
         if let Ok(token) = std::env::var("RYFT_SCREENSHOT_GITHUB_TOKEN") {
             let profile_id = AppServices::global(cx).active_profile().id.clone();
-            let sign_in = github::finish_sign_in(profile_id, token, cx);
+            let sign_in =
+                github::finish_sign_in(profile_id, github::SignInToken::Pasted(token), cx);
             cx.spawn(async move |_| {
                 println!("screenshots: GitHub sign-in {:?}", sign_in.await);
             })

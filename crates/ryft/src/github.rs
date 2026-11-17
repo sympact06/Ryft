@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    ffi::OsString,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
@@ -21,13 +22,16 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
     Styled as _, Subscription, Task, Window, div, img, prelude::FluentBuilder as _, px,
 };
-use ryft_config::{ConfigError, GitHubAccount, HttpsAccount, Profile, SecretKey, SecretStore};
+use ryft_config::{
+    ConfigError, GitHubAccount, HttpsAccount, Profile, SecretKey, SecretStore, TokenSource,
+};
 use ryft_git::Oid;
 use ryft_github::{
     CheckState, CommitChecks, DeviceCode, DevicePoll, Endpoints, GitHubClient, GitHubError, Issue,
     Job, MergeMethod, NewPullRequest, PullRequest, PullRequestStatus, RepoSlug, SIGN_IN_SCOPES,
-    WorkflowRun, poll_device_code, request_device_code,
+    TokenGrant, WorkflowRun, poll_device_code, refresh_access_token, request_device_code,
 };
+use serde::Deserialize;
 
 use crate::{
     ResultExt as _, keyed_id,
@@ -66,6 +70,8 @@ pub struct GitHubServices {
     avatar_directory: PathBuf,
     avatars: HashMap<String, PathBuf>,
     ssh_hosts: Shared<HashMap<String, Option<String>>>,
+    /// Counts sign-ins, so views reload after the same account signs in again.
+    sign_ins: u64,
 }
 
 impl GitHubServices {
@@ -88,6 +94,7 @@ impl GitHubServices {
             avatar_directory,
             avatars,
             ssh_hosts: Arc::default(),
+            sign_ins: 0,
         }
     }
 
@@ -103,24 +110,235 @@ fn keychain_error(error: ConfigError) -> GitHubError {
     }
 }
 
+/// Renew an expiring token this long before GitHub stops accepting it.
+const RENEW_MARGIN_SECONDS: i64 = 10 * 60;
+
+/// One renewal at a time: GitHub rotates the refresh token, so a second
+/// renewal running at the same time would send one that no longer works.
+static RENEWING: Mutex<()> = Mutex::new(());
+
+/// What renews an expiring token, kept as JSON in the keychain next to it.
+#[derive(Debug, Deserialize)]
+struct TokenRenewal {
+    refresh_token: String,
+    /// Unix seconds when the access token expires.
+    expires_at: i64,
+}
+
+impl TokenRenewal {
+    fn due(&self) -> bool {
+        self.expires_at - chrono::Utc::now().timestamp() < RENEW_MARGIN_SECONDS
+    }
+}
+
+fn token_key(profile_id: &str, login: &str) -> SecretKey {
+    SecretKey {
+        profile_id: profile_id.to_string(),
+        host: HOST.to_string(),
+        username: login.to_string(),
+    }
+}
+
+/// Where the refresh token of a github.com token is kept: under a host no
+/// HTTPS account uses, so it never answers a git prompt.
+fn renewal_key(profile_id: &str, login: &str) -> SecretKey {
+    SecretKey {
+        profile_id: profile_id.to_string(),
+        host: format!("{HOST}#refresh"),
+        username: login.to_string(),
+    }
+}
+
+/// Saves the HTTPS token of `key`. For github.com it also drops a refresh
+/// token, which would otherwise replace this token at the next renewal.
+pub fn store_https_token(
+    secrets: &dyn SecretStore,
+    key: &SecretKey,
+    token: &str,
+) -> Result<(), ConfigError> {
+    secrets.set(key, token)?;
+    if key.host == HOST {
+        secrets.delete(&renewal_key(&key.profile_id, &key.username))?;
+    }
+    Ok(())
+}
+
+/// Removes the HTTPS token of `key` and, for github.com, its refresh token.
+pub fn delete_https_token(secrets: &dyn SecretStore, key: &SecretKey) -> Result<(), ConfigError> {
+    secrets.delete(key)?;
+    if key.host == HOST {
+        secrets.delete(&renewal_key(&key.profile_id, &key.username))?;
+    }
+    Ok(())
+}
+
+fn store_grant(
+    secrets: &dyn SecretStore,
+    profile_id: &str,
+    login: &str,
+    grant: &TokenGrant,
+) -> Result<(), ConfigError> {
+    secrets.set(&token_key(profile_id, login), &grant.access_token)?;
+    let renewal_key = renewal_key(profile_id, login);
+    match (&grant.refresh_token, grant.expires_in) {
+        (Some(refresh_token), Some(expires_in)) => {
+            let expires_at =
+                chrono::Utc::now().timestamp() + i64::try_from(expires_in).unwrap_or(i64::MAX / 2);
+            let renewal = serde_json::json!({
+                "refresh_token": refresh_token,
+                "expires_at": expires_at,
+            });
+            secrets.set(&renewal_key, &renewal.to_string())
+        }
+        _ => secrets.delete(&renewal_key),
+    }
+}
+
+/// The PATH to look `gh` up in: the login-shell PATH git was found with, since
+/// apps started from Finder inherit a minimal PATH.
+fn tool_path_env(cx: &App) -> Option<OsString> {
+    AppServices::global(cx)
+        .git
+        .as_ref()
+        .and_then(|git| git.path_env().map(|path| path.to_os_string()))
+        .or_else(|| std::env::var_os("PATH"))
+}
+
+/// The GitHub CLI's token for `login`, or for its active account. `gh`
+/// refreshes expiring tokens itself and replaces them on every sign-in, so
+/// this is read fresh each time rather than copied.
+fn github_cli_token(path_env: Option<OsString>, login: Option<&str>) -> Result<String, String> {
+    let current = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let gh = which::which_in("gh", path_env, current)
+        .map_err(|_| "The GitHub CLI (gh) isn't installed.".to_string())?;
+    let mut command = std::process::Command::new(gh);
+    command.args(["auth", "token", "--hostname", HOST]);
+    if let Some(login) = login {
+        command.args(["--user", login]);
+    }
+    let output = command
+        .output()
+        .map_err(|error| format!("Couldn't run gh: {error}"))?;
+    let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !output.status.success() || token.is_empty() {
+        return Err(match login {
+            Some(login) => {
+                format!("The GitHub CLI isn't signed in as {login}. Run `gh auth login`.")
+            }
+            None => "The GitHub CLI isn't signed in. Run `gh auth login` first.".to_string(),
+        });
+    }
+    Ok(token)
+}
+
+/// Hands out a profile's GitHub token to git and the API: from the GitHub CLI
+/// when the account came from there, else from the keychain, renewed shortly
+/// before an expiring token runs out. Its methods block; call them off the UI
+/// thread.
+#[derive(Clone)]
+pub struct GitHubTokens {
+    secrets: Arc<dyn SecretStore>,
+    endpoints: Endpoints,
+    /// The PATH `gh` is looked up in.
+    path_env: Option<OsString>,
+}
+
+impl GitHubTokens {
+    pub fn new(
+        secrets: Arc<dyn SecretStore>,
+        endpoints: Endpoints,
+        path_env: Option<OsString>,
+    ) -> Self {
+        Self {
+            secrets,
+            endpoints,
+            path_env,
+        }
+    }
+
+    pub fn for_app(cx: &App) -> Self {
+        let services = AppServices::global(cx);
+        Self::new(
+            services.secrets.clone(),
+            services.github.endpoints.clone(),
+            tool_path_env(cx),
+        )
+    }
+
+    pub fn secrets(&self) -> &dyn SecretStore {
+        &*self.secrets
+    }
+
+    /// The token of `account`; `None` when the keychain has none.
+    pub fn token(
+        &self,
+        profile_id: &str,
+        account: &GitHubAccount,
+    ) -> Result<Option<String>, GitHubError> {
+        match account.token_source {
+            TokenSource::GithubCli => github_cli_token(self.path_env.clone(), Some(&account.login))
+                .map(Some)
+                .map_err(|message| GitHubError::Api { status: 0, message }),
+            TokenSource::Keychain => self.keychain_token(profile_id, &account.login),
+        }
+    }
+
+    fn keychain_token(&self, profile_id: &str, login: &str) -> Result<Option<String>, GitHubError> {
+        let key = token_key(profile_id, login);
+        let renewal = self.renewal(profile_id, login)?;
+        if !renewal.as_ref().is_some_and(TokenRenewal::due) {
+            return self.secrets.get(&key).map_err(keychain_error);
+        }
+        let _renewing = lock(&RENEWING);
+        // Another task may have renewed the token while this one waited.
+        let Some(renewal) = self.renewal(profile_id, login)?.filter(TokenRenewal::due) else {
+            return self.secrets.get(&key).map_err(keychain_error);
+        };
+        match refresh_access_token(&self.endpoints, CLIENT_ID, &renewal.refresh_token) {
+            Ok(grant) => {
+                store_grant(&*self.secrets, profile_id, login, &grant).map_err(keychain_error)?;
+                Ok(Some(grant.access_token))
+            }
+            Err(error) => {
+                tracing::warn!("couldn't renew the GitHub token of {login}: {error}");
+                // GitHub never accepts a rejected refresh token again; only a new
+                // sign-in helps, so stop sending it on every call.
+                if matches!(error, GitHubError::Unauthorized) {
+                    self.secrets
+                        .delete(&renewal_key(profile_id, login))
+                        .log_err();
+                }
+                self.secrets.get(&key).map_err(keychain_error)
+            }
+        }
+    }
+
+    fn renewal(&self, profile_id: &str, login: &str) -> Result<Option<TokenRenewal>, GitHubError> {
+        let Some(json) = self
+            .secrets
+            .get(&renewal_key(profile_id, login))
+            .map_err(keychain_error)?
+        else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_str(&json).log_err())
+    }
+}
+
 /// What a background task needs to call GitHub as a profile.
 #[derive(Clone)]
 pub struct Credentials {
     profile_id: String,
-    login: String,
-    secrets: Arc<dyn SecretStore>,
-    endpoints: Endpoints,
+    account: GitHubAccount,
+    tokens: GitHubTokens,
 }
 
 impl Credentials {
     pub fn for_profile(profile: &Profile, cx: &App) -> Option<Credentials> {
-        let account = profile.github.as_ref()?;
-        let services = AppServices::global(cx);
         Some(Credentials {
             profile_id: profile.id.clone(),
-            login: account.login.clone(),
-            secrets: services.secrets.clone(),
-            endpoints: services.github.endpoints.clone(),
+            account: profile.github.clone()?,
+            tokens: GitHubTokens::for_app(cx),
         })
     }
 
@@ -133,24 +351,31 @@ impl Credentials {
     }
 
     pub fn login(&self) -> &str {
-        &self.login
+        &self.account.login
     }
 
-    /// Reads the keychain the first time (the secret store caches it); run it
-    /// off the UI thread.
+    /// Reads the keychain or runs `gh`, and may renew the token; run it off
+    /// the UI thread.
     pub fn client(&self) -> Result<GitHubClient, GitHubError> {
-        let key = SecretKey {
-            profile_id: self.profile_id.clone(),
-            host: HOST.to_string(),
-            username: self.login.clone(),
-        };
         let token = self
-            .secrets
-            .get(&key)
-            .map_err(keychain_error)?
+            .tokens
+            .token(&self.profile_id, &self.account)?
             .ok_or(GitHubError::Unauthorized)?;
-        Ok(GitHubClient::new(self.endpoints.clone(), token))
+        Ok(GitHubClient::new(self.tokens.endpoints.clone(), token))
     }
+}
+
+/// The GitHub login whose token git sends to `remote_url`: an HTTPS remote on
+/// github.com of a profile signed in to GitHub. Git failing to authenticate
+/// there means GitHub rejected that sign-in.
+pub fn signed_in_login(profile: &Profile, remote_url: &str) -> Option<String> {
+    let account = profile.github.as_ref()?;
+    let authority = remote_url.strip_prefix("https://")?.split('/').next()?;
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    host.eq_ignore_ascii_case(HOST)
+        .then(|| account.login.clone())
 }
 
 fn download_avatar(directory: &Path, login: &str, url: &str) -> Result<PathBuf, GitHubError> {
@@ -224,11 +449,37 @@ pub fn profile_avatar(profile: &Profile, size: Pixels, cx: &App) -> AnyElement {
     }
 }
 
-/// Verifies `token`, stores it in the keychain and attaches the account to
-/// the profile, which also makes HTTPS pushes to github.com use it.
+/// How a sign-in got its token.
+pub enum SignInToken {
+    /// From GitHub's device flow; it may expire and come with a refresh token.
+    Device(TokenGrant),
+    /// A token the user pasted.
+    Pasted(String),
+    /// The GitHub CLI's token. The account keeps reading it from `gh`.
+    GithubCli(String),
+}
+
+impl SignInToken {
+    fn access_token(&self) -> &str {
+        match self {
+            SignInToken::Device(grant) => &grant.access_token,
+            SignInToken::Pasted(token) | SignInToken::GithubCli(token) => token,
+        }
+    }
+
+    fn source(&self) -> TokenSource {
+        match self {
+            SignInToken::GithubCli(_) => TokenSource::GithubCli,
+            SignInToken::Device(_) | SignInToken::Pasted(_) => TokenSource::Keychain,
+        }
+    }
+}
+
+/// Verifies the token, stores it and attaches the account to the profile,
+/// which also makes HTTPS fetches and pushes to github.com use it.
 pub fn finish_sign_in(
     profile_id: String,
-    token: String,
+    token: SignInToken,
     cx: &mut App,
 ) -> Task<Result<String, SharedString>> {
     let services = AppServices::global(cx);
@@ -236,17 +487,20 @@ pub fn finish_sign_in(
     let secrets = services.secrets.clone();
     let directory = services.github.avatar_directory.clone();
     let key_profile = profile_id.clone();
+    let token_source = token.source();
     let task = cx.background_spawn(async move {
-        let client = GitHubClient::new(endpoints, token.clone());
+        let client = GitHubClient::new(endpoints, token.access_token().to_string());
         let user = client.current_user()?;
         let email = client.primary_email().log_err().flatten();
         let avatar = download_avatar(&directory, &user.login, &user.avatar_url).log_err();
-        let key = SecretKey {
-            profile_id: key_profile.clone(),
-            host: HOST.to_string(),
-            username: user.login.clone(),
-        };
-        secrets.set(&key, &token).map_err(keychain_error)?;
+        let key = token_key(&key_profile, &user.login);
+        match &token {
+            SignInToken::Device(grant) => store_grant(&*secrets, &key_profile, &user.login, grant),
+            SignInToken::Pasted(token) => store_https_token(&*secrets, &key, token),
+            // A stored copy would only go stale: `gh` replaces its tokens.
+            SignInToken::GithubCli(_) => delete_https_token(&*secrets, &key),
+        }
+        .map_err(keychain_error)?;
         Ok::<_, GitHubError>((user, email, avatar))
     });
     cx.spawn(async move |cx| {
@@ -255,12 +509,12 @@ pub fn finish_sign_in(
             .map_err(|error| SharedString::from(error.to_string()))?;
         let login = user.login.clone();
         cx.update(|cx| {
+            let services = cx.global_mut::<AppServices>();
             if let Some(path) = avatar {
-                cx.global_mut::<AppServices>()
-                    .github
-                    .avatars
-                    .insert(login.clone(), path);
+                services.github.avatars.insert(login.clone(), path);
             }
+            // The same account signing in again still needs a fresh start.
+            services.github.sign_ins += 1;
             AppServices::update_profiles(cx, |profiles, _| {
                 let Some(profile) = profiles.find_mut(&profile_id) else {
                     return;
@@ -295,6 +549,7 @@ pub fn finish_sign_in(
                     user_id: user.id,
                     name: user.name.clone(),
                     avatar_url: user.avatar_url.clone(),
+                    token_source,
                 });
             });
         });
@@ -313,13 +568,9 @@ pub fn sign_out(profile_id: &str, cx: &mut App) {
         return;
     };
     let secrets = services.secrets.clone();
-    let key = SecretKey {
-        profile_id: profile_id.to_string(),
-        host: HOST.to_string(),
-        username: account.login.clone(),
-    };
+    let key = token_key(profile_id, &account.login);
     cx.background_spawn(async move {
-        secrets.delete(&key).log_err();
+        delete_https_token(&*secrets, &key).log_err();
     })
     .detach();
     AppServices::update_profiles(cx, |profiles, _| {
@@ -349,31 +600,15 @@ fn report_sign_in(result: Result<String, SharedString>, window: &mut Window, cx:
 
 /// Signs in with the account the GitHub CLI (`gh`) is logged in to.
 pub fn sign_in_with_github_cli(profile_id: String, window: &mut Window, cx: &mut App) {
-    // Prefer the login-shell PATH git was found with; apps started from
-    // Finder inherit a minimal PATH.
-    let path_env = AppServices::global(cx)
-        .git
-        .as_ref()
-        .and_then(|git| git.path_env().map(|path| path.to_os_string()))
-        .or_else(|| std::env::var_os("PATH"));
-    let token = cx.background_spawn(async move {
-        let current = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-        let gh = which::which_in("gh", path_env, current)
-            .map_err(|_| "The GitHub CLI (gh) isn't installed.".to_string())?;
-        let output = std::process::Command::new(gh)
-            .args(["auth", "token", "--hostname", HOST])
-            .output()
-            .map_err(|error| format!("Couldn't run gh: {error}"))?;
-        let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !output.status.success() || token.is_empty() {
-            return Err("The GitHub CLI isn't signed in. Run `gh auth login` first.".to_string());
-        }
-        Ok(token)
-    });
+    let path_env = tool_path_env(cx);
+    let token = cx.background_spawn(async move { github_cli_token(path_env, None) });
     let window_handle = window.window_handle();
     cx.spawn(async move |cx| {
         let result = match token.await {
-            Ok(token) => match cx.update(|cx| finish_sign_in(profile_id, token, cx)).await {
+            Ok(token) => match cx
+                .update(|cx| finish_sign_in(profile_id, SignInToken::GithubCli(token), cx))
+                .await
+            {
                 Ok(login) => Ok(login),
                 Err(error) => Err(error),
             },
@@ -475,7 +710,9 @@ impl DeviceSignIn {
             }) else {
                 return;
             };
-            let Ok(finish) = cx.update(|_, cx| finish_sign_in(profile_id, token, cx)) else {
+            let Ok(finish) =
+                cx.update(|_, cx| finish_sign_in(profile_id, SignInToken::Device(token), cx))
+            else {
                 return;
             };
             match finish.await {
@@ -651,7 +888,7 @@ pub fn open_token_sign_in(profile_id: String, window: &mut Window, cx: &mut App)
                     *busy = true;
                     cx.notify();
                 });
-                let task = finish_sign_in(profile_id.clone(), value, cx);
+                let task = finish_sign_in(profile_id.clone(), SignInToken::Pasted(value), cx);
                 let error = ok_error.clone();
                 let verifying = ok_verifying.clone();
                 let window_handle = window.window_handle();
@@ -731,7 +968,11 @@ pub struct GitHubRepository {
     repository: Entity<Repository>,
     remote: Option<GitHubRemote>,
     remotes_key: Option<Vec<(String, String)>>,
-    account_key: Option<(String, String)>,
+    /// The active profile, its GitHub login and the sign-in count.
+    account_key: Option<(String, String, u64)>,
+    /// GitHub answered the last refresh with 401: the sign-in expired or was
+    /// revoked.
+    sign_in_rejected: bool,
     refs_fingerprint: u64,
     pulls: Vec<PullRequest>,
     issues: Vec<Issue>,
@@ -787,6 +1028,7 @@ impl GitHubRepository {
             remote: None,
             remotes_key: None,
             account_key: None,
+            sign_in_rejected: false,
             refs_fingerprint: 0,
             pulls: Vec::new(),
             issues: Vec::new(),
@@ -819,7 +1061,12 @@ impl GitHubRepository {
     }
 
     pub fn is_signed_in(&self) -> bool {
-        self.account_key.is_some()
+        self.account_key.is_some() && !self.sign_in_rejected
+    }
+
+    /// Signed in, but GitHub no longer accepts that sign-in.
+    pub fn sign_in_rejected(&self) -> bool {
+        self.sign_in_rejected
     }
 
     pub fn pulls(&self) -> &[PullRequest] {
@@ -985,8 +1232,14 @@ impl GitHubRepository {
     }
 
     fn sync(&mut self, cx: &mut Context<Self>) {
-        let account_key = Credentials::active(cx)
-            .map(|credentials| (credentials.profile_id.clone(), credentials.login.clone()));
+        let sign_ins = AppServices::global(cx).github.sign_ins;
+        let account_key = Credentials::active(cx).map(|credentials| {
+            (
+                credentials.profile_id.clone(),
+                credentials.login().to_string(),
+                sign_ins,
+            )
+        });
         let repository = self.repository.read(cx);
         let snapshot = repository.snapshot().cloned();
         let selection = repository.selection();
@@ -1020,6 +1273,7 @@ impl GitHubRepository {
             self.log = None;
             self.loaded = false;
             self.error = None;
+            self.sign_in_rejected = false;
             self.changed(cx);
         }
         if self.remotes_key.as_ref() != Some(&remotes) {
@@ -1131,6 +1385,7 @@ impl GitHubRepository {
                         }
                         this.loaded = true;
                         this.error = None;
+                        this.sign_in_rejected = false;
                         this.refresh_selected_jobs(cx);
                         if let Some(Selection::PullRequest(number)) =
                             this.repository.read(cx).selection()
@@ -1139,6 +1394,7 @@ impl GitHubRepository {
                         }
                     }
                     Err(error) => {
+                        this.sign_in_rejected = matches!(error, GitHubError::Unauthorized);
                         this.error = Some(error.to_string().into());
                     }
                 }
@@ -1525,7 +1781,151 @@ pub fn duration_between(start: Option<&str>, end: Option<&str>) -> Option<Shared
 
 #[cfg(test)]
 mod tests {
-    use super::duration_between;
+    use std::sync::Arc;
+
+    use ryft_config::{GitHubAccount, MemorySecretStore, SecretStore, TokenSource};
+    use ryft_github::{
+        TokenGrant,
+        test_support::{MockServer, reply},
+    };
+
+    use super::{
+        GitHubTokens, duration_between, renewal_key, signed_in_login, store_grant,
+        store_https_token, token_key,
+    };
+
+    fn octo() -> GitHubAccount {
+        GitHubAccount {
+            login: "octo".into(),
+            user_id: 1,
+            name: None,
+            avatar_url: String::new(),
+            token_source: TokenSource::Keychain,
+        }
+    }
+
+    fn grant(token: &str, refresh: &str, expires_in: u64) -> TokenGrant {
+        TokenGrant {
+            access_token: token.into(),
+            expires_in: Some(expires_in),
+            refresh_token: Some(refresh.into()),
+        }
+    }
+
+    #[test]
+    fn expiring_tokens_are_renewed_before_they_run_out() {
+        let server = MockServer::start(|request, _| {
+            if request.body.contains("refresh_token=ghr_first") {
+                reply(
+                    200,
+                    r#"{"access_token":"gho_second","expires_in":28800,"refresh_token":"ghr_second","refresh_token_expires_in":15897600}"#,
+                )
+            } else {
+                reply(200, r#"{"error":"bad_refresh_token"}"#)
+            }
+        })
+        .unwrap();
+        let secrets = Arc::new(MemorySecretStore::default());
+        let tokens = GitHubTokens::new(secrets.clone(), server.endpoints(), None);
+
+        // Five minutes left is inside the renewal margin.
+        store_grant(
+            &*secrets,
+            "work",
+            "octo",
+            &grant("gho_first", "ghr_first", 300),
+        )
+        .unwrap();
+        assert_eq!(
+            tokens.token("work", &octo()).unwrap().as_deref(),
+            Some("gho_second")
+        );
+        assert_eq!(
+            secrets.get(&token_key("work", "octo")).unwrap().as_deref(),
+            Some("gho_second")
+        );
+        // The renewed token lasts eight hours, so the next call doesn't renew.
+        assert_eq!(
+            tokens.token("work", &octo()).unwrap().as_deref(),
+            Some("gho_second")
+        );
+        assert_eq!(server.requests().len(), 1);
+
+        // A rejected refresh token is dropped, and the old token still answers
+        // so the rejection shows where it is used.
+        store_grant(
+            &*secrets,
+            "work",
+            "octo",
+            &grant("gho_old", "ghr_revoked", 60),
+        )
+        .unwrap();
+        assert_eq!(
+            tokens.token("work", &octo()).unwrap().as_deref(),
+            Some("gho_old")
+        );
+        assert_eq!(secrets.get(&renewal_key("work", "octo")).unwrap(), None);
+        assert_eq!(
+            tokens.token("work", &octo()).unwrap().as_deref(),
+            Some("gho_old")
+        );
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[test]
+    fn a_pasted_token_replaces_the_renewal() {
+        let secrets = MemorySecretStore::default();
+        store_grant(
+            &secrets,
+            "work",
+            "octo",
+            &grant("gho_device", "ghr_device", 28800),
+        )
+        .unwrap();
+        assert!(secrets.get(&renewal_key("work", "octo")).unwrap().is_some());
+        store_https_token(&secrets, &token_key("work", "octo"), "ghp_pasted").unwrap();
+        assert_eq!(secrets.get(&renewal_key("work", "octo")).unwrap(), None);
+
+        let lasting = TokenGrant {
+            access_token: "gho_lasting".into(),
+            expires_in: None,
+            refresh_token: None,
+        };
+        store_grant(&secrets, "work", "octo", &lasting).unwrap();
+        assert_eq!(secrets.get(&renewal_key("work", "octo")).unwrap(), None);
+    }
+
+    #[test]
+    fn only_https_github_remotes_use_the_sign_in() {
+        let profile = ryft_config::Profile {
+            github: Some(octo()),
+            ..ryft_config::Profile::default()
+        };
+        for url in [
+            "https://github.com/acme/widgets.git",
+            "https://octo@github.com/acme/widgets",
+        ] {
+            assert_eq!(
+                signed_in_login(&profile, url).as_deref(),
+                Some("octo"),
+                "{url}"
+            );
+        }
+        for url in [
+            "git@github.com:acme/widgets.git",
+            "https://gitlab.com/acme/widgets.git",
+            "https://github.com.evil.example/acme/widgets",
+        ] {
+            assert_eq!(signed_in_login(&profile, url), None, "{url}");
+        }
+        assert_eq!(
+            signed_in_login(
+                &ryft_config::Profile::default(),
+                "https://github.com/acme/widgets"
+            ),
+            None
+        );
+    }
 
     #[test]
     fn durations_are_compact() {

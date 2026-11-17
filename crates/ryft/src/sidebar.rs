@@ -370,24 +370,31 @@ fn build_tree(
                 issue_count,
                 &mut items,
             );
-        } else if matches("Sign in to GitHub") {
-            let id = SharedString::from("github:sign-in");
-            leaves.insert(
-                id.clone(),
-                Leaf {
-                    kind: LeafKind::GitHubSignIn,
-                    name: "Sign in to GitHub".into(),
-                    label: "Sign in to GitHub".into(),
-                    oid: Oid::ZERO_SHA1,
-                },
-            );
-            section(
-                SECTION_GITHUB,
-                "GITHUB",
-                vec![TreeItem::new(id, "Sign in to GitHub")],
-                1,
-                &mut items,
-            );
+        } else {
+            let label = if github.sign_in_rejected() {
+                "Sign in to GitHub again"
+            } else {
+                "Sign in to GitHub"
+            };
+            if matches(label) {
+                let id = SharedString::from("github:sign-in");
+                leaves.insert(
+                    id.clone(),
+                    Leaf {
+                        kind: LeafKind::GitHubSignIn,
+                        name: label.into(),
+                        label: label.into(),
+                        oid: Oid::ZERO_SHA1,
+                    },
+                );
+                section(
+                    SECTION_GITHUB,
+                    "GITHUB",
+                    vec![TreeItem::new(id, label)],
+                    1,
+                    &mut items,
+                );
+            }
         }
     }
     let mut tags = FolderNode::default();

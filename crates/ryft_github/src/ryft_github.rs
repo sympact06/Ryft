@@ -618,22 +618,55 @@ pub struct DeviceCode {
     pub interval: u64,
 }
 
+/// A user access token from the device flow or a refresh. Expiring tokens,
+/// the default for new OAuth apps, last eight hours and come with a refresh
+/// token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenGrant {
+    pub access_token: String,
+    /// Seconds until the access token expires; `None` when it doesn't.
+    pub expires_in: Option<u64>,
+    pub refresh_token: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DevicePoll {
     Pending,
     /// GitHub asks for a longer interval between polls.
     SlowDown(u64),
-    Authorized(String),
+    Authorized(TokenGrant),
     Expired,
     Denied,
 }
 
 #[derive(Deserialize)]
-struct DeviceTokenResponse {
+struct TokenResponse {
     access_token: Option<String>,
+    expires_in: Option<u64>,
+    refresh_token: Option<String>,
     error: Option<String>,
     error_description: Option<String>,
     interval: Option<u64>,
+}
+
+impl TokenResponse {
+    fn grant(&mut self) -> Option<TokenGrant> {
+        Some(TokenGrant {
+            access_token: self.access_token.take()?,
+            expires_in: self.expires_in,
+            refresh_token: self.refresh_token.take(),
+        })
+    }
+
+    fn error(self, fallback: &str) -> GitHubError {
+        GitHubError::Api {
+            status: 400,
+            message: self
+                .error_description
+                .or(self.error)
+                .unwrap_or_else(|| fallback.to_string()),
+        }
+    }
 }
 
 /// Starts GitHub's device flow: the user enters `user_code` at
@@ -663,22 +696,42 @@ pub fn poll_device_code(
             ("device_code", device_code),
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
         ])?;
-    let token: DeviceTokenResponse = read_json(check(response)?)?;
-    if let Some(access_token) = token.access_token {
-        return Ok(DevicePoll::Authorized(access_token));
+    let mut token: TokenResponse = read_json(check(response)?)?;
+    if let Some(grant) = token.grant() {
+        return Ok(DevicePoll::Authorized(grant));
     }
     match token.error.as_deref() {
         Some("authorization_pending") => Ok(DevicePoll::Pending),
         Some("slow_down") => Ok(DevicePoll::SlowDown(token.interval.unwrap_or(10))),
         Some("expired_token") => Ok(DevicePoll::Expired),
         Some("access_denied") => Ok(DevicePoll::Denied),
-        other => Err(GitHubError::Api {
-            status: 400,
-            message: token
-                .error_description
-                .or_else(|| other.map(str::to_string))
-                .unwrap_or_else(|| "GitHub didn't return a token".to_string()),
-        }),
+        _ => Err(token.error("GitHub didn't return a token")),
+    }
+}
+
+/// Trades a refresh token for a new token pair. GitHub rotates both, so the
+/// old access and refresh tokens stop working. Tokens from the device flow
+/// refresh without the client secret.
+pub fn refresh_access_token(
+    endpoints: &Endpoints,
+    client_id: &str,
+    refresh_token: &str,
+) -> Result<TokenGrant, GitHubError> {
+    let response = agent()
+        .post(format!("{}/login/oauth/access_token", endpoints.web))
+        .header("Accept", "application/json")
+        .send_form([
+            ("client_id", client_id),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+        ])?;
+    let mut token: TokenResponse = read_json(check(response)?)?;
+    if let Some(grant) = token.grant() {
+        return Ok(grant);
+    }
+    match token.error.as_deref() {
+        Some("bad_refresh_token") => Err(GitHubError::Unauthorized),
+        _ => Err(token.error("GitHub didn't return a new token")),
     }
 }
 
