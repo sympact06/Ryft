@@ -443,7 +443,15 @@ pub fn parse_remote_url(url: &str) -> Option<(String, RepoSlug)> {
 
 /// The real host behind an SSH alias, from `ssh -G <alias>`.
 pub fn resolve_ssh_host(alias: &str) -> Option<String> {
-    let output = Command::new("ssh").args(["-G", alias]).output().ok()?;
+    let mut command = Command::new("ssh");
+    command.args(["-G", alias]);
+    // Without a hidden console, ssh flashes a console window on Windows.
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
+    }
+    let output = command.output().ok()?;
     if !output.status.success() {
         return None;
     }

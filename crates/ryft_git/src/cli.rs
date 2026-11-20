@@ -140,6 +140,14 @@ impl GitCli {
         for (key, value) in &context.env {
             command.env(key, value);
         }
+        // On Windows Ryft is a GUI app without a console, so every git would
+        // flash a console window of its own. A hidden console instead, which
+        // hooks, ssh and credential helpers inherit from git.
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
+        }
         command
     }
 

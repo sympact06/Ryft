@@ -216,6 +216,12 @@ fn github_cli_token(path_env: Option<OsString>, login: Option<&str>) -> Result<S
     if let Some(login) = login {
         command.args(["--user", login]);
     }
+    // Without a hidden console, gh flashes a console window on Windows.
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
+    }
     let output = command
         .output()
         .map_err(|error| format!("Couldn't run gh: {error}"))?;
