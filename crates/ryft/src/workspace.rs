@@ -1193,6 +1193,17 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Closes the repository and shows the welcome screen with the recent
+    /// repositories.
+    fn show_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project.take().is_none() {
+            return;
+        }
+        window.set_window_title("Ryft");
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let title: SharedString = self
             .repository()
@@ -1206,6 +1217,16 @@ impl Workspace {
             || self
                 .repository()
                 .is_some_and(|repository| repository.read(cx).operation().is_some());
+        // Closing the repository would drop a running operation's task, so
+        // the mark only leads home while nothing runs.
+        let home_button = Button::new("title-home")
+            .ghost()
+            .small()
+            .compact()
+            .child(brand::title_mark(title_key, busy, px(20.)))
+            .disabled(busy || self.project.is_none())
+            .tooltip("Home")
+            .on_click(cx.listener(|this, _, window, cx| this.show_home(window, cx)));
         let repository_switcher = self
             .render_repository_switcher(title, cx)
             .into_any_element();
@@ -1230,7 +1251,7 @@ impl Workspace {
                     .flex_1()
                     .min_w_0()
                     .gap_2()
-                    .child(brand::title_mark(title_key, busy, px(20.)))
+                    .child(home_button)
                     .child(repository_switcher)
                     .when_some(branch_button, |this, button| this.child(button)),
             )
@@ -1241,7 +1262,17 @@ impl Workspace {
                     .justify_end()
                     .gap_3()
                     .children(network_buttons)
-                    .child(self.render_profile_switcher(cx)),
+                    .child(self.render_profile_switcher(cx))
+                    .child(
+                        Button::new("title-settings")
+                            .ghost()
+                            .small()
+                            .icon(gpui_kit::assets::IconName::Settings)
+                            .tooltip_with_action("Settings", &OpenSettings, None)
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(OpenSettings), cx)
+                            }),
+                    ),
             )
     }
 

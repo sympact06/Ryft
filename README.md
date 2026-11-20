@@ -24,9 +24,9 @@ Ryft is a native Git desktop client written in Rust with [GPUI](https://github.c
 - **Profiles**: several identities (name and email, SSH key, commit signing, HTTPS accounts with tokens in the system keychain, clone folder, recent repositories). Switch from the title bar or the command palette; a banner offers to write the profile into a repository's `.git/config` when it would commit as someone else outside Ryft.
 - **Credential prompts** inside the app for HTTPS passwords and tokens, SSH key passphrases and unknown host keys.
 - **GitHub**: sign in with a one-time code in the browser (or reuse the GitHub CLI login, or paste a token); your avatar shows in the profile switcher. Pull requests (open, check out, create from a branch, merge or close, merge state and reviews), issues (create a branch from one), Actions runs with jobs, steps and logs (re-run all or failed jobs, cancel, a notification when your branch's run finishes), a CI status icon on every commit in the graph, and your repositories in the Clone dialog.
-- **Repository switcher** in the title bar and ⌘P for recent repositories.
+- **Repository switcher** in the title bar and ⌘P for recent repositories. Clicking the Ryft mark beside it closes the repository and returns to the welcome screen with your recent repositories.
 - **Setup assistant**: a first-run walkthrough of Git, your identity, GitHub, SSH keys and commit signing, theme and text size, fetch and pull defaults, and your first repository. Run it again from Ryft → Set Up Ryft….
-- Command palette (⌘K), keyboard shortcuts overview (⌘/), a Settings window (⌘,) with General, Appearance, Git, Profiles and Shortcuts pages, light, dark and system themes, and an About window. The main window reopens where you left it.
+- Command palette (⌘K), keyboard shortcuts overview (⌘/), a Settings window (⌘, or the gear at the right of the title bar) with General, Appearance, Git, Profiles and Shortcuts pages, light, dark and system themes, and an About window. The main window reopens where you left it.
 
 | | | |
 | --- | --- | --- |
