@@ -52,6 +52,7 @@ Settings and About are single-instance windows. Shared building blocks (icon til
 - When GitHub rejects the sign-in (git authentication failing on an HTTPS github.com remote, or a 401 from the API), Ryft says so and offers to sign in again, instead of pointing at SSH keys.
 - The repository's GitHub remote is the current branch's upstream remote, then `origin`, then any other github.com remote. SSH host aliases are resolved with `ssh -G`.
 - The CI status of the commits in the graph comes from one workflow-runs request per refresh (the latest run per workflow and head commit), not one request per commit. A repository refreshes when it opens, when refs change, on Refresh, every 10 seconds while a run is in progress and every 60 seconds otherwise.
+- The Clone dialog's repository list (`RepositoryList` in `github.rs`, one per GitHub login) is saved in `cache/repositories/<login>.json` and loaded at launch, so the dialog lists repositories at once. It is fetched again when older than 10 minutes, or on the dialog's Refresh button; a failed fetch keeps the saved list and shows the error. GitHub takes about a second per page of `/user/repos`, so `repositories()` requests 50 per page and fetches the pages after the first at the same time, up to the `rel="last"` page.
 
 ## Updates
 

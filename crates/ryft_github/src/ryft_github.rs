@@ -2,7 +2,16 @@
 pub mod test_support;
 
 use std::{
-    collections::HashMap, fmt, fs, io::Write as _, path::Path, process::Command, time::Duration,
+    collections::HashMap,
+    fmt, fs,
+    io::Write as _,
+    path::Path,
+    process::Command,
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -13,6 +22,12 @@ use ureq::{Agent, Body, http::Response};
 pub const SIGN_IN_SCOPES: &str = "repo workflow read:org user:email";
 pub const GITHUB_HOST: &str = "github.com";
 const API_VERSION: &str = "2022-11-28";
+/// Pages `get_pages_concurrently` requests at the same time.
+const PAGE_WORKERS: usize = 8;
+
+/// A page number and its items, as `get_pages_concurrently` collects them.
+type FetchedPage<T> = (usize, Result<Vec<T>, GitHubError>);
+
 const MAX_LOG_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -76,14 +91,14 @@ pub struct User {
     pub avatar_url: String,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Account {
     pub login: String,
     #[serde(default)]
     pub avatar_url: String,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Repository {
     pub full_name: String,
     pub name: String,
@@ -475,11 +490,25 @@ pub fn github_slug(url: &str, resolve_alias: impl Fn(&str) -> Option<String>) ->
 
 /// The `rel="next"` URL of a GitHub `Link` header.
 pub fn next_link(header: &str) -> Option<String> {
+    link(header, "next")
+}
+
+/// The page number of the `rel="last"` URL of a GitHub `Link` header.
+pub fn last_page(header: &str) -> Option<usize> {
+    let url = link(header, "last")?;
+    let (_, query) = url.split_once('?')?;
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("page=")?.parse().ok())
+}
+
+fn link(header: &str, rel: &str) -> Option<String> {
+    let wanted = format!("rel=\"{rel}\"");
     header.split(',').find_map(|part| {
         let (url, params) = part.split_once(';')?;
         params
             .split(';')
-            .any(|param| param.trim() == "rel=\"next\"")
+            .any(|param| param.trim() == wanted)
             .then(|| {
                 url.trim()
                     .trim_start_matches('<')
@@ -845,6 +874,56 @@ impl GitHubClient {
         Ok(items)
     }
 
+    /// Like `get_pages`, but requests the pages after the first at the same
+    /// time, numbered up to `Link: rel="last"`: GitHub takes about a second
+    /// per page of repositories, so following `next` one by one adds up.
+    fn get_pages_concurrently<T: DeserializeOwned + Send>(
+        &self,
+        path: &str,
+        max_pages: usize,
+    ) -> Result<Vec<T>, GitHubError> {
+        let first = self.get(path)?;
+        let last = first
+            .headers()
+            .get("link")
+            .and_then(|value| value.to_str().ok())
+            .and_then(last_page)
+            .unwrap_or(1)
+            .min(max_pages);
+        let mut items: Vec<T> = read_json(first)?;
+        if last < 2 {
+            return Ok(items);
+        }
+        let separator = if path.contains('?') { '&' } else { '?' };
+        let next_page = AtomicUsize::new(2);
+        let pages: Mutex<Vec<FetchedPage<T>>> = Mutex::default();
+        std::thread::scope(|scope| {
+            for _ in 0..PAGE_WORKERS.min(last - 1) {
+                scope.spawn(|| {
+                    loop {
+                        let page = next_page.fetch_add(1, Ordering::Relaxed);
+                        if page > last {
+                            break;
+                        }
+                        let result = self
+                            .get(&format!("{path}{separator}page={page}"))
+                            .and_then(read_json::<Vec<T>>);
+                        pages
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push((page, result));
+                    }
+                });
+            }
+        });
+        let mut pages = pages.into_inner().unwrap_or_else(PoisonError::into_inner);
+        pages.sort_by_key(|(page, _)| *page);
+        for (_, page) in pages {
+            items.extend(page?);
+        }
+        Ok(items)
+    }
+
     pub fn current_user(&self) -> Result<User, GitHubError> {
         read_json(self.get("/user")?)
     }
@@ -865,12 +944,20 @@ impl GitHubClient {
     }
 
     /// Repositories the user owns, collaborates on or reaches through an
-    /// organization, most recently pushed first.
+    /// organization (at most 1000), most recently pushed first.
     pub fn repositories(&self) -> Result<Vec<Repository>, GitHubError> {
-        let mut repositories: Vec<Repository> = self.get_pages(
-            "/user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member",
-            10,
+        let mut repositories: Vec<Repository> = self.get_pages_concurrently(
+            "/user/repos?per_page=50&sort=pushed&affiliation=owner,collaborator,organization_member",
+            20,
         )?;
+        // A push while the pages load can move a repository onto a second
+        // page; keep its newest copy.
+        repositories.sort_by(|a, b| {
+            a.full_name
+                .cmp(&b.full_name)
+                .then_with(|| b.pushed_at.cmp(&a.pushed_at))
+        });
+        repositories.dedup_by(|later, kept| later.full_name == kept.full_name);
         repositories.sort_by(|a, b| b.pushed_at.cmp(&a.pushed_at));
         Ok(repositories)
     }
@@ -1091,13 +1178,15 @@ mod tests {
     }
 
     #[test]
-    fn link_headers_yield_the_next_page() {
-        let header = r#"<https://api.github.com/user/repos?page=2>; rel="next", <https://api.github.com/user/repos?page=5>; rel="last""#;
+    fn link_headers_yield_the_next_and_last_page() {
+        let header = r#"<https://api.github.com/user/repos?page=2>; rel="next", <https://api.github.com/user/repos?per_page=50&page=5>; rel="last""#;
         assert_eq!(
             next_link(header).as_deref(),
             Some("https://api.github.com/user/repos?page=2")
         );
+        assert_eq!(last_page(header), Some(5));
         assert_eq!(next_link(r#"<https://x/?page=1>; rel="prev""#), None);
+        assert_eq!(last_page(r#"<https://x/?page=1>; rel="prev""#), None);
     }
 
     #[test]

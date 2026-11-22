@@ -21,21 +21,33 @@ fn slug() -> RepoSlug {
 }
 
 #[test]
-fn repositories_follow_pagination_with_the_token() {
+fn repositories_fetch_every_page_with_the_token() {
     let server = MockServer::start(|request, base| {
-        if request.path.contains("page=2") {
+        if request.path.ends_with("&page=2") {
             reply(
                 200,
                 &format!("[{}]", repository_json("newer", "2026-11-02T00:00:00Z")),
+            )
+        } else if request.path.ends_with("&page=3") {
+            // "pushed" moved to page 1 while the pages loaded; this copy is stale.
+            reply(
+                200,
+                &format!(
+                    "[{},{}]",
+                    repository_json("older", "2026-01-01T00:00:00Z"),
+                    repository_json("pushed", "2026-03-01T00:00:00Z")
+                ),
             )
         } else {
             Reply {
                 status: 200,
                 headers: vec![(
                     "Link".into(),
-                    format!(r#"<{base}/user/repos?page=2>; rel="next""#),
+                    format!(
+                        r#"<{base}/user/repos?per_page=50&page=2>; rel="next", <{base}/user/repos?per_page=50&page=3>; rel="last""#
+                    ),
                 )],
-                body: format!("[{}]", repository_json("older", "2026-01-01T00:00:00Z")),
+                body: format!("[{}]", repository_json("pushed", "2026-11-04T00:00:00Z")),
             }
         }
     })
@@ -43,10 +55,19 @@ fn repositories_follow_pagination_with_the_token() {
     let client = GitHubClient::new(server.endpoints(), "secret-token".into());
     let repositories = client.repositories().unwrap();
     let names: Vec<_> = repositories.iter().map(|repo| repo.name.as_str()).collect();
-    assert_eq!(names, vec!["newer", "older"]);
+    assert_eq!(names, vec!["pushed", "newer", "older"]);
+    assert_eq!(
+        repositories[0].pushed_at.as_deref(),
+        Some("2026-11-04T00:00:00Z")
+    );
     let requests = server.requests();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
     for request in &requests {
+        assert!(
+            request
+                .path
+                .starts_with("/user/repos?per_page=50&sort=pushed")
+        );
         assert_eq!(request.headers["authorization"], "Bearer secret-token");
         assert_eq!(request.headers["accept"], "application/vnd.github+json");
         assert!(request.headers["user-agent"].starts_with("Ryft/"));

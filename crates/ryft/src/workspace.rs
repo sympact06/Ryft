@@ -286,6 +286,7 @@ pub fn run_app(path: Option<PathBuf>) {
             detect_git(cx);
             crate::updater::init(cx);
             crate::account::init(cx);
+            crate::github::preload_repositories(cx);
             open_main_window(path, startup_warnings, cx).log_err();
             cx.activate(true);
         });

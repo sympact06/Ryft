@@ -11,7 +11,7 @@ use gpui_kit::component::{
     dialog::{DialogAction, DialogClose, DialogFooter},
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
-    list::{List, ListDelegate, ListItem, ListState},
+    list::{ListDelegate, ListItem, ListState},
     popover::PopoverState,
     select::{Select, SelectState},
     v_flex,
@@ -27,8 +27,7 @@ use ryft_git::{
 use crate::{
     ResultExt as _,
     git_helpers::{PromptKind, PromptReply, PromptRequest},
-    github::{self, RepositoryPicker},
-    keyed_id,
+    github, keyed_id,
     repository::Repository,
     workspace::{AppServices, Workspace},
 };
@@ -1095,40 +1094,20 @@ pub fn open_clone(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mu
             }
         })
         .detach();
-    let github_login = AppServices::global(cx)
-        .active_profile()
-        .github
-        .as_ref()
-        .map(|account| account.login.clone());
-    let picker = github::load_repositories(cx).map(|task| {
-        let pick_url = url.clone();
-        let pick_name = name.clone();
-        let pick_edited = name_edited.clone();
-        let picker = cx.new(|cx| {
-            ListState::new(
-                RepositoryPicker::new(move |repository, window, cx| {
-                    let clone_url = repository.clone_url.clone();
-                    let folder = repository.name.clone();
-                    pick_url.update(cx, |input, cx| input.set_value(clone_url, window, cx));
-                    pick_name.update(cx, |input, cx| input.set_value(folder, window, cx));
-                    pick_edited.set(false);
-                }),
-                window,
-                cx,
-            )
-            .searchable(true)
-        });
-        let loaded = picker.clone();
-        cx.spawn(async move |cx| {
-            let result = task.await;
-            loaded.update(cx, |picker, cx| {
-                picker.delegate_mut().set_repositories(result);
-                cx.notify();
-            });
-        })
-        .detach();
-        picker
-    });
+    let pick_url = url.clone();
+    let pick_name = name.clone();
+    let pick_edited = name_edited.clone();
+    let repositories = github::repository_section(
+        move |repository, window, cx| {
+            let clone_url = repository.clone_url.clone();
+            let folder = repository.name.clone();
+            pick_url.update(cx, |input, cx| input.set_value(clone_url, window, cx));
+            pick_name.update(cx, |input, cx| input.set_value(folder, window, cx));
+            pick_edited.set(false);
+        },
+        window,
+        cx,
+    );
     let focused = Rc::new(Cell::new(false));
     window.open_dialog(cx, move |dialog, window, cx| {
         focus_once(&focused, &url, window, cx);
@@ -1144,29 +1123,8 @@ pub fn open_clone(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mu
             .child(
                 v_flex()
                     .gap_3()
-                    .when_some(picker.clone(), |this, picker| {
-                        let error = picker.read(cx).delegate().error().cloned();
-                        this.child(
-                            v_flex()
-                                .gap_1()
-                                .child(div().text_xs().child(format!(
-                                    "Your GitHub repositories (@{})",
-                                    github_login.as_deref().unwrap_or_default()
-                                )))
-                                .child(
-                                    div()
-                                        .h(px(220.))
-                                        .border_1()
-                                        .border_color(cx.theme().border)
-                                        .rounded(cx.theme().radius)
-                                        .child(List::new(&picker).size_full()),
-                                )
-                                .when_some(error, |this, error| {
-                                    this.child(
-                                        div().text_xs().text_color(cx.theme().danger).child(error),
-                                    )
-                                }),
-                        )
+                    .when_some(repositories.clone(), |this, repositories| {
+                        this.child(repositories)
                     })
                     .child(
                         v_flex()

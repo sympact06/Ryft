@@ -1,4 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, TestAppContext,
@@ -519,4 +525,119 @@ async fn device_flow_signs_the_profile_in(cx: &mut TestAppContext) {
     assert!(polls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     cx.wait_for(handle, TIMEOUT, |window, cx| !window.has_active_dialog(cx))
         .await;
+}
+
+fn repository_list_requests(server: &MockServer) -> usize {
+    server
+        .requests()
+        .iter()
+        .filter(|request| request.path.starts_with("/user/repos"))
+        .count()
+}
+
+fn shows_repository(
+    handle: AnyWindowHandle,
+    full_name: &'static str,
+    cx: &mut TestAppContext,
+) -> bool {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window
+            .try_find(keyed_id("github-repository", full_name))
+            .is_some()
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+async fn clone_dialog_keeps_repositories_and_refreshes_on_request(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let config_dir = tempfile::tempdir().unwrap();
+    cx.update(|cx| init_test_app(config_dir.path(), cx));
+    // 0: one repository, 1: a second one was created, 2: GitHub fails.
+    let stage = Arc::new(AtomicUsize::new(0));
+    let route_stage = stage.clone();
+    let server = MockServer::start(move |request, _| {
+        if !request.path.starts_with("/user/repos") {
+            return reply(404, r#"{"message":"Not Found"}"#);
+        }
+        match route_stage.load(Ordering::SeqCst) {
+            0 => reply(200, &format!("[{REPOSITORY_JSON}]")),
+            1 => reply(
+                200,
+                &format!(
+                    "[{},{REPOSITORY_JSON}]",
+                    REPOSITORY_JSON.replace("widgets", "gadgets")
+                ),
+            ),
+            _ => reply(500, r#"{"message":"Server Error"}"#),
+        }
+    })
+    .unwrap();
+    cx.update(|cx| sign_in_as_octo(&server, cx));
+    let repo = TestRepo::new().unwrap();
+    repo.write("a.txt", "one\n").unwrap();
+    repo.commit_all("Initial").unwrap();
+    let (handle, workspace) = open_workspace(&repo, cx);
+    let open_clone = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            crate::dialogs::open_clone(workspace.downgrade(), window, cx)
+        })
+        .unwrap();
+    };
+
+    open_clone(cx);
+    cx.wait_for(handle, TIMEOUT, |window, _| {
+        window
+            .try_find(keyed_id("github-repository", "acme/widgets"))
+            .is_some()
+    })
+    .await;
+    assert_eq!(repository_list_requests(&server), 1);
+
+    // Opening the dialog again lists them without asking GitHub.
+    cx.update_window(handle, |_, window, cx| window.close_dialog(cx))
+        .unwrap();
+    cx.wait_for(handle, TIMEOUT, |window, _| {
+        window
+            .try_find(keyed_id("github-repository", "acme/widgets"))
+            .is_none()
+    })
+    .await;
+    open_clone(cx);
+    assert!(shows_repository(handle, "acme/widgets", cx));
+    assert_eq!(repository_list_requests(&server), 1);
+
+    stage.store(1, Ordering::SeqCst);
+    click_when_present(handle, "clone-refresh-repositories".into(), cx).await;
+    cx.wait_for(handle, TIMEOUT, |window, _| {
+        window
+            .try_find(keyed_id("github-repository", "acme/gadgets"))
+            .is_some()
+    })
+    .await;
+    assert_eq!(repository_list_requests(&server), 2);
+    let saved = cx.update(|cx| {
+        AppServices::global(cx)
+            .config
+            .cache_directory()
+            .join("repositories")
+            .join("octo.json")
+    });
+    cx.wait_for(handle, TIMEOUT, move |_, _| {
+        std::fs::read_to_string(&saved).is_ok_and(|json| json.contains("acme/gadgets"))
+    })
+    .await;
+
+    // A failed refresh keeps the list and says why.
+    stage.store(2, Ordering::SeqCst);
+    click_when_present(handle, "clone-refresh-repositories".into(), cx).await;
+    cx.wait_for(handle, TIMEOUT, |window, _| {
+        gpui_kit::base::test_support::texts(window)
+            .iter()
+            .any(|snapshot| snapshot.text() == "Server Error")
+    })
+    .await;
+    assert!(shows_repository(handle, "acme/gadgets", cx));
+    assert_eq!(repository_list_requests(&server), 3);
 }

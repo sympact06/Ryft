@@ -7,12 +7,13 @@ use std::{
 };
 
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IndexPath, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::{DialogClose, DialogFooter},
     h_flex,
     input::{Input, InputState},
-    list::{ListDelegate, ListItem},
+    label::Label,
+    list::{List, ListDelegate, ListItem, ListState},
     notification::Notification,
     spinner::Spinner,
     v_flex,
@@ -31,7 +32,7 @@ use ryft_github::{
     Job, MergeMethod, NewPullRequest, PullRequest, PullRequestStatus, RepoSlug, SIGN_IN_SCOPES,
     TokenGrant, WorkflowRun, poll_device_code, refresh_access_token, request_device_code,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     ResultExt as _, keyed_id,
@@ -64,7 +65,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// App-wide GitHub state: endpoints, avatars and resolved SSH host aliases.
+/// App-wide GitHub state: endpoints, avatars, resolved SSH host aliases and
+/// the clone dialog's repository lists.
 pub struct GitHubServices {
     pub endpoints: Endpoints,
     avatar_directory: PathBuf,
@@ -72,6 +74,9 @@ pub struct GitHubServices {
     ssh_hosts: Shared<HashMap<String, Option<String>>>,
     /// Counts sign-ins, so views reload after the same account signs in again.
     sign_ins: u64,
+    repository_directory: PathBuf,
+    /// By GitHub login.
+    repository_lists: HashMap<String, Entity<RepositoryList>>,
 }
 
 impl GitHubServices {
@@ -95,6 +100,8 @@ impl GitHubServices {
             avatars,
             ssh_hosts: Arc::default(),
             sign_ins: 0,
+            repository_directory: cache_directory.join("repositories"),
+            repository_lists: HashMap::new(),
         }
     }
 
@@ -1592,50 +1599,280 @@ pub enum RunControl {
 
 type PickRepository = Box<dyn Fn(&ryft_github::Repository, &mut Window, &mut App)>;
 
-/// The "Your repositories" list of the clone dialog.
-pub struct RepositoryPicker {
-    repositories: Vec<ryft_github::Repository>,
-    matches: Vec<usize>,
-    selected: Option<usize>,
-    query: String,
-    loading: bool,
-    error: Option<SharedString>,
-    on_pick: PickRepository,
+/// Repositories older than this are refreshed when the clone dialog opens.
+const REPOSITORIES_MAX_AGE_SECONDS: i64 = 10 * 60;
+
+/// The file a repository list is saved in.
+#[derive(Deserialize, Serialize)]
+struct SavedRepositories<R> {
+    /// Unix seconds.
+    fetched_at: i64,
+    repositories: R,
 }
 
-impl RepositoryPicker {
-    pub fn new(
-        on_pick: impl Fn(&ryft_github::Repository, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        Self {
-            repositories: Vec::new(),
-            matches: Vec::new(),
-            selected: None,
-            query: String::new(),
-            loading: true,
-            error: None,
-            on_pick: Box::new(on_pick),
-        }
+/// One GitHub account's repositories for the clone dialog. Saved in the cache
+/// directory, so the dialog lists them at once, preloaded at launch, and
+/// refreshed in the background when older than ten minutes or on request.
+pub struct RepositoryList {
+    cache_path: PathBuf,
+    repositories: Option<Arc<Vec<ryft_github::Repository>>>,
+    /// Unix seconds of the last successful fetch.
+    fetched_at: i64,
+    refreshing: bool,
+    error: Option<SharedString>,
+    task: Task<()>,
+}
+
+impl RepositoryList {
+    pub fn is_refreshing(&self) -> bool {
+        self.refreshing
     }
 
-    pub fn set_repositories(&mut self, result: Result<Vec<ryft_github::Repository>, SharedString>) {
-        self.loading = false;
-        match result {
-            Ok(repositories) => {
-                self.repositories = repositories;
-                self.error = None;
-            }
-            Err(error) => self.error = Some(error),
-        }
-        self.apply_query();
-    }
-
+    /// Why the last refresh failed; the saved list stays shown.
     pub fn error(&self) -> Option<&SharedString> {
         self.error.as_ref()
     }
 
-    pub fn is_loading(&self) -> bool {
-        self.loading
+    fn is_stale(&self) -> bool {
+        chrono::Utc::now().timestamp() - self.fetched_at > REPOSITORIES_MAX_AGE_SECONDS
+    }
+
+    /// Reads the saved list the first time, then fetches from GitHub when the
+    /// list is stale or `force` is set.
+    fn refresh(&mut self, credentials: Credentials, force: bool, cx: &mut Context<Self>) {
+        let load_saved = self.repositories.is_none();
+        if self.refreshing || !(force || load_saved || self.is_stale()) {
+            return;
+        }
+        self.refreshing = true;
+        cx.notify();
+        let cache_path = self.cache_path.clone();
+        self.task = cx.spawn(async move |this, cx| {
+            if load_saved {
+                let read_path = cache_path.clone();
+                let saved = cx
+                    .background_spawn(async move { read_saved_repositories(&read_path) })
+                    .await;
+                let Ok(fresh) = this.update(cx, |this, cx| {
+                    if let Some(saved) = saved {
+                        this.repositories = Some(Arc::new(saved.repositories));
+                        this.fetched_at = saved.fetched_at;
+                    }
+                    let fresh = !force && this.repositories.is_some() && !this.is_stale();
+                    this.refreshing = !fresh;
+                    cx.notify();
+                    fresh
+                }) else {
+                    return;
+                };
+                if fresh {
+                    return;
+                }
+            }
+            let result = cx
+                .background_spawn(async move {
+                    credentials
+                        .client()
+                        .and_then(|client| client.repositories())
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.refreshing = false;
+                match result {
+                    Ok(repositories) => {
+                        let repositories = Arc::new(repositories);
+                        let fetched_at = chrono::Utc::now().timestamp();
+                        this.repositories = Some(repositories.clone());
+                        this.fetched_at = fetched_at;
+                        this.error = None;
+                        cx.background_spawn(async move {
+                            save_repositories(&cache_path, fetched_at, &repositories).log_err();
+                        })
+                        .detach();
+                    }
+                    Err(error) => this.error = Some(error.to_string().into()),
+                }
+                cx.notify();
+            })
+            .log_err();
+        });
+    }
+}
+
+fn read_saved_repositories(path: &Path) -> Option<SavedRepositories<Vec<ryft_github::Repository>>> {
+    // A missing file just means nothing was saved yet.
+    let json = std::fs::read(path).ok()?;
+    serde_json::from_slice(&json).log_err()
+}
+
+fn save_repositories(
+    path: &Path,
+    fetched_at: i64,
+    repositories: &[ryft_github::Repository],
+) -> std::io::Result<()> {
+    let json = serde_json::to_vec(&SavedRepositories {
+        fetched_at,
+        repositories,
+    })?;
+    if let Some(directory) = path.parent() {
+        std::fs::create_dir_all(directory)?;
+    }
+    let partial = path.with_extension("json.partial");
+    std::fs::write(&partial, json)?;
+    std::fs::rename(&partial, path)
+}
+
+/// The active profile's repository list for the clone dialog, fetched again
+/// when stale or when `force` is set. `None` without a GitHub account.
+pub fn repository_list(force: bool, cx: &mut App) -> Option<Entity<RepositoryList>> {
+    let credentials = Credentials::active(cx)?;
+    let login = credentials.login().to_string();
+    let services = &AppServices::global(cx).github;
+    let list = match services.repository_lists.get(&login) {
+        Some(list) => list.clone(),
+        None => {
+            let cache_path = services.repository_directory.join(format!("{login}.json"));
+            let list = cx.new(|_| RepositoryList {
+                cache_path,
+                repositories: None,
+                fetched_at: 0,
+                refreshing: false,
+                error: None,
+                task: Task::ready(()),
+            });
+            cx.global_mut::<AppServices>()
+                .github
+                .repository_lists
+                .insert(login, list.clone());
+            list
+        }
+    };
+    list.update(cx, |list, cx| list.refresh(credentials, force, cx));
+    Some(list)
+}
+
+/// Loads the active profile's repositories ahead of the clone dialog.
+pub fn preload_repositories(cx: &mut App) {
+    repository_list(false, cx);
+}
+
+/// The clone dialog's "Your GitHub repositories" section: the searchable
+/// list, a refresh button and why the last refresh failed. Being a view of
+/// its own, it redraws when the list refreshes.
+pub struct RepositorySection {
+    login: String,
+    list: Entity<RepositoryList>,
+    picker: Entity<ListState<RepositoryPicker>>,
+    _list_subscription: Subscription,
+}
+
+/// The active profile's repository section, or `None` without a GitHub
+/// account.
+pub fn repository_section(
+    on_pick: impl Fn(&ryft_github::Repository, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Entity<RepositorySection>> {
+    let login = Credentials::active(cx)?.login().to_string();
+    let list = repository_list(false, cx)?;
+    let picker = repository_picker(list.clone(), on_pick, window, cx);
+    Some(cx.new(|cx| RepositorySection {
+        login,
+        _list_subscription: cx.observe(&list, |_, _, cx| cx.notify()),
+        list,
+        picker,
+    }))
+}
+
+impl Render for RepositorySection {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let list = self.list.read(cx);
+        let refreshing = list.is_refreshing();
+        let error = list.error().cloned();
+        let theme = cx.theme();
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .child(format!("Your GitHub repositories (@{})", self.login)),
+                    )
+                    .child(
+                        Button::new("clone-refresh-repositories")
+                            .ghost()
+                            .xsmall()
+                            .icon(gpui_kit::assets::IconName::RefreshCw)
+                            .loading(refreshing)
+                            .disabled(refreshing)
+                            .tooltip("Refresh")
+                            .on_click(|_, _, cx| {
+                                repository_list(true, cx);
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(220.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded(theme.radius)
+                    .child(List::new(&self.picker).size_full()),
+            )
+            .when_some(error, |this, error| {
+                this.child(Label::new(error).text_xs().text_color(theme.danger))
+            })
+    }
+}
+
+/// The searchable list of `list`'s repositories, following its refreshes.
+fn repository_picker(
+    list: Entity<RepositoryList>,
+    on_pick: impl Fn(&ryft_github::Repository, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<ListState<RepositoryPicker>> {
+    cx.new(|cx| {
+        let subscription = cx.observe(&list, |state: &mut ListState<RepositoryPicker>, _, cx| {
+            state.delegate_mut().sync(cx);
+            cx.notify();
+        });
+        let mut picker = RepositoryPicker {
+            list,
+            repositories: Arc::default(),
+            matches: Vec::new(),
+            selected: None,
+            query: String::new(),
+            on_pick: Box::new(on_pick),
+            _list_subscription: subscription,
+        };
+        picker.sync(cx);
+        ListState::new(picker, window, cx).searchable(true)
+    })
+}
+
+pub struct RepositoryPicker {
+    list: Entity<RepositoryList>,
+    repositories: Arc<Vec<ryft_github::Repository>>,
+    matches: Vec<usize>,
+    selected: Option<usize>,
+    query: String,
+    on_pick: PickRepository,
+    _list_subscription: Subscription,
+}
+
+impl RepositoryPicker {
+    fn sync(&mut self, cx: &App) {
+        let Some(repositories) = self.list.read(cx).repositories.clone() else {
+            return;
+        };
+        if !Arc::ptr_eq(&repositories, &self.repositories) {
+            self.repositories = repositories;
+            self.apply_query();
+        }
     }
 
     fn apply_query(&mut self) {
@@ -1741,22 +1978,12 @@ impl ListDelegate for RepositoryPicker {
         }
     }
 
-    fn loading(&self, _: &App) -> bool {
-        self.loading
+    /// Only the first load without a saved list; later refreshes keep the
+    /// rows shown.
+    fn loading(&self, cx: &App) -> bool {
+        let list = self.list.read(cx);
+        list.refreshing && list.repositories.is_none()
     }
-}
-
-/// Loads the active profile's repositories for the clone dialog.
-pub fn load_repositories(
-    cx: &App,
-) -> Option<Task<Result<Vec<ryft_github::Repository>, SharedString>>> {
-    let credentials = Credentials::active(cx)?;
-    Some(cx.background_spawn(async move {
-        credentials
-            .client()
-            .and_then(|client| client.repositories())
-            .map_err(|error| SharedString::from(error.to_string()))
-    }))
 }
 
 pub fn run_label(run: &WorkflowRun) -> SharedString {
