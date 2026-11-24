@@ -33,7 +33,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, Context, Entity,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, Context, Div, Entity,
     FocusHandle, Focusable as _, Global, InteractiveElement as _, IntoElement, KeyBinding, Menu,
     MenuItem, ParentElement as _, PathPromptOptions, Pixels, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, SystemMenuType, Task,
@@ -1248,32 +1248,36 @@ impl Workspace {
             .pr_3()
             .gap_3()
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_2()
-                    .child(home_button)
-                    .child(repository_switcher)
-                    .when_some(branch_button, |this, button| this.child(button)),
+                h_flex().flex_1().min_w_0().child(
+                    title_bar_controls()
+                        .gap_2()
+                        .child(home_button)
+                        .child(repository_switcher)
+                        .when_some(branch_button, |this, button| this.child(button)),
+                ),
             )
-            .when_some(search, |this, search| this.child(search))
+            // `min_w_0` lets the search field still shrink when the bar runs
+            // out of room.
+            .when_some(search, |this, search| {
+                this.child(title_bar_controls().min_w_0().child(search))
+            })
             .child(
-                h_flex()
-                    .flex_1()
-                    .justify_end()
-                    .gap_3()
-                    .children(network_buttons)
-                    .child(self.render_profile_switcher(cx))
-                    .child(
-                        Button::new("title-settings")
-                            .ghost()
-                            .small()
-                            .icon(gpui_kit::assets::IconName::Settings)
-                            .tooltip_with_action("Settings", &OpenSettings, None)
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(OpenSettings), cx)
-                            }),
-                    ),
+                h_flex().flex_1().justify_end().child(
+                    title_bar_controls()
+                        .gap_3()
+                        .children(network_buttons)
+                        .child(self.render_profile_switcher(cx))
+                        .child(
+                            Button::new("title-settings")
+                                .ghost()
+                                .small()
+                                .icon(gpui_kit::assets::IconName::Settings)
+                                .tooltip_with_action("Settings", &OpenSettings, None)
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(OpenSettings), cx)
+                                }),
+                        ),
+                ),
             )
     }
 
@@ -3052,6 +3056,18 @@ pub fn color_dot(color: u8) -> impl IntoElement {
         .size(px(10.))
         .rounded_full()
         .bg(lane_color(color))
+}
+
+/// A group of controls in the title bar. The title bar is a window drag
+/// area. On macOS and Linux it moves the window itself once a press turns
+/// into a drag, so a press on a control still clicks. On Windows the system
+/// takes every press on the area for a window move and swallows the
+/// mouse-up: the control stays pressed and never fires. There the group
+/// occludes the bar, which leaves its controls ordinary client area.
+/// `block_mouse_except_scroll` wouldn't do, since the platform's hit test
+/// still finds the drag area behind it.
+fn title_bar_controls() -> Div {
+    h_flex().when(cfg!(target_os = "windows"), |this| this.occlude())
 }
 
 /// The window shell around the sign-in screen and the setup assistant, which

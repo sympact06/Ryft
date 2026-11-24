@@ -71,6 +71,7 @@ Settings and About are single-instance windows. Shared building blocks (icon til
 - Colors come from the theme (`themes/ryft.json`, Ryft Dark and Ryft Light). Two kinds of color are fixed on purpose: the lane palette in `theme.rs`, which identifies lines of history and is reused for avatars, icon tiles and branch pills, and the theme preview tiles in Settings, which show each theme regardless of the active one.
 - Icons are the full Lucide set from `gpui_kit::assets::AllAssets`; the default asset set lacks git, tag, archive and cloud icons.
 - Animations use `gpui_kit::base` transitions and settle immediately when the system asks for reduced motion.
+- The controls in the main window's title bar sit in groups made by `title_bar_controls`. The title bar is a window drag area; on Windows the system takes a press anywhere on it for a window move and swallows the mouse-up, so the groups occlude it there and their controls are ordinary client area. On macOS and Linux the bar moves the window itself once a press turns into a drag, and the groups change nothing.
 
 ## Packaging
 
