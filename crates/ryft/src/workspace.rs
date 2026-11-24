@@ -1219,11 +1219,15 @@ impl Workspace {
                 .repository()
                 .is_some_and(|repository| repository.read(cx).operation().is_some());
         // Closing the repository would drop a running operation's task, so
-        // the mark only leads home while nothing runs.
+        // the mark only leads home while nothing runs. The text variant has
+        // no hover or pressed background; it has no padding either, so the
+        // mark's box is set here. Its height is in pixels like the mark: a
+        // button clips its content, and a rem height (`h_6` is 19.5px at the
+        // default text size) is lower than the mark.
         let home_button = Button::new("title-home")
-            .ghost()
-            .small()
-            .compact()
+            .text()
+            .h(px(24.))
+            .px_1p5()
             .child(brand::title_mark(title_key, busy, px(20.)))
             .disabled(busy || self.project.is_none())
             .tooltip("Home")
