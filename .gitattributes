@@ -1,0 +1,3 @@
+# Bash can't run a script with CRLF line endings, which Git for Windows checks out by default.
+script/*.sh text eol=lf
+script/clippy text eol=lf

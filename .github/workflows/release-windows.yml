@@ -1,17 +1,20 @@
 name: Release
 
-# A `v*` tag (pushed by script/release.sh) builds the Windows installer and the
-# Linux tarball, adds them to the draft release and publishes it, then updates
-# the Homebrew cask and submits to WinGet when TAP_TOKEN and WINGET_TOKEN are
-# set. Run by hand without a tag (as script/publish.sh does), it only builds
-# the installer and the tarball and keeps them as workflow artifacts.
+# Builds the signed and notarized macOS app, the Windows installer and the
+# Linux tarball and keeps them as workflow artifacts. Run with `publish` (as
+# script/publish.sh does), it then uploads them to the website, which serves
+# the downloads and the update feed, tags the commit and creates the GitHub
+# release, and updates the Homebrew cask and submits to WinGet when TAP_TOKEN
+# and WINGET_TOKEN are set.
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
     inputs:
-      tag:
-        description: Release tag to publish, such as v0.2.0; leave empty to only build the installer
+      publish:
+        description: Publish the build as the release of its Cargo version
+        type: boolean
+        default: false
+      notes:
+        description: Release notes in Markdown; leave empty to list the commits since the previous release
         required: false
         default: ''
 
@@ -19,18 +22,85 @@ permissions:
   contents: write
 
 jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+
+      - name: Read the version
+        shell: bash
+        run: |
+          version=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name == "ryft") | .version')
+          echo "VERSION=$version" >>"$GITHUB_ENV"
+
+      # bundle-macos.sh signs with the Developer ID identity it finds in this
+      # keychain, and notarize-macos.sh reads the ryft-notary profile that
+      # notarytool stores in the default keychain. The runner is discarded
+      # after the job, and the keychain with it.
+      - name: Import the signing certificate and the notarization key
+        shell: bash
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          if [ -z "$MACOS_CERTIFICATE" ] || [ -z "$NOTARY_KEY" ]; then
+            echo "Set the MACOS_CERTIFICATE, MACOS_CERTIFICATE_PASSWORD, NOTARY_KEY, NOTARY_KEY_ID and NOTARY_ISSUER_ID secrets first." >&2
+            exit 1
+          fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password=$(uuidgen)
+          keychains=$(security list-keychains -d user | tr -d '"')
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security default-keychain -s "$keychain"
+          security list-keychains -d user -s "$keychain" $keychains
+          printf '%s' "$MACOS_CERTIFICATE" | base64 --decode >"$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$MACOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain" >/dev/null
+          printf '%s\n' "$NOTARY_KEY" >"$RUNNER_TEMP/notary.p8"
+          xcrun notarytool store-credentials ryft-notary --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID"
+          rm "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8"
+
+      - name: Build, sign and notarize
+        shell: bash
+        run: |
+          RYFT_NOTARIZE=1 ./script/bundle-macos.sh
+          app=target/release/bundle/Ryft.app
+          # Captured first: grep -q closing the pipe early would fail the pipeline.
+          signature=$(codesign -dv --verbose=4 "$app" 2>&1)
+          if ! grep -q '^Authority=Developer ID Application:' <<<"$signature"; then
+            echo "MACOS_CERTIFICATE must hold a Developer ID Application certificate." >&2
+            exit 1
+          fi
+          ./script/notarize-macos.sh "$app"
+          archs=$(lipo -archs "$app/Contents/MacOS/ryft")
+          if [[ "$archs" == *" "* ]]; then
+            arch=universal
+          else
+            arch=$archs
+          fi
+          mkdir dist
+          ditto -c -k --keepParent "$app" "dist/Ryft-$VERSION-macos-$arch.zip"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Ryft-${{ env.VERSION }}-macos
+          path: dist/Ryft-*-macos-*.zip
+          if-no-files-found: error
+
   windows:
     runs-on: windows-latest
     # Windows minutes count double on private repositories; a hung build stops here.
     timeout-minutes: 60
-    env:
-      TAG: ${{ github.event.inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
 
       - uses: actions-rust-lang/setup-rust-toolchain@v2
 
@@ -38,7 +108,6 @@ jobs:
         shell: pwsh
         run: |
           $version = ((cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).packages | Where-Object name -eq 'ryft').version
-          if ($env:TAG -and "v$version" -ne $env:TAG) { Write-Error "Tag $env:TAG doesn't match Cargo version $version"; exit 1 }
           "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Build
@@ -65,35 +134,13 @@ jobs:
           path: dist/Ryft-*
           if-no-files-found: error
 
-      - name: Wait for the draft release
-        if: env.TAG != ''
-        shell: bash
-        run: |
-          for attempt in $(seq 1 30); do
-            gh release view "$TAG" >/dev/null 2>&1 && exit 0
-            sleep 20
-          done
-          echo "No release for $TAG; run script/release.sh first." >&2
-          exit 1
-
-      - name: Upload and publish
-        if: env.TAG != ''
-        shell: bash
-        run: |
-          gh release upload "$TAG" "dist/Ryft-$VERSION-windows-x86_64-setup.exe" "dist/Ryft-$VERSION-windows-x86_64-setup.exe.sha256" --clobber
-          gh release edit "$TAG" --draft=false --latest
-
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    env:
-      TAG: ${{ github.event.inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
 
       # The same packages as the Linux job in ci.yml.
       - name: Install Linux dependencies
@@ -104,14 +151,12 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v2
 
       - name: Read the version
+        id: version
         shell: bash
         run: |
           version=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name == "ryft") | .version')
-          if [ -n "$TAG" ] && [ "v$version" != "$TAG" ]; then
-            echo "Tag $TAG doesn't match Cargo version $version" >&2
-            exit 1
-          fi
           echo "VERSION=$version" >>"$GITHUB_ENV"
+          echo "version=$version" >>"$GITHUB_OUTPUT"
 
       - name: Build
         run: cargo build --release -p ryft --locked
@@ -161,35 +206,84 @@ jobs:
           path: dist/Ryft-*-linux-x86_64.tar.gz
           if-no-files-found: error
 
-      - name: Wait for the draft release
-        if: env.TAG != ''
-        shell: bash
-        run: |
-          for attempt in $(seq 1 30); do
-            gh release view "$TAG" >/dev/null 2>&1 && exit 0
-            sleep 20
-          done
-          echo "No release for $TAG; run script/release.sh first." >&2
-          exit 1
-
-      - name: Upload
-        if: env.TAG != ''
-        shell: bash
-        run: gh release upload "$TAG" "dist/Ryft-$VERSION-linux-x86_64.tar.gz" --clobber
-
-  homebrew:
-    needs: windows
-    if: github.ref_type == 'tag' || github.event.inputs.tag != ''
+  publish:
+    needs: [macos, windows, linux]
+    if: inputs.publish
     runs-on: ubuntu-latest
     env:
-      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      VERSION: ${{ needs.linux.outputs.version }}
+    outputs:
+      notes: ${{ steps.notes.outputs.notes }}
+    steps:
+      # The whole history, with the tags: the notes list the commits since the previous release.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Write the release notes
+        id: notes
+        shell: bash
+        env:
+          NOTES: ${{ inputs.notes }}
+        run: |
+          if [ -n "$NOTES" ]; then
+            printf '%s\n' "$NOTES" >notes.md
+          else
+            previous=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
+            if [ -n "$previous" ]; then
+              git log --no-merges --format='- %s' "$previous..HEAD" >notes.md
+            else
+              git log --no-merges --format='- %s' -20 >notes.md
+            fi
+          fi
+          {
+            echo 'notes<<END_OF_RELEASE_NOTES'
+            cat notes.md
+            echo END_OF_RELEASE_NOTES
+          } >>"$GITHUB_OUTPUT"
+
+      - name: Publish to the website
+        shell: bash
+        env:
+          RYFT_RELEASE_TOKEN: ${{ secrets.RYFT_RELEASE_TOKEN }}
+        run: ./script/upload-release.sh "$VERSION" notes.md dist/Ryft-"$VERSION"-macos-*.zip "dist/Ryft-$VERSION-windows-x86_64-setup.exe" "dist/Ryft-$VERSION-linux-x86_64.tar.gz"
+
+  # A job of its own, so that rerunning it after a failure doesn't publish to the website again.
+  release:
+    needs: [linux, publish]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.linux.outputs.version }}
+      NOTES: ${{ needs.publish.outputs.notes }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    outputs:
+      tag: v${{ needs.linux.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Tag the commit and create the GitHub release
+        shell: bash
+        run: gh release create "v$VERSION" dist/Ryft-* --target "$GITHUB_SHA" --title "Ryft $VERSION" --notes "$NOTES" --latest
+
+  homebrew:
+    needs: release
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.release.outputs.tag }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
 
       - name: Update the Homebrew cask
         if: env.TAP_TOKEN != ''
@@ -211,8 +305,7 @@ jobs:
             -f message="Ryft $version" -f content="$(base64 -w0 dist/ryft.rb)" ${existing:+-f sha="$existing"}
 
   winget:
-    needs: windows
-    if: github.ref_type == 'tag' || github.event.inputs.tag != ''
+    needs: release
     runs-on: windows-latest
     env:
       WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
@@ -223,5 +316,5 @@ jobs:
         with:
           identifier: Sympact06.Ryft
           installers-regex: '-windows-x86_64-setup\.exe$'
-          release-tag: ${{ github.event.inputs.tag || github.ref_name }}
+          release-tag: ${{ needs.release.outputs.tag }}
           token: ${{ secrets.WINGET_TOKEN }}
