@@ -20,7 +20,9 @@ use gpui_kit::{
     TestSupportExt as _, WeakEntity, Window, WindowBounds, WindowOptions, div,
     prelude::FluentBuilder as _, px, size,
 };
-use ryft_config::{DiffLayout, HttpsAccount, Profile, SecretKey, SigningConfig, SigningFormat};
+use ryft_config::{
+    DiffInlineHighlight, DiffLayout, HttpsAccount, Profile, SecretKey, SigningConfig, SigningFormat,
+};
 
 use crate::{
     ResultExt as _, brand,
@@ -397,6 +399,38 @@ impl SettingsView {
                                     settings.diff_wrap = checked
                                 })
                             }),
+                        cx,
+                    ),
+                    ui::setting_row(
+                        "Ignore whitespace",
+                        Some("Hide changes that only add or remove spaces.".into()),
+                        Switch::new("settings-diff-ignore-whitespace")
+                            .checked(settings.diff_ignore_whitespace)
+                            .on_change(|checked: &bool, _, cx| {
+                                let checked = *checked;
+                                AppServices::update_settings(cx, |settings| {
+                                    settings.diff_ignore_whitespace = checked
+                                })
+                            }),
+                        cx,
+                    ),
+                    ui::setting_row(
+                        "Highlight changes within lines",
+                        None,
+                        ui::segmented(
+                            "settings-diff-inline",
+                            &[
+                                (DiffInlineHighlight::Words, "words", "Words"),
+                                (DiffInlineHighlight::Characters, "characters", "Characters"),
+                                (DiffInlineHighlight::Off, "off", "Off"),
+                            ],
+                            settings.diff_inline_highlight,
+                            |highlight, _, cx| {
+                                AppServices::update_settings(cx, |settings| {
+                                    settings.diff_inline_highlight = highlight
+                                })
+                            },
+                        ),
                         cx,
                     ),
                 ],

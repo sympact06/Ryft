@@ -273,6 +273,8 @@ pub struct Settings {
     pub ui_font_size: f32,
     pub diff_layout: DiffLayout,
     pub diff_wrap: bool,
+    pub diff_ignore_whitespace: bool,
+    pub diff_inline_highlight: DiffInlineHighlight,
     pub show_remote_branches: bool,
     pub fetch_on_open: bool,
     pub auto_fetch_minutes: u32,
@@ -291,6 +293,8 @@ impl Default for Settings {
             ui_font_size: 13.0,
             diff_layout: DiffLayout::Split,
             diff_wrap: false,
+            diff_ignore_whitespace: false,
+            diff_inline_highlight: DiffInlineHighlight::Words,
             show_remote_branches: true,
             fetch_on_open: false,
             auto_fetch_minutes: 0,
@@ -315,6 +319,15 @@ pub enum Appearance {
 pub enum DiffLayout {
     Unified,
     Split,
+}
+
+/// How changes within a changed line are highlighted in diffs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiffInlineHighlight {
+    Words,
+    Characters,
+    Off,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

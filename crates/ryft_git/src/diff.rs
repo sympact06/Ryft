@@ -6,17 +6,64 @@ use crate::{GitError, status::lossy};
 
 pub const MAX_PATCH_BYTES: usize = 4 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PatchOptions {
+    /// Renders the patch even when it is larger than `MAX_PATCH_BYTES`.
+    pub force: bool,
+    pub ignore_whitespace: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageKind {
+    Png,
+    Jpeg,
+    Gif,
+    Webp,
+    Bmp,
+    Tiff,
+    Ico,
+}
+
+fn image_kind(path: &str) -> Option<ImageKind> {
+    let extension = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "png" => Some(ImageKind::Png),
+        "jpg" | "jpeg" => Some(ImageKind::Jpeg),
+        "gif" => Some(ImageKind::Gif),
+        "webp" => Some(ImageKind::Webp),
+        "bmp" => Some(ImageKind::Bmp),
+        "tif" | "tiff" => Some(ImageKind::Tiff),
+        "ico" => Some(ImageKind::Ico),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FilePatch {
     Text(String),
-    TooLarge { bytes: usize },
+    TooLarge {
+        bytes: usize,
+    },
+    /// Both sides of a changed image; a side is `None` when the file was
+    /// added or deleted.
+    Image {
+        kind: ImageKind,
+        old: Option<Vec<u8>>,
+        new: Option<Vec<u8>>,
+    },
+}
+
+fn diff_options(options: PatchOptions) -> DiffOptions {
+    let mut diff_options = DiffOptions::new();
+    diff_options.ignore_whitespace(options.ignore_whitespace);
+    diff_options
 }
 
 pub fn commit_file_patch(
     workdir: &Path,
     oid: Oid,
     path: &str,
-    force: bool,
+    options: PatchOptions,
 ) -> Result<FilePatch, GitError> {
     let repository = Repository::open(workdir)?;
     let commit = repository.find_commit(oid)?;
@@ -28,12 +75,16 @@ pub fn commit_file_patch(
     let diff = repository.diff_tree_to_tree(
         parent_tree.as_ref(),
         Some(&tree),
-        Some(&mut DiffOptions::new()),
+        Some(&mut diff_options(options)),
     )?;
-    render_patch(diff, path, force, false)
+    render_patch(&repository, diff, path, options, None)
 }
 
-pub fn staged_file_patch(workdir: &Path, path: &str, force: bool) -> Result<FilePatch, GitError> {
+pub fn staged_file_patch(
+    workdir: &Path,
+    path: &str,
+    options: PatchOptions,
+) -> Result<FilePatch, GitError> {
     let repository = Repository::open(workdir)?;
     let head_tree = match repository.head() {
         Ok(head) => Some(head.peel_to_tree()?),
@@ -43,36 +94,42 @@ pub fn staged_file_patch(workdir: &Path, path: &str, force: bool) -> Result<File
     let diff = repository.diff_tree_to_index(
         head_tree.as_ref(),
         Some(&index),
-        Some(&mut DiffOptions::new()),
+        Some(&mut diff_options(options)),
     )?;
-    render_patch(diff, path, force, false)
+    render_patch(&repository, diff, path, options, None)
 }
 
-pub fn unstaged_file_patch(workdir: &Path, path: &str, force: bool) -> Result<FilePatch, GitError> {
+pub fn unstaged_file_patch(
+    workdir: &Path,
+    path: &str,
+    options: PatchOptions,
+) -> Result<FilePatch, GitError> {
     let repository = Repository::open(workdir)?;
     let index = repository.index()?;
-    let mut options = DiffOptions::new();
-    options
+    let mut diff_options = diff_options(options);
+    diff_options
         .include_untracked(true)
         .recurse_untracked_dirs(true)
         .show_untracked_content(true);
-    let diff = repository.diff_index_to_workdir(Some(&index), Some(&mut options))?;
-    render_patch(diff, path, force, true)
+    let diff = repository.diff_index_to_workdir(Some(&index), Some(&mut diff_options))?;
+    render_patch(&repository, diff, path, options, Some(workdir))
 }
 
 // The diff spans the whole tree rather than a pathspec on `path` so that rename
 // detection can see both sides of a rename; only the matching file's patch is
-// generated.
+// generated. `workdir_side` is set when the new side of the diff is the
+// working tree, whose files have no blob to read.
 fn render_patch(
+    repository: &Repository,
     mut diff: git2::Diff<'_>,
     path: &str,
-    force: bool,
-    untracked: bool,
+    options: PatchOptions,
+    workdir_side: Option<&Path>,
 ) -> Result<FilePatch, GitError> {
     diff.find_similar(Some(
         DiffFindOptions::new()
             .renames(true)
-            .for_untracked(untracked),
+            .for_untracked(workdir_side.is_some()),
     ))?;
     let matching = diff.deltas().position(|delta| {
         delta.new_file().path_bytes() == Some(path.as_bytes())
@@ -82,18 +139,61 @@ fn render_patch(
     let Some(ix) = matching else {
         return Ok(FilePatch::Text(String::new()));
     };
-    let Some(mut patch) = git2::Patch::from_diff(&diff, ix)? else {
+    let patch = git2::Patch::from_diff(&diff, ix)?;
+    // libgit2 only knows a file is binary once the patch has loaded it.
+    let binary = patch
+        .as_ref()
+        .is_none_or(|patch| patch.delta().flags().is_binary());
+    if binary && let Some(kind) = image_kind(path) {
+        let Some(delta) = diff.get_delta(ix) else {
+            return Ok(FilePatch::Text(String::new()));
+        };
+        return image_patch(repository, &delta, kind, path, options, workdir_side);
+    }
+    let Some(mut patch) = patch else {
         let Some(delta) = diff.get_delta(ix) else {
             return Ok(FilePatch::Text(String::new()));
         };
         return Ok(FilePatch::Text(binary_header(&delta)));
     };
     let size = patch.size(true, true, true);
-    if !force && size > MAX_PATCH_BYTES {
+    if !options.force && size > MAX_PATCH_BYTES {
         return Ok(FilePatch::TooLarge { bytes: size });
     }
     let buffer = patch.to_buf()?;
     Ok(FilePatch::Text(lossy(&buffer)))
+}
+
+fn image_patch(
+    repository: &Repository,
+    delta: &git2::DiffDelta<'_>,
+    kind: ImageKind,
+    path: &str,
+    options: PatchOptions,
+    workdir_side: Option<&Path>,
+) -> Result<FilePatch, GitError> {
+    let blob = |oid: Oid| -> Result<Vec<u8>, GitError> {
+        Ok(repository.find_blob(oid)?.content().to_vec())
+    };
+    let old = match delta.status() {
+        Delta::Added | Delta::Untracked => None,
+        _ if delta.old_file().id().is_zero() => None,
+        _ => Some(blob(delta.old_file().id())?),
+    };
+    let new = match (delta.status(), workdir_side) {
+        (Delta::Deleted, _) => None,
+        (_, Some(workdir)) => Some(std::fs::read(workdir.join(path))?),
+        _ if delta.new_file().id().is_zero() => None,
+        _ => Some(blob(delta.new_file().id())?),
+    };
+    if old.is_none() && new.is_none() {
+        return Ok(FilePatch::Text(binary_header(delta)));
+    }
+    let bytes = old.as_ref().map_or(0, Vec::len) + new.as_ref().map_or(0, Vec::len);
+    if !options.force && bytes > MAX_PATCH_BYTES {
+        return Ok(FilePatch::TooLarge { bytes });
+    }
+    Ok(FilePatch::Image { kind, old, new })
 }
 
 fn binary_header(delta: &git2::DiffDelta<'_>) -> String {

@@ -4,22 +4,23 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonGroup, ButtonVariants as _},
     diff::{
-        Diff, DiffFile, DiffGutterMarker, DiffLinePosition, DiffLineRange, DiffMode, DiffSide,
-        DiffState,
+        Diff, DiffFile, DiffGutterMarker, DiffInlineUnit, DiffLinePosition, DiffLineRange,
+        DiffMode, DiffSide, DiffState,
     },
     h_flex,
     spinner::Spinner,
     v_flex,
 };
 use gpui_kit::{
-    App, AppContext as _, Context, ElementId, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyBinding, ParentElement as _, Render, SharedString, Styled as _, Subscription,
-    Task, Window, div, prelude::FluentBuilder as _,
+    App, AppContext as _, Context, ElementId, Entity, FocusHandle, Image, ImageFormat,
+    InteractiveElement as _, IntoElement, KeyBinding, ObjectFit, ParentElement as _, Render,
+    SharedString, Styled as _, StyledImage as _, Subscription, Task, Window, div, img,
+    prelude::FluentBuilder as _,
 };
-use ryft_config::DiffLayout;
+use ryft_config::{DiffInlineHighlight, DiffLayout};
 use ryft_git::{
-    FilePatch, Operation, ParsedPatch, PatchKind, PatchLine, commit_file_patch, parse_patch,
-    partial_patch, staged_file_patch, unstaged_file_patch,
+    FilePatch, ImageKind, Operation, ParsedPatch, PatchKind, PatchLine, PatchOptions,
+    commit_file_patch, parse_patch, partial_patch, staged_file_patch, unstaged_file_patch,
 };
 
 use crate::{
@@ -56,8 +57,61 @@ enum Content {
     Empty,
     TooLarge(usize),
     Lfs,
+    Image {
+        old: Option<ImagePane>,
+        new: Option<ImagePane>,
+    },
     Error(SharedString),
 }
+
+struct ImagePane {
+    image: Arc<Image>,
+    bytes: usize,
+}
+
+impl ImagePane {
+    fn new(kind: ImageKind, bytes: Option<Vec<u8>>) -> Option<ImagePane> {
+        let bytes = bytes?;
+        Some(ImagePane {
+            bytes: bytes.len(),
+            image: Arc::new(Image::from_bytes(image_format(kind), bytes)),
+        })
+    }
+}
+
+fn image_format(kind: ImageKind) -> ImageFormat {
+    match kind {
+        ImageKind::Png => ImageFormat::Png,
+        ImageKind::Jpeg => ImageFormat::Jpeg,
+        ImageKind::Gif => ImageFormat::Gif,
+        ImageKind::Webp => ImageFormat::Webp,
+        ImageKind::Bmp => ImageFormat::Bmp,
+        ImageKind::Tiff => ImageFormat::Tiff,
+        ImageKind::Ico => ImageFormat::Ico,
+    }
+}
+
+fn inline_unit(highlight: DiffInlineHighlight) -> Option<DiffInlineUnit> {
+    match highlight {
+        DiffInlineHighlight::Words => Some(DiffInlineUnit::Word),
+        DiffInlineHighlight::Characters => Some(DiffInlineUnit::Character),
+        DiffInlineHighlight::Off => None,
+    }
+}
+
+fn format_size(bytes: usize) -> String {
+    const KILOBYTE: f64 = 1024.;
+    let size = bytes as f64;
+    if size >= KILOBYTE * KILOBYTE {
+        format!("{:.1} MB", size / (KILOBYTE * KILOBYTE))
+    } else if size >= KILOBYTE {
+        format!("{:.1} KB", size / KILOBYTE)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+const LINES_NEED_WHITESPACE: &str = "Turn off Ignore Whitespace to stage lines";
 
 enum Loaded {
     Patch(FilePatch),
@@ -141,6 +195,9 @@ pub struct DiffView {
     focus_handle: FocusHandle,
     loaded_for: Option<OpenFile>,
     loaded_status: usize,
+    /// Whether the loaded patch hides whitespace changes. Such a patch
+    /// doesn't match the index, so lines can't be staged from it.
+    loaded_ignore_whitespace: bool,
     content: Content,
     generation: u64,
     /// The loaded patch, for staging hunks and lines.
@@ -159,13 +216,31 @@ fn diff_mode(layout: DiffLayout) -> DiffMode {
 
 impl DiffView {
     pub fn new(repository: Entity<Repository>, cx: &mut Context<Self>) -> Self {
-        let layout = cx
-            .try_global::<AppServices>()
-            .map_or(DiffLayout::Split, |services| services.settings.diff_layout);
-        let state = cx.new(|cx| DiffState::new([], cx).with_mode(diff_mode(layout)));
+        let (layout, highlight) = cx.try_global::<AppServices>().map_or(
+            (DiffLayout::Split, DiffInlineHighlight::Words),
+            |services| {
+                (
+                    services.settings.diff_layout,
+                    services.settings.diff_inline_highlight,
+                )
+            },
+        );
+        let state = cx.new(|cx| {
+            DiffState::new([], cx)
+                .with_mode(diff_mode(layout))
+                .with_inline_unit(inline_unit(highlight))
+        });
         let subscriptions = vec![
             cx.observe(&repository, |this, _, cx| this.sync(cx)),
             cx.observe(&state, |_, _, cx| cx.notify()),
+            cx.observe_global::<AppServices>(|this, cx| {
+                let unit = inline_unit(AppServices::global(cx).settings.diff_inline_highlight);
+                if this.state.read(cx).inline_unit() != unit {
+                    this.state
+                        .update(cx, |state, cx| state.set_inline_unit(unit, cx));
+                }
+                this.sync(cx);
+            }),
         ];
         let mut view = Self {
             repository,
@@ -173,6 +248,7 @@ impl DiffView {
             focus_handle: cx.focus_handle().tab_stop(true),
             loaded_for: None,
             loaded_status: 0,
+            loaded_ignore_whitespace: false,
             content: Content::Empty,
             generation: 0,
             patch: None,
@@ -194,6 +270,9 @@ impl DiffView {
 
     /// Conflicted files belong to the conflict editor, so they count as no file.
     fn sync(&mut self, cx: &mut Context<Self>) {
+        let ignore_whitespace = cx
+            .try_global::<AppServices>()
+            .is_some_and(|services| services.settings.diff_ignore_whitespace);
         let repository = self.repository.read(cx);
         let open = repository
             .open_file()
@@ -204,12 +283,20 @@ impl DiffView {
             open.as_ref().map(|open| open.source),
             Some(FileSource::Staged | FileSource::Unstaged)
         );
-        let stale =
-            open != self.loaded_for || (working_tree_source && status != self.loaded_status);
+        let whitespace_changed = ignore_whitespace != self.loaded_ignore_whitespace;
+        let stale = open != self.loaded_for
+            || (working_tree_source && status != self.loaded_status)
+            || whitespace_changed;
         if !stale {
             return;
         }
         self.loaded_status = status;
+        self.loaded_ignore_whitespace = ignore_whitespace;
+        if whitespace_changed {
+            // The old patch stays on screen while the new one loads, but it
+            // no longer matches what staging expects.
+            self.patch = None;
+        }
         match open {
             Some(open) => self.load(open, cx),
             None => {
@@ -233,6 +320,10 @@ impl DiffView {
             self.state.update(cx, |state, cx| state.set_files([], cx));
         }
         let workdir = self.repository.read(cx).workdir().to_path_buf();
+        let options = PatchOptions {
+            force: open.force,
+            ignore_whitespace: self.loaded_ignore_whitespace,
+        };
         let task = cx.background_spawn(async move {
             let path = open.path.as_str();
             if ryft_git::is_lfs_path(&workdir, path) {
@@ -240,11 +331,11 @@ impl DiffView {
             }
             let patch = match open.source {
                 FileSource::Commit(oid) | FileSource::Stash(oid) => {
-                    commit_file_patch(&workdir, oid, path, open.force)?
+                    commit_file_patch(&workdir, oid, path, options)?
                 }
-                FileSource::Staged => staged_file_patch(&workdir, path, open.force)?,
+                FileSource::Staged => staged_file_patch(&workdir, path, options)?,
                 FileSource::Unstaged | FileSource::Conflict => {
-                    unstaged_file_patch(&workdir, path, open.force)?
+                    unstaged_file_patch(&workdir, path, options)?
                 }
             };
             Ok::<_, ryft_git::GitError>(Loaded::Patch(patch))
@@ -279,6 +370,14 @@ impl DiffView {
         let parsed = match patch {
             FilePatch::TooLarge { bytes } => {
                 self.content = Content::TooLarge(bytes);
+                return;
+            }
+            FilePatch::Image { kind, old, new } => {
+                self.content = Content::Image {
+                    old: ImagePane::new(kind, old),
+                    new: ImagePane::new(kind, new),
+                };
+                self.state.update(cx, |state, cx| state.set_files([], cx));
                 return;
             }
             FilePatch::Text(text) if text.trim().is_empty() => {
@@ -403,6 +502,9 @@ impl DiffView {
     /// Stages, unstages or discards one hunk, or the selected lines when
     /// `hunk` is `None`.
     fn apply_patch(&mut self, kind: PatchKind, hunk: Option<usize>, cx: &mut Context<Self>) {
+        if self.loaded_ignore_whitespace {
+            return;
+        }
         let Some(patch) = self.patch.clone() else {
             return;
         };
@@ -481,6 +583,16 @@ impl DiffView {
         let mode = self.state.read(cx).mode();
         let source = open.as_ref().map(|open| open.source);
         let has_selection = self.patch.is_some() && self.state.read(cx).selected_lines().is_some();
+        let ignore_whitespace = self.loaded_ignore_whitespace;
+        let lines_disabled = ignore_whitespace || !has_selection;
+        let lines_tooltip = |tooltip: &'static str| {
+            if ignore_whitespace {
+                LINES_NEED_WHITESPACE
+            } else {
+                tooltip
+            }
+        };
+        let showing_image = matches!(self.content, Content::Image { .. });
         h_flex()
             .flex_none()
             .h_10()
@@ -611,14 +723,31 @@ impl DiffView {
                         this.set_layout(layout, cx);
                     })),
             )
+            .when(!showing_image, |this| {
+                this.child(
+                    Button::new("diff-ignore-whitespace")
+                        .small()
+                        .ghost()
+                        .label("Ignore Whitespace")
+                        .selected(ignore_whitespace)
+                        .tooltip("Hide changes that only add or remove spaces")
+                        .on_click(|_, _, cx| {
+                            AppServices::update_settings(cx, |settings| {
+                                settings.diff_ignore_whitespace = !settings.diff_ignore_whitespace
+                            })
+                        }),
+                )
+            })
             .when(source == Some(FileSource::Unstaged), |this| {
                 this.child(
                     Button::new("diff-discard-lines")
                         .small()
                         .ghost()
                         .label("Discard Lines…")
-                        .disabled(!has_selection)
-                        .tooltip("Discard the selected lines from the working tree")
+                        .disabled(lines_disabled)
+                        .tooltip(lines_tooltip(
+                            "Discard the selected lines from the working tree",
+                        ))
                         .on_click(
                             cx.listener(|this, _, window, cx| this.confirm_discard(window, cx)),
                         ),
@@ -628,8 +757,8 @@ impl DiffView {
                         .small()
                         .outline()
                         .label("Stage Lines")
-                        .disabled(!has_selection)
-                        .tooltip("Stage the selected lines")
+                        .disabled(lines_disabled)
+                        .tooltip(lines_tooltip("Stage the selected lines"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.apply_patch(PatchKind::Stage, None, cx)
                         })),
@@ -648,8 +777,8 @@ impl DiffView {
                         .small()
                         .outline()
                         .label("Unstage Lines")
-                        .disabled(!has_selection)
-                        .tooltip("Unstage the selected lines")
+                        .disabled(lines_disabled)
+                        .tooltip(lines_tooltip("Unstage the selected lines"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.apply_patch(PatchKind::Unstage, None, cx)
                         })),
@@ -675,10 +804,7 @@ impl DiffView {
             )
             .into_any_element(),
             Content::TooLarge(bytes) => centered()
-                .child(format!(
-                    "This diff is {:.1} MB.",
-                    *bytes as f64 / (1024. * 1024.)
-                ))
+                .child(format!("This diff is {}.", format_size(*bytes)))
                 .child(
                     Button::new("diff-show-anyway")
                         .outline()
@@ -735,12 +861,61 @@ impl DiffView {
                     })
                     .into_any_element()
             }
+            Content::Image { old, new } => {
+                let muted = cx.theme().muted_foreground;
+                let pane = |id: &'static str, label: &'static str, pane: Option<&ImagePane>| {
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .text_sm()
+                                .child(div().font_semibold().child(label))
+                                .when_some(pane, |this, pane| {
+                                    this.child(
+                                        div().text_color(muted).child(format_size(pane.bytes)),
+                                    )
+                                }),
+                        )
+                        .child(match pane {
+                            Some(pane) => div()
+                                .id(id)
+                                .flex_1()
+                                .min_h_0()
+                                .child(
+                                    img(pane.image.clone())
+                                        .max_w_full()
+                                        .max_h_full()
+                                        .object_fit(ObjectFit::Contain),
+                                )
+                                .into_any_element(),
+                            None => div()
+                                .text_sm()
+                                .text_color(muted)
+                                .child("No image")
+                                .into_any_element(),
+                        })
+                };
+                h_flex()
+                    .size_full()
+                    .items_start()
+                    .gap_4()
+                    .child(pane("diff-image-old", "Before", old.as_ref()))
+                    .child(pane("diff-image-new", "After", new.as_ref()))
+                    .into_any_element()
+            }
             Content::Ready => {
                 let wrap = cx
                     .try_global::<AppServices>()
                     .is_some_and(|services| services.settings.diff_wrap);
                 let source = self.repository.read(cx).open_file().map(|open| open.source);
+                // A patch without whitespace changes doesn't match the index,
+                // so its hunks can't be staged.
                 let patch_kind = match source {
+                    _ if self.loaded_ignore_whitespace => None,
                     Some(FileSource::Unstaged) => Some(PatchKind::Stage),
                     Some(FileSource::Staged) => Some(PatchKind::Unstage),
                     _ => None,
@@ -817,8 +992,13 @@ impl Render for DiffView {
 mod tests {
     use gpui_kit::component::diff::{DiffFile, DiffFileStatus};
     use ryft_git::{
-        FilePatch, commit_file_patch, staged_file_patch, test_support::TestRepo,
+        FilePatch, PatchOptions, commit_file_patch, staged_file_patch, test_support::TestRepo,
         unstaged_file_patch,
+    };
+
+    const DEFAULT: PatchOptions = PatchOptions {
+        force: false,
+        ignore_whitespace: false,
     };
 
     fn parse_one(patch: FilePatch) -> DiffFile {
@@ -862,13 +1042,13 @@ mod tests {
             ("no-newline.txt", DiffFileStatus::Modified),
         ];
         for (path, status) in cases {
-            let file = parse_one(unstaged_file_patch(workdir, path, false).unwrap());
+            let file = parse_one(unstaged_file_patch(workdir, path, DEFAULT).unwrap());
             assert_eq!(file.status(), status, "{path}");
         }
-        let binary = parse_one(unstaged_file_patch(workdir, "binary.bin", false).unwrap());
+        let binary = parse_one(unstaged_file_patch(workdir, "binary.bin", DEFAULT).unwrap());
         assert!(binary.is_binary());
 
-        let renamed = parse_one(staged_file_patch(workdir, "renamed_new.txt", false).unwrap());
+        let renamed = parse_one(staged_file_patch(workdir, "renamed_new.txt", DEFAULT).unwrap());
         assert_eq!(renamed.status(), DiffFileStatus::Renamed);
 
         repo.git(&["add", "-A"]).unwrap();
@@ -882,12 +1062,12 @@ mod tests {
             ("no-newline.txt", DiffFileStatus::Modified),
         ];
         for (path, status) in commit_cases {
-            let file = parse_one(commit_file_patch(workdir, commit, path, false).unwrap());
+            let file = parse_one(commit_file_patch(workdir, commit, path, DEFAULT).unwrap());
             assert_eq!(file.status(), status, "{path}");
         }
-        let binary = parse_one(commit_file_patch(workdir, commit, "binary.bin", false).unwrap());
+        let binary = parse_one(commit_file_patch(workdir, commit, "binary.bin", DEFAULT).unwrap());
         assert!(binary.is_binary());
-        let root = parse_one(commit_file_patch(workdir, base, "modified.txt", false).unwrap());
+        let root = parse_one(commit_file_patch(workdir, base, "modified.txt", DEFAULT).unwrap());
         assert_eq!(root.status(), DiffFileStatus::Added);
     }
 
@@ -959,5 +1139,71 @@ mod tests {
         assert!(!staged.contains("line two"), "{staged}");
         let unstaged = repo.git(&["diff"]).unwrap();
         assert!(unstaged.contains("+line two"), "{unstaged}");
+    }
+
+    #[gpui_kit::test]
+    async fn ignoring_whitespace_hides_hunk_markers(cx: &mut gpui_kit::TestAppContext) {
+        use std::time::Duration;
+
+        use gpui_kit::{
+            AppContext as _,
+            test::{TestAppContextExt as _, TestWindowExt as _},
+        };
+
+        use crate::{
+            keyed_id,
+            repository::{FileSource, OpenFile},
+            workspace::{
+                AppServices,
+                tests::{init_test_app, open_workspace},
+            },
+        };
+
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            init_test_app(config_dir.path(), cx);
+            AppServices::update_settings(cx, |settings| settings.diff_ignore_whitespace = true);
+        });
+        let repo = TestRepo::new().unwrap();
+        let original: String = (1..=20).map(|ix| format!("line {ix}\n")).collect();
+        repo.write("f.txt", &original).unwrap();
+        repo.commit_all("Twenty lines").unwrap();
+        repo.write(
+            "f.txt",
+            &original
+                .replace("line 2\n", "line  2\n")
+                .replace("line 19\n", "line nineteen\n"),
+        )
+        .unwrap();
+
+        let (handle, workspace) = open_workspace(&repo, cx);
+        let timeout = Duration::from_secs(30);
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find(keyed_id("stage-file", "f.txt")).is_some()
+        })
+        .await;
+        let repository = cx.update(|cx| workspace.read(cx).repository().cloned().unwrap());
+        cx.update(|cx| {
+            repository.update(cx, |repository, cx| {
+                repository.set_open_file(
+                    Some(OpenFile {
+                        source: FileSource::Unstaged,
+                        path: "f.txt".into(),
+                        force: false,
+                    }),
+                    cx,
+                )
+            })
+        });
+        cx.wait_for(handle, timeout, |window, _| {
+            !window.find_all(("line", 0usize)).is_empty()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(keyed_id("hunk-marker", "0")).is_none());
+        })
+        .unwrap();
     }
 }

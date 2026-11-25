@@ -20,8 +20,8 @@ pub use conflicts::{
     parse_conflict_markers,
 };
 pub use diff::{
-    FilePatch, MAX_PATCH_BYTES, ParsedPatch, PatchHunk, PatchLine, commit_file_patch, parse_patch,
-    partial_patch, staged_file_patch, unstaged_file_patch,
+    FilePatch, ImageKind, MAX_PATCH_BYTES, ParsedPatch, PatchHunk, PatchLine, PatchOptions,
+    commit_file_patch, parse_patch, partial_patch, staged_file_patch, unstaged_file_patch,
 };
 pub use git2::Oid;
 pub use history::{

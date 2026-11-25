@@ -1,11 +1,12 @@
 use std::{sync::atomic::AtomicBool, time::Instant};
 
 use ryft_git::{
-    ChangeKind, HeadState, RefKind, SequenceState, SubmoduleInfo, SubmoduleState, blame_file,
-    file_history, is_lfs_path, load_commit_details, load_commit_summaries, load_snapshot,
-    load_status, load_topology, search_commits,
+    ChangeKind, FilePatch, HeadState, ImageKind, PatchOptions, RefKind, SequenceState,
+    SubmoduleInfo, SubmoduleState, blame_file, file_history, is_lfs_path, load_commit_details,
+    load_commit_summaries, load_snapshot, load_status, load_topology, search_commits,
+    staged_file_patch,
     test_support::{TestRepo, file_url},
-    uses_lfs,
+    unstaged_file_patch, uses_lfs,
 };
 
 #[test]
@@ -16,6 +17,64 @@ fn detected_git_reports_its_version_number() {
         version.starts_with(|first: char| first.is_ascii_digit()),
         "unexpected version {version:?}"
     );
+}
+
+#[test]
+fn image_files_produce_image_patches() {
+    let repo = TestRepo::new().unwrap();
+    let first = b"\x89PNG\r\n\x1a\n\0one".to_vec();
+    let second = b"\x89PNG\r\n\x1a\n\0two".to_vec();
+    std::fs::write(repo.workdir().join("img.png"), &first).unwrap();
+    repo.commit_all("Add image").unwrap();
+    std::fs::write(repo.workdir().join("img.png"), &second).unwrap();
+
+    let expected = FilePatch::Image {
+        kind: ImageKind::Png,
+        old: Some(first.clone()),
+        new: Some(second.clone()),
+    };
+    let options = PatchOptions::default();
+    assert_eq!(
+        unstaged_file_patch(repo.workdir(), "img.png", options).unwrap(),
+        expected
+    );
+    repo.git(&["add", "img.png"]).unwrap();
+    assert_eq!(
+        staged_file_patch(repo.workdir(), "img.png", options).unwrap(),
+        expected
+    );
+
+    repo.commit_all("Change image").unwrap();
+    std::fs::remove_file(repo.workdir().join("img.png")).unwrap();
+    assert_eq!(
+        unstaged_file_patch(repo.workdir(), "img.png", options).unwrap(),
+        FilePatch::Image {
+            kind: ImageKind::Png,
+            old: Some(second),
+            new: None,
+        }
+    );
+}
+
+#[test]
+fn whitespace_only_changes_disappear_when_ignored() {
+    let repo = TestRepo::new().unwrap();
+    repo.write("a.txt", "a\nb\n").unwrap();
+    repo.commit_all("Add a").unwrap();
+    repo.write("a.txt", "a  \nb\n").unwrap();
+
+    let text = |ignore_whitespace| {
+        let options = PatchOptions {
+            force: false,
+            ignore_whitespace,
+        };
+        match unstaged_file_patch(repo.workdir(), "a.txt", options).unwrap() {
+            FilePatch::Text(text) => text,
+            other => panic!("unexpected patch {other:?}"),
+        }
+    };
+    assert!(text(true).trim().is_empty(), "{}", text(true));
+    assert!(!text(false).trim().is_empty());
 }
 
 #[test]
