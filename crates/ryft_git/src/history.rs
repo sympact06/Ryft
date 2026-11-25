@@ -1,10 +1,11 @@
 use std::{
     collections::HashMap,
+    io,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use git2::{DiffFindOptions, Oid, Repository, Sort};
+use git2::{Delta, DiffFindOptions, Oid, Repository, Sort};
 use smallvec::SmallVec;
 
 use crate::{
@@ -120,53 +121,95 @@ fn summarize(commit: &git2::Commit<'_>) -> CommitSummary {
     }
 }
 
-/// Commits reachable from HEAD that changed `path`, newest first. A merge is
-/// listed only when the file differs from every parent, like `git log`'s
-/// default history simplification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileHistoryEntry {
+    pub commit: CommitSummary,
+    /// The file's path in this commit, which is an older name for commits
+    /// before a rename.
+    pub path: String,
+}
+
+/// Commits reachable from HEAD that changed `path`, newest first, following
+/// the file back through renames. A merge is listed only when the file
+/// differs from every parent, like `git log`'s default history simplification.
 pub fn file_history(
     workdir: &Path,
     path: &str,
     limit: usize,
-) -> Result<Vec<CommitSummary>, GitError> {
+) -> Result<Vec<FileHistoryEntry>, GitError> {
     let repository = Repository::open(workdir)?;
     let Ok(head) = repository.head().and_then(|head| head.peel_to_commit()) else {
         return Ok(Vec::new());
     };
-    let file = Path::new(path);
-    let entry_at = |commit: &git2::Commit<'_>| -> Result<Option<Oid>, GitError> {
-        Ok(commit.tree()?.get_path(file).ok().map(|entry| entry.id()))
+    let entry_at = |commit: &git2::Commit<'_>, file: &str| -> Result<Option<Oid>, GitError> {
+        Ok(commit
+            .tree()?
+            .get_path(Path::new(file))
+            .ok()
+            .map(|entry| entry.id()))
     };
+    let mut file = path.to_string();
     let mut walk = repository.revwalk()?;
     walk.set_sorting(Sort::TOPOLOGICAL | Sort::TIME)?;
     walk.push(head.id())?;
-    let mut commits = Vec::new();
+    let mut entries = Vec::new();
     for oid in walk {
         let commit = repository.find_commit(oid?)?;
-        let entry = entry_at(&commit)?;
+        let entry = entry_at(&commit, &file)?;
         let changed = if commit.parent_count() == 0 {
             entry.is_some()
         } else {
             let mut differs_from_all = true;
             for parent in commit.parents() {
-                if entry_at(&parent)? == entry {
+                if entry_at(&parent, &file)? == entry {
                     differs_from_all = false;
                     break;
                 }
             }
             differs_from_all
         };
-        if changed {
-            commits.push(summarize(&commit));
-            if commits.len() == limit {
-                break;
-            }
+        if !changed {
+            continue;
+        }
+        entries.push(FileHistoryEntry {
+            commit: summarize(&commit),
+            path: file.clone(),
+        });
+        if entries.len() == limit {
+            break;
+        }
+        if entry.is_some()
+            && commit.parent_count() > 0
+            && entry_at(&commit.parent(0)?, &file)?.is_none()
+            && let Some(old_path) = renamed_from(&repository, &commit, &file)?
+        {
+            file = old_path;
         }
     }
-    Ok(commits)
+    Ok(entries)
+}
+
+/// The path `file` had before `commit` renamed it from its first parent.
+fn renamed_from(
+    repository: &Repository,
+    commit: &git2::Commit<'_>,
+    file: &str,
+) -> Result<Option<String>, GitError> {
+    let parent_tree = commit.parent(0)?.tree()?;
+    let mut diff = repository.diff_tree_to_tree(Some(&parent_tree), Some(&commit.tree()?), None)?;
+    diff.find_similar(Some(DiffFindOptions::new().renames(true)))?;
+    Ok(diff
+        .deltas()
+        .find(|delta| {
+            delta.status() == Delta::Renamed
+                && delta.new_file().path_bytes() == Some(file.as_bytes())
+        })
+        .and_then(|delta| delta.old_file().path_bytes().map(lossy)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlameLine {
+    /// Zero for a line that isn't committed yet.
     pub oid: Oid,
     pub author_name: String,
     pub author_time: i64,
@@ -176,37 +219,86 @@ pub struct BlameLine {
     pub starts_block: bool,
 }
 
-/// Blames the committed (HEAD) version of `path`.
+/// Like git, treats a NUL in the first 8000 bytes as a sign of binary content.
+fn looks_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(8000).any(|byte| *byte == 0)
+}
+
+fn contains_crlf(bytes: &[u8]) -> bool {
+    bytes.windows(2).any(|pair| pair == b"\r\n")
+}
+
+fn crlf_to_lf(bytes: &[u8]) -> Vec<u8> {
+    bytes
+        .iter()
+        .enumerate()
+        .filter(|(ix, byte)| !(**byte == b'\r' && bytes.get(ix + 1) == Some(&b'\n')))
+        .map(|(_, byte)| *byte)
+        .collect()
+}
+
+/// Blames the working-tree version of `path`. Lines that aren't committed
+/// yet have a zero oid; a file deleted from the working tree is blamed as
+/// committed in HEAD.
 pub fn blame_file(workdir: &Path, path: &str) -> Result<Vec<BlameLine>, GitError> {
     let repository = Repository::open(workdir)?;
     let file = Path::new(path);
-    let blob = repository
-        .head()?
-        .peel_to_tree()?
-        .get_path(file)?
-        .to_object(&repository)?
-        .peel_to_blob()?;
-    if blob.is_binary() {
-        return Err(GitError::Invalid(format!("{path} is a binary file")));
-    }
-    let text = lossy(blob.content());
-    let lines: Vec<&str> = text.lines().collect();
-    let blame = repository.blame_file(file, None)?;
+    let blob = match repository.head().and_then(|head| head.peel_to_tree()) {
+        Ok(tree) => match tree.get_path(file) {
+            Ok(entry) => Some(entry.to_object(&repository)?.peel_to_blob()?),
+            Err(_) => None,
+        },
+        Err(_) => None,
+    };
+    let working = match std::fs::read(workdir.join(file)) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let binary = || GitError::Invalid(format!("{path} is a binary file"));
     let mut summaries: HashMap<Oid, CommitSummary> = HashMap::new();
-    let mut owners: Vec<Option<Oid>> = vec![None; lines.len()];
-    for hunk in blame.iter() {
-        let oid = hunk.final_commit_id();
-        let start = hunk.final_start_line().saturating_sub(1);
-        for owner in owners.iter_mut().skip(start).take(hunk.lines_in_hunk()) {
-            *owner = Some(oid);
+    let (text, owners) = match (blob, working) {
+        (None, None) => {
+            return Err(GitError::Invalid(format!(
+                "{path} isn't in HEAD or the working tree"
+            )));
         }
-        if let std::collections::hash_map::Entry::Vacant(entry) = summaries.entry(oid) {
-            entry.insert(summarize(&repository.find_commit(oid)?));
+        (Some(blob), None) => {
+            if blob.is_binary() {
+                return Err(binary());
+            }
+            let text = lossy(blob.content());
+            let blame = repository.blame_file(file, None)?;
+            let owners = blame_owners(&repository, &blame, text.lines().count(), &mut summaries)?;
+            (text, owners)
         }
-    }
+        (None, Some(bytes)) => {
+            if looks_binary(&bytes) {
+                return Err(binary());
+            }
+            let text = lossy(&bytes);
+            let owners = vec![None; text.lines().count()];
+            (text, owners)
+        }
+        (Some(blob), Some(mut bytes)) => {
+            if blob.is_binary() || looks_binary(&bytes) {
+                return Err(binary());
+            }
+            // With `core.autocrlf` the working file has CRLF line endings that
+            // the committed blob doesn't; every line would look changed.
+            if !contains_crlf(blob.content()) && contains_crlf(&bytes) {
+                bytes = crlf_to_lf(&bytes);
+            }
+            let committed = repository.blame_file(file, None)?;
+            let blame = committed.blame_buffer(&bytes)?;
+            let text = lossy(&bytes);
+            let owners = blame_owners(&repository, &blame, text.lines().count(), &mut summaries)?;
+            (text, owners)
+        }
+    };
     let mut previous = None;
-    Ok(lines
-        .iter()
+    Ok(text
+        .lines()
         .zip(owners)
         .map(|(line, owner)| {
             let oid = owner.unwrap_or(Oid::ZERO_SHA1);
@@ -227,6 +319,30 @@ pub fn blame_file(workdir: &Path, path: &str) -> Result<Vec<BlameLine>, GitError
             }
         })
         .collect())
+}
+
+/// The commit of each of the `lines` lines, `None` where it isn't committed.
+fn blame_owners(
+    repository: &Repository,
+    blame: &git2::Blame<'_>,
+    lines: usize,
+    summaries: &mut HashMap<Oid, CommitSummary>,
+) -> Result<Vec<Option<Oid>>, GitError> {
+    let mut owners: Vec<Option<Oid>> = vec![None; lines];
+    for hunk in blame.iter() {
+        let oid = hunk.final_commit_id();
+        if oid.is_zero() {
+            continue;
+        }
+        let start = hunk.final_start_line().saturating_sub(1);
+        for owner in owners.iter_mut().skip(start).take(hunk.lines_in_hunk()) {
+            *owner = Some(oid);
+        }
+        if let std::collections::hash_map::Entry::Vacant(entry) = summaries.entry(oid) {
+            entry.insert(summarize(&repository.find_commit(oid)?));
+        }
+    }
+    Ok(owners)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

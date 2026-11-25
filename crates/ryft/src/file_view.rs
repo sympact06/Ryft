@@ -15,7 +15,7 @@ use gpui_kit::{
     Styled as _, Subscription, Task, UniformListScrollHandle, Window, div,
     prelude::FluentBuilder as _, px, uniform_list,
 };
-use ryft_git::{BlameLine, CommitSummary, blame_file, file_history};
+use ryft_git::{BlameLine, FileHistoryEntry, blame_file, file_history};
 
 use crate::{
     ResultExt as _,
@@ -34,7 +34,7 @@ pub fn init(cx: &mut App) {
 }
 
 enum Loaded {
-    History(Arc<Vec<CommitSummary>>),
+    History(Arc<Vec<FileHistoryEntry>>),
     Blame(Arc<Vec<BlameLine>>),
 }
 
@@ -49,7 +49,9 @@ pub struct FileView {
     repository: Entity<Repository>,
     focus_handle: FocusHandle,
     scroll: UniformListScrollHandle,
-    loaded_for: Option<(FileInspection, u64)>,
+    /// The inspection, the refs fingerprint and, for blame, the working-tree
+    /// status it was loaded for.
+    loaded_for: Option<(FileInspection, u64, usize)>,
     content: Content,
     load_task: Task<()>,
     _subscription: Subscription,
@@ -84,14 +86,20 @@ impl FileView {
         let fingerprint = repository
             .snapshot()
             .map_or(0, |snapshot| snapshot.refs_fingerprint);
-        let key = (inspection.clone(), fingerprint);
+        // Blame includes uncommitted lines, so it reloads with the working tree.
+        let status = if inspection.blame {
+            Arc::as_ptr(repository.status()) as usize
+        } else {
+            0
+        };
+        let key = (inspection.clone(), fingerprint, status);
         if self.loaded_for.as_ref() == Some(&key) {
             return;
         }
         let same_file = self
             .loaded_for
             .as_ref()
-            .is_some_and(|(loaded, _)| *loaded == inspection);
+            .is_some_and(|(loaded, _, _)| *loaded == inspection);
         self.loaded_for = Some(key);
         if !same_file {
             self.content = Content::Loading;
@@ -186,11 +194,11 @@ impl FileView {
 
     fn render_history(
         &self,
-        commits: Arc<Vec<CommitSummary>>,
+        entries: Arc<Vec<FileHistoryEntry>>,
         path: String,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        if commits.is_empty() {
+        if entries.is_empty() {
             return div()
                 .p_4()
                 .text_sm()
@@ -200,7 +208,7 @@ impl FileView {
         }
         let repository = self.repository.clone();
         let selection = repository.read(cx).selection();
-        let count = commits.len();
+        let count = entries.len();
         div()
             .relative()
             .size_full()
@@ -210,11 +218,14 @@ impl FileView {
                     count,
                     move |range: Range<usize>, _, cx: &mut App| {
                         range
-                            .filter_map(|ix| commits.get(ix))
-                            .map(|commit| {
+                            .filter_map(|ix| entries.get(ix))
+                            .map(|entry| {
+                                let commit = &entry.commit;
                                 let oid = commit.oid;
                                 let repository = repository.clone();
-                                let path = path.clone();
+                                let entry_path = entry.path.clone();
+                                let renamed =
+                                    (entry.path != path).then(|| format!("as {}", entry.path));
                                 ListItem::new(keyed_id("file-history-row", oid.to_string()))
                                     .selected(selection == Some(Selection::Commit(oid)))
                                     .h(px(28.))
@@ -225,11 +236,27 @@ impl FileView {
                                             .gap_3()
                                             .text_sm()
                                             .child(
-                                                div()
+                                                h_flex()
                                                     .flex_1()
                                                     .min_w_0()
-                                                    .truncate()
-                                                    .child(commit.summary.clone()),
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .child(commit.summary.clone()),
+                                                    )
+                                                    .when_some(renamed, |this, renamed| {
+                                                        this.child(
+                                                            div()
+                                                                .flex_none()
+                                                                .text_xs()
+                                                                .text_color(
+                                                                    cx.theme().muted_foreground,
+                                                                )
+                                                                .child(renamed),
+                                                        )
+                                                    }),
                                             )
                                             .child(
                                                 h_flex()
@@ -270,7 +297,7 @@ impl FileView {
                                             ),
                                     )
                                     .on_click(move |_, _, cx| {
-                                        let path = path.clone();
+                                        let path = entry_path.clone();
                                         repository.update(cx, |repository, cx| {
                                             repository.select(Selection::Commit(oid), cx);
                                             repository.set_open_file(
@@ -313,11 +340,14 @@ impl FileView {
                                 let oid = line.oid;
                                 let repository = repository.clone();
                                 let annotation = line.starts_block.then(|| {
-                                    h_flex()
+                                    let row = h_flex()
                                         .id(keyed_id("blame-commit", ix.to_string()))
                                         .w_full()
-                                        .gap_2()
-                                        .cursor_pointer()
+                                        .gap_2();
+                                    if oid.is_zero() {
+                                        return row.child("Not committed yet");
+                                    }
+                                    row.cursor_pointer()
                                         .child(
                                             div()
                                                 .flex_none()
@@ -414,8 +444,8 @@ impl Render for FileView {
                         .child(message.clone()),
                 )
                 .into_any_element(),
-            Content::Ready(Loaded::History(commits)) => self
-                .render_history(commits.clone(), inspection.path.clone(), cx)
+            Content::Ready(Loaded::History(entries)) => self
+                .render_history(entries.clone(), inspection.path.clone(), cx)
                 .into_any_element(),
             Content::Ready(Loaded::Blame(lines)) => {
                 self.render_blame(lines.clone()).into_any_element()
@@ -519,6 +549,60 @@ mod tests {
         cx.update(|cx| repository.update(cx, |repository, cx| repository.set_open_file(None, cx)));
         cx.wait_for(handle, timeout, |window, _| {
             window.try_find("file-view-back").is_some()
+        })
+        .await;
+    }
+
+    #[gpui_kit::test]
+    async fn history_rows_before_a_rename_open_the_old_path(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_app(config_dir.path(), cx));
+        let repo = TestRepo::new().unwrap();
+        let body: String = (1..=20).map(|ix| format!("line {ix}\n")).collect();
+        repo.write("a.txt", &body).unwrap();
+        repo.commit_all("Add a").unwrap();
+        repo.write("a.txt", &format!("{body}line 21\n")).unwrap();
+        let before_rename = repo.commit_all("Change a").unwrap();
+        repo.git(&["mv", "a.txt", "b.txt"]).unwrap();
+        let renamed = repo.commit_all("Rename a to b").unwrap();
+
+        let (handle, workspace) = open_workspace(&repo, cx);
+        let timeout = Duration::from_secs(30);
+        cx.wait_for(handle, timeout, |window, _| {
+            window
+                .try_find(keyed_id("commit-row", renamed.to_string()))
+                .is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_action(
+                Box::new(crate::InspectFile {
+                    path: "b.txt".into(),
+                    blame: false,
+                }),
+                cx,
+            )
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |window, _| {
+            window
+                .try_find(keyed_id("file-history-row", before_rename.to_string()))
+                .is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.click(keyed_id("file-history-row", before_rename.to_string()), cx)
+        })
+        .unwrap();
+        let repository = cx.update(|cx| workspace.read(cx).repository().cloned().unwrap());
+        cx.wait_for(handle, timeout, |_, cx| {
+            repository.read(cx).open_file()
+                == Some(&OpenFile {
+                    source: FileSource::Commit(before_rename),
+                    path: "a.txt".into(),
+                    force: false,
+                })
         })
         .await;
     }

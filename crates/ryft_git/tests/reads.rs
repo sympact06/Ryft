@@ -90,7 +90,7 @@ fn file_history_and_blame_follow_the_commits_that_touched_a_file() {
     let history = file_history(repo.workdir(), "a.txt", 100).unwrap();
     let subjects: Vec<_> = history
         .iter()
-        .map(|commit| commit.summary.as_str())
+        .map(|entry| entry.commit.summary.as_str())
         .collect();
     assert_eq!(subjects, ["Change a", "Add a"]);
     assert_eq!(file_history(repo.workdir(), "a.txt", 1).unwrap().len(), 1);
@@ -115,6 +115,72 @@ fn file_history_and_blame_follow_the_commits_that_touched_a_file() {
     );
     assert_eq!(blame[1].summary, "Change a");
     assert_eq!(blame[1].author_name, "Ryft Test");
+}
+
+#[test]
+fn file_history_follows_renames() {
+    let repo = TestRepo::new().unwrap();
+    let body: String = (1..=20).map(|ix| format!("line {ix}\n")).collect();
+    repo.write("a.txt", &body).unwrap();
+    let c1 = repo.commit_all("Add a").unwrap();
+    repo.write("a.txt", &format!("{body}line 21\n")).unwrap();
+    let c2 = repo.commit_all("Change a").unwrap();
+    repo.git(&["mv", "a.txt", "b.txt"]).unwrap();
+    let c3 = repo.commit_all("Rename a to b").unwrap();
+    repo.write("b.txt", &format!("{body}line 21\nline 22\n"))
+        .unwrap();
+    let c4 = repo.commit_all("Change b").unwrap();
+
+    let history = file_history(repo.workdir(), "b.txt", 100).unwrap();
+    let entries: Vec<_> = history
+        .iter()
+        .map(|entry| (entry.commit.oid, entry.path.as_str()))
+        .collect();
+    assert_eq!(
+        entries,
+        [(c4, "b.txt"), (c3, "b.txt"), (c2, "a.txt"), (c1, "a.txt")]
+    );
+}
+
+#[test]
+fn blame_marks_uncommitted_lines() {
+    let repo = TestRepo::new().unwrap();
+    repo.write("a.txt", "one\ntwo\n").unwrap();
+    let first = repo.commit_all("Add a").unwrap();
+    repo.write("a.txt", "one\nTWO\nthree\n").unwrap();
+
+    let zero = ryft_git::Oid::ZERO_SHA1;
+    let owners = |path: &str| -> Vec<(String, ryft_git::Oid)> {
+        blame_file(repo.workdir(), path)
+            .unwrap()
+            .into_iter()
+            .map(|line| (line.text, line.oid))
+            .collect()
+    };
+    assert_eq!(
+        owners("a.txt"),
+        [
+            ("one".to_string(), first),
+            ("TWO".to_string(), zero),
+            ("three".to_string(), zero),
+        ]
+    );
+    let uncommitted = blame_file(repo.workdir(), "a.txt").unwrap();
+    assert!(uncommitted[1].starts_block && !uncommitted[2].starts_block);
+    assert_eq!(uncommitted[1].author_name, "");
+
+    repo.write("new.txt", "fresh\nlines\n").unwrap();
+    assert_eq!(
+        owners("new.txt"),
+        [("fresh".to_string(), zero), ("lines".to_string(), zero)]
+    );
+
+    std::fs::remove_file(repo.workdir().join("a.txt")).unwrap();
+    assert_eq!(
+        owners("a.txt"),
+        [("one".to_string(), first), ("two".to_string(), first)]
+    );
+    assert!(blame_file(repo.workdir(), "missing.txt").is_err());
 }
 
 #[test]

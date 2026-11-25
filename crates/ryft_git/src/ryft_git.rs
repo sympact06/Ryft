@@ -25,9 +25,9 @@ pub use diff::{
 };
 pub use git2::Oid;
 pub use history::{
-    BlameLine, CommitDetails, CommitSummary, RangeCommit, Signature, Topology, blame_file,
-    file_history, load_commit_details, load_commit_summaries, load_rebase_range, load_topology,
-    parent_count, search_commits,
+    BlameLine, CommitDetails, CommitSummary, FileHistoryEntry, RangeCommit, Signature, Topology,
+    blame_file, file_history, load_commit_details, load_commit_summaries, load_rebase_range,
+    load_topology, parent_count, search_commits,
 };
 pub use operations::{
     ConflictSide, HelperCommands, Operation, OperationOutcome, PatchKind, PullStrategy,
