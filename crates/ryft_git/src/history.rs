@@ -10,6 +10,7 @@ use smallvec::SmallVec;
 
 use crate::{
     GitError,
+    operations::{RebaseAction, RebaseEntry},
     status::{ChangedFile, changed_files, lossy},
 };
 
@@ -403,6 +404,105 @@ pub fn load_rebase_range(workdir: &Path, base: Oid) -> Result<Option<Vec<RangeCo
         })
         .collect::<Result<Vec<_>, GitError>>()?;
     Ok(Some(commits))
+}
+
+/// The commits an edit of one commit rewrites: everything after `base` up to
+/// HEAD, oldest first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditRange {
+    pub base: Oid,
+    pub commits: Vec<RangeCommit>,
+}
+
+/// Why a commit can't be reworded, squashed, fixed up or dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditRefusal {
+    RootCommit,
+    ParentIsRoot,
+    MergeCommit,
+    NotOnCurrentBranch,
+    MergeInRange,
+}
+
+impl EditRefusal {
+    pub fn message(self) -> &'static str {
+        match self {
+            EditRefusal::RootCommit => {
+                "The first commit of the repository can't be changed this way."
+            }
+            EditRefusal::ParentIsRoot => {
+                "A commit can't be folded into the first commit of the repository this way."
+            }
+            EditRefusal::MergeCommit => "Merge commits can't be changed this way.",
+            EditRefusal::NotOnCurrentBranch => "Choose a commit of the current branch.",
+            EditRefusal::MergeInRange => {
+                "The commits after this one include a merge, which interactive rebase can't keep."
+            }
+        }
+    }
+}
+
+/// The rebase range for editing `target`. With `fold_into_parent` (squash and
+/// fixup) the range also includes `target`'s parent, which it is folded into.
+pub fn load_edit_range(
+    workdir: &Path,
+    target: Oid,
+    fold_into_parent: bool,
+) -> Result<Result<EditRange, EditRefusal>, GitError> {
+    let repository = Repository::open(workdir)?;
+    let commit = repository.find_commit(target)?;
+    match commit.parent_count() {
+        0 => return Ok(Err(EditRefusal::RootCommit)),
+        1 => {}
+        _ => return Ok(Err(EditRefusal::MergeCommit)),
+    }
+    let parent = commit.parent(0)?;
+    let base = if fold_into_parent {
+        match parent.parent_count() {
+            0 => return Ok(Err(EditRefusal::ParentIsRoot)),
+            1 => parent.parent_id(0)?,
+            _ => return Ok(Err(EditRefusal::MergeCommit)),
+        }
+    } else {
+        parent.id()
+    };
+    let Some(commits) = load_rebase_range(workdir, base)? else {
+        return Ok(Err(EditRefusal::NotOnCurrentBranch));
+    };
+    if !commits.iter().any(|commit| commit.oid == target) {
+        return Ok(Err(EditRefusal::NotOnCurrentBranch));
+    }
+    if commits.iter().any(|commit| commit.parent_count > 1) {
+        return Ok(Err(EditRefusal::MergeInRange));
+    }
+    Ok(Ok(EditRange { base, commits }))
+}
+
+/// The rebase plan that applies `action` to `target` and keeps every other
+/// commit of `range`.
+pub fn edit_entries(
+    range: &EditRange,
+    target: Oid,
+    action: RebaseAction,
+    new_message: Option<String>,
+) -> Vec<RebaseEntry> {
+    range
+        .commits
+        .iter()
+        .map(|commit| {
+            let is_target = commit.oid == target;
+            RebaseEntry {
+                action: if is_target {
+                    action
+                } else {
+                    RebaseAction::Pick
+                },
+                oid: commit.oid,
+                summary: commit.summary.clone(),
+                new_message: if is_target { new_message.clone() } else { None },
+            }
+        })
+        .collect()
 }
 
 pub fn parent_count(workdir: &Path, oid: Oid) -> Result<usize, GitError> {

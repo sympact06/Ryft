@@ -313,6 +313,22 @@ pub struct CompareWithHead {
     pub oid: SharedString,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CommitEdit {
+    Reword,
+    Squash,
+    Fixup,
+    Drop,
+}
+
+/// Rewords, squashes or fixes up into its parent, or drops the commit `oid`.
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct EditCommit {
+    pub oid: SharedString,
+    pub edit: CommitEdit,
+}
+
 pub trait ResultExt<T> {
     fn log_err(self) -> Option<T>;
 }

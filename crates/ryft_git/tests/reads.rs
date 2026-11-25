@@ -1,10 +1,10 @@
 use std::{sync::atomic::AtomicBool, time::Instant};
 
 use ryft_git::{
-    ChangeKind, FilePatch, HeadState, ImageKind, PatchOptions, RefKind, SequenceState,
+    ChangeKind, EditRefusal, FilePatch, HeadState, ImageKind, PatchOptions, RefKind, SequenceState,
     SubmoduleInfo, SubmoduleState, blame_file, compare_file_patch, file_history, is_lfs_path,
-    load_commit_details, load_commit_summaries, load_compare, load_snapshot, load_status,
-    load_topology, search_commits, staged_file_patch,
+    load_commit_details, load_commit_summaries, load_compare, load_edit_range, load_snapshot,
+    load_status, load_topology, search_commits, staged_file_patch,
     test_support::{TestRepo, file_url},
     unstaged_file_patch, uses_lfs,
 };
@@ -212,6 +212,38 @@ fn compare_lists_changes_between_two_commits() {
         panic!("expected a text patch");
     };
     assert!(patch.contains("+two"), "{patch}");
+}
+
+#[test]
+fn commit_edits_refuse_commits_they_cannot_rewrite() {
+    let repo = TestRepo::new().unwrap();
+    repo.write("a.txt", "one\n").unwrap();
+    let root = repo.commit_all("Root").unwrap();
+    repo.write("a.txt", "two\n").unwrap();
+    let second = repo.commit_all("Second").unwrap();
+    repo.git(&["checkout", "-q", "-b", "side"]).unwrap();
+    repo.write("side.txt", "side\n").unwrap();
+    let side = repo.commit_all("Side").unwrap();
+    repo.git(&["checkout", "-q", "-"]).unwrap();
+    repo.write("main.txt", "main\n").unwrap();
+    let main = repo.commit_all("Main").unwrap();
+    repo.git(&["merge", "-q", "--no-ff", "-m", "Merge side", "side"])
+        .unwrap();
+    let merge = repo.head().unwrap();
+
+    let refusal = |target, fold| load_edit_range(repo.workdir(), target, fold).unwrap().err();
+    assert_eq!(refusal(root, false), Some(EditRefusal::RootCommit));
+    assert_eq!(refusal(second, true), Some(EditRefusal::ParentIsRoot));
+    assert_eq!(refusal(merge, false), Some(EditRefusal::MergeCommit));
+    assert_eq!(refusal(main, false), Some(EditRefusal::MergeInRange));
+
+    repo.git(&["reset", "-q", "--hard", "HEAD~1"]).unwrap();
+    assert_eq!(refusal(side, false), Some(EditRefusal::NotOnCurrentBranch));
+    let range = load_edit_range(repo.workdir(), main, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(range.base, second);
+    assert_eq!(range.commits.len(), 1);
 }
 
 #[test]

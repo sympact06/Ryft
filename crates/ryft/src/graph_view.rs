@@ -29,8 +29,8 @@ use ryft_git::{RefKind, RefLabel, ResetMode, search_commits};
 use ryft_graph::{GraphRow, Half};
 
 use crate::{
-    CheckoutCommit, CherryPickCommit, CopyText, CreateTagAt, InteractiveRebaseFrom, NewBranchAt,
-    ResetTo, ResultExt as _, RevertCommit,
+    CheckoutCommit, CherryPickCommit, CommitEdit, CopyText, CreateTagAt, EditCommit,
+    InteractiveRebaseFrom, NewBranchAt, ResetTo, ResultExt as _, RevertCommit,
     github::GitHubRepository,
     github_view, keyed_id,
     repository::{Repository, RowContent, Selection, short_sha},
@@ -44,7 +44,15 @@ fn commit_menu(
     label: &SharedString,
     message: &SharedString,
     is_head: bool,
+    parent_count: usize,
 ) -> PopupMenu {
+    let edit = |edit| {
+        Box::new(EditCommit {
+            oid: oid.clone(),
+            edit,
+        })
+    };
+    let not_editable = parent_count != 1;
     menu.action_context(focus)
         .menu(
             "Create Branch Here…",
@@ -94,6 +102,14 @@ fn commit_menu(
             Box::new(InteractiveRebaseFrom { oid: oid.clone() }),
             is_head,
         )
+        .menu_with_disabled("Reword…", edit(CommitEdit::Reword), not_editable)
+        .menu_with_disabled(
+            "Squash into Parent…",
+            edit(CommitEdit::Squash),
+            not_editable,
+        )
+        .menu_with_disabled("Fixup into Parent…", edit(CommitEdit::Fixup), not_editable)
+        .menu_with_disabled("Drop Commit…", edit(CommitEdit::Drop), not_editable)
         .separator()
         .menu("Copy SHA", Box::new(CopyText { text: oid.clone() }))
         .menu(
@@ -507,6 +523,7 @@ impl GraphView {
                 _ => NodeKind::Commit,
             };
             let node_color = lane_color(graph_row.node_color);
+            let parent_count = usize::from(graph_row.parent_count);
             let graph = graph_cell(graph_row, display, node, wip, graph_width);
             let element = match content {
                 RowContent::Wip => ListItem::new("wip-row")
@@ -653,7 +670,15 @@ impl GraphView {
                             let message: SharedString = summary.summary.clone().into();
                             let is_head = node == NodeKind::Head;
                             move |menu, _, _| {
-                                commit_menu(menu, focus.clone(), &oid, &label, &message, is_head)
+                                commit_menu(
+                                    menu,
+                                    focus.clone(),
+                                    &oid,
+                                    &label,
+                                    &message,
+                                    is_head,
+                                    parent_count,
+                                )
                             }
                         })
                         .into_any_element()

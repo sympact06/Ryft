@@ -11,7 +11,7 @@ use gpui_kit::{
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
     div, prelude::FluentBuilder as _, px,
 };
-use ryft_git::{Oid, Operation, RangeCommit, RebaseAction, RebaseEntry};
+use ryft_git::{EditRange, Oid, Operation, RangeCommit, RebaseAction, RebaseEntry, edit_entries};
 
 use crate::{
     ResultExt as _,
@@ -274,6 +274,65 @@ pub fn open_rebase_editor(
                 let operation = Operation::InteractiveRebase {
                     base: editor.base,
                     entries: editor.entries(cx),
+                    helpers: helper_commands(&program),
+                };
+                repository.update(cx, |repository, cx| repository.run(operation, cx));
+                true
+            })
+    });
+}
+
+/// Opens a dialog that rewrites the message of `target`, one of the commits of
+/// `range`.
+pub fn open_reword_dialog(
+    repository: Entity<Repository>,
+    range: EditRange,
+    target: Oid,
+    published: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let message = range
+        .commits
+        .iter()
+        .find(|commit| commit.oid == target)
+        .map(|commit| commit.message.trim_end().to_string())
+        .unwrap_or_default();
+    let editor = cx.new(|cx| {
+        TextareaState::new(window, cx)
+            .auto_grow(3, 10)
+            .default_value(message)
+    });
+    let title: SharedString = format!("Reword {}", short_sha(target)).into();
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let ok_editor = editor.clone();
+        let repository = repository.clone();
+        let range = range.clone();
+        dialog
+            .title(title.clone())
+            .w(px(560.))
+            .when(published, |dialog| {
+                dialog.child(
+                    div()
+                        .pb_2()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("These commits were already pushed, so the branch will need a force push."),
+                )
+            })
+            .child(Textarea::new(&editor))
+            .footer(dialog_buttons("Reword"))
+            .on_ok(move |_, _, cx| {
+                let message = ok_editor.read(cx).value().to_string();
+                if message.trim().is_empty() {
+                    return false;
+                }
+                let Some(program) = AppServices::global(cx).helper_program.clone() else {
+                    return false;
+                };
+                let operation = Operation::InteractiveRebase {
+                    base: range.base,
+                    entries: edit_entries(&range, target, RebaseAction::Reword, Some(message)),
                     helpers: helper_commands(&program),
                 };
                 repository.update(cx, |repository, cx| repository.run(operation, cx));

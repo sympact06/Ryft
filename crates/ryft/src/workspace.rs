@@ -2156,6 +2156,127 @@ impl Workspace {
         .detach();
     }
 
+    /// Rewords, squashes, fixes up or drops `oid` with an interactive rebase
+    /// of the commits after it.
+    fn edit_commit(
+        &mut self,
+        oid: &str,
+        edit: crate::CommitEdit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::CommitEdit;
+
+        let Some(repository) = self.repository().cloned() else {
+            return;
+        };
+        let Ok(target) = Oid::from_str(oid) else {
+            return;
+        };
+        let workdir = repository.read(cx).workdir().to_path_buf();
+        let fold_into_parent = matches!(edit, CommitEdit::Squash | CommitEdit::Fixup);
+        let range = cx.background_spawn(async move {
+            ryft_git::load_edit_range(&workdir, target, fold_into_parent)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let range = range.await;
+            this.update_in(cx, |this, window, cx| {
+                let title = match edit {
+                    CommitEdit::Reword => "Reword Commit",
+                    CommitEdit::Squash => "Squash Commit",
+                    CommitEdit::Fixup => "Fixup Commit",
+                    CommitEdit::Drop => "Drop Commit",
+                };
+                let range = match range {
+                    Ok(Ok(range)) => range,
+                    Ok(Err(refusal)) => {
+                        window.push_notification(
+                            Notification::warning(refusal.message()).title(title),
+                            cx,
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        window.push_notification(
+                            Notification::warning(error.to_string()).title(title),
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                let published = repository
+                    .read(cx)
+                    .snapshot()
+                    .is_some_and(|snapshot| snapshot.head_is_published);
+                if edit == CommitEdit::Reword {
+                    rebase_editor::open_reword_dialog(
+                        repository, range, target, published, window, cx,
+                    );
+                    return;
+                }
+                let Some(program) = AppServices::global(cx).helper_program.clone() else {
+                    window.push_notification(
+                        Notification::error(
+                            "Ryft can't find its own executable to run the rebase.",
+                        )
+                        .title(title),
+                        cx,
+                    );
+                    return;
+                };
+                let label = this.commit_label(target, cx);
+                let parent_label = range
+                    .commits
+                    .first()
+                    .map(|parent| this.commit_label(parent.oid, cx))
+                    .unwrap_or_default();
+                let (confirmation, action, description) = match edit {
+                    CommitEdit::Squash => (
+                        dialogs::Confirmation::new(
+                            format!("Squash {label} into {parent_label}?"),
+                            "Squash",
+                        ),
+                        ryft_git::RebaseAction::Squash,
+                        "The two commits become one with both messages.",
+                    ),
+                    CommitEdit::Fixup => (
+                        dialogs::Confirmation::new(
+                            format!("Fold {label} into {parent_label}?"),
+                            "Fixup",
+                        ),
+                        ryft_git::RebaseAction::Fixup,
+                        "The two commits become one with the parent's message.",
+                    ),
+                    CommitEdit::Drop | CommitEdit::Reword => (
+                        dialogs::Confirmation::new(format!("Drop {label}?"), "Drop").danger(),
+                        ryft_git::RebaseAction::Drop,
+                        "Its changes are removed from the branch.",
+                    ),
+                };
+                let mut description = description.to_string();
+                if published {
+                    description.push_str(
+                        " These commits were already pushed, so the branch will need a force push.",
+                    );
+                }
+                let operation = Operation::InteractiveRebase {
+                    base: range.base,
+                    entries: ryft_git::edit_entries(&range, target, action, None),
+                    helpers: crate::git_helpers::helper_commands(&program),
+                };
+                dialogs::confirm_operation(
+                    repository,
+                    confirmation.description(description),
+                    operation,
+                    window,
+                    cx,
+                );
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
     fn prompt_init(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -3347,6 +3468,9 @@ impl Render for Workspace {
                     this.interactive_rebase_from(&action.oid, window, cx)
                 }),
             )
+            .on_action(cx.listener(|this, action: &crate::EditCommit, window, cx| {
+                this.edit_commit(&action.oid, action.edit, window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &crate::RepositorySettings, window, cx| {
                     if let Some(repository) = this.repository().cloned() {

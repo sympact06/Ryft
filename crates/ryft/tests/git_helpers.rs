@@ -11,7 +11,8 @@ use ryft::git_helpers::{
 };
 use ryft_git::{
     CommandErrorKind, GitError, Oid, Operation, OperationOutcome, RebaseAction, RebaseEntry,
-    RunOptions, SequenceKind, SequenceState, load_snapshot, test_support::TestRepo,
+    RunOptions, SequenceKind, SequenceState, edit_entries, load_edit_range, load_snapshot,
+    test_support::TestRepo,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -284,4 +285,56 @@ fn reword_still_applies_after_resolving_a_conflict() {
         load_snapshot(repo.workdir()).unwrap().state,
         SequenceState::Clean
     );
+}
+
+#[test]
+fn commit_menu_edits_rewrite_the_branch() {
+    let repo = TestRepo::new().unwrap();
+    let mut commits = Vec::new();
+    for (file, summary) in [
+        ("one.txt", "One"),
+        ("two.txt", "Two"),
+        ("three.txt", "Three"),
+        ("four.txt", "Four"),
+    ] {
+        repo.write(file, &format!("{summary}\n")).unwrap();
+        commits.push(repo.commit_all(summary).unwrap());
+    }
+    let three = commits[2];
+    let helpers = helper_commands(&askpass_program());
+    let edit = |target: Oid, fold_into_parent: bool, action, message: Option<&str>| {
+        let range = load_edit_range(repo.workdir(), target, fold_into_parent)
+            .unwrap()
+            .unwrap();
+        rebase(
+            &repo,
+            Operation::InteractiveRebase {
+                base: range.base,
+                entries: edit_entries(&range, target, action, message.map(str::to_string)),
+                helpers: helpers.clone(),
+            },
+        )
+        .unwrap();
+    };
+
+    edit(three, true, RebaseAction::Squash, None);
+    assert_eq!(subjects(&repo), vec!["Four", "Two", "One"]);
+    let squashed = repo.git(&["log", "-1", "--format=%B", "HEAD~1"]).unwrap();
+    assert!(
+        squashed.contains("Two") && squashed.contains("Three"),
+        "{squashed}"
+    );
+
+    edit(repo.head().unwrap(), false, RebaseAction::Drop, None);
+    assert_eq!(subjects(&repo), vec!["Two", "One"]);
+    assert!(repo.read("four.txt").is_err());
+
+    edit(
+        repo.head().unwrap(),
+        false,
+        RebaseAction::Reword,
+        Some("Two and three"),
+    );
+    assert_eq!(subjects(&repo), vec!["Two and three", "One"]);
+    assert!(repo.read("three.txt").is_ok());
 }
