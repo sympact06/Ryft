@@ -24,8 +24,8 @@ use gpui_kit::{
 };
 use ryft_config::{AppState, Profile};
 use ryft_git::{
-    ChangeKind, ChangedFile, CommitDetails, HeadState, Operation, RepoSnapshot, SequenceKind,
-    SequenceState, StatusEntry, load_commit_details,
+    ChangeKind, ChangedFile, CommitDetails, CommitSummary, CompareDetails, HeadState, Operation,
+    RepoSnapshot, SequenceKind, SequenceState, StatusEntry, load_commit_details,
 };
 
 use crate::{
@@ -228,18 +228,9 @@ impl DetailPanel {
             .and_then(|snapshot| snapshot.labels_by_oid.get(&details.oid))
             .cloned()
             .unwrap_or_default();
-        let open_path = repository
-            .open_file()
-            .filter(|open| open.source == source)
-            .map(|open| open.path.clone());
         let oid_text: SharedString = details.oid.to_string().into();
         let body_lines: Vec<String> = details.body.lines().map(str::to_string).collect();
         let is_merge = details.parents.len() > 1;
-        let files = Arc::new(details.files.clone());
-        let file_count = files.len();
-        let (additions, deletions) = files.iter().fold((0, 0), |(added, deleted), file| {
-            (added + file.additions, deleted + file.deletions)
-        });
 
         let header = v_flex()
             .flex_none()
@@ -382,6 +373,126 @@ impl DetailPanel {
                 )
             });
 
+        let [files_header, files_body] = self.render_file_list(
+            Arc::new(details.files.clone()),
+            source,
+            "This commit has no file changes",
+            cx,
+        );
+        v_flex()
+            .size_full()
+            .child(header)
+            .child(files_header)
+            .child(files_body)
+            .into_any_element()
+    }
+
+    fn render_compare(&self, details: Arc<CompareDetails>, cx: &mut Context<Self>) -> AnyElement {
+        let base = details.base.oid;
+        let target = details.target.oid;
+        let commit_row = |id: &'static str, label: &'static str, summary: &CommitSummary| {
+            h_flex()
+                .id(id)
+                .gap_2()
+                .min_w_0()
+                .text_sm()
+                .child(
+                    div()
+                        .w(px(36.))
+                        .flex_none()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_color(cx.theme().muted_foreground)
+                        .child(short_sha(summary.oid)),
+                )
+                .child(div().min_w_0().truncate().child(summary.summary.clone()))
+        };
+        let header = v_flex()
+            .flex_none()
+            .gap_2()
+            .p_4()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_base()
+                            .font_semibold()
+                            .child("Comparing"),
+                    )
+                    .child(
+                        Button::new("compare-swap")
+                            .ghost()
+                            .small()
+                            .label("Swap")
+                            .tooltip("Show the changes the other way round")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.repository.update(cx, |repository, cx| {
+                                    repository.select(
+                                        Selection::Compare {
+                                            base: target,
+                                            target: base,
+                                        },
+                                        cx,
+                                    )
+                                });
+                            })),
+                    )
+                    .child(
+                        Button::new("compare-close")
+                            .ghost()
+                            .small()
+                            .label("Close")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.repository.update(cx, |repository, cx| {
+                                    repository.select(Selection::Commit(target), cx)
+                                });
+                            })),
+                    ),
+            )
+            .child(commit_row("compare-base", "From", &details.base))
+            .child(commit_row("compare-target", "To", &details.target));
+        let [files_header, files_body] = self.render_file_list(
+            Arc::new(details.files.clone()),
+            FileSource::Compare { base, target },
+            "The two commits have the same files",
+            cx,
+        );
+        v_flex()
+            .size_full()
+            .child(header)
+            .child(files_header)
+            .child(files_body)
+            .into_any_element()
+    }
+
+    /// The header and the list of a commit's or a comparison's changed files.
+    fn render_file_list(
+        &self,
+        files: Arc<Vec<ChangedFile>>,
+        source: FileSource,
+        empty_message: &'static str,
+        cx: &mut Context<Self>,
+    ) -> [AnyElement; 2] {
+        let open_path = self
+            .repository
+            .read(cx)
+            .open_file()
+            .filter(|open| open.source == source)
+            .map(|open| open.path.clone());
+        let file_count = files.len();
+        let (additions, deletions) = files.iter().fold((0, 0), |(added, deleted), file| {
+            (added + file.additions, deleted + file.deletions)
+        });
         let files_header = h_flex()
             .flex_none()
             .px_4()
@@ -406,7 +517,7 @@ impl DetailPanel {
                 .p_4()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
-                .child("This commit has no file changes")
+                .child(empty_message)
                 .into_any_element()
         } else {
             let entity = cx.entity().downgrade();
@@ -453,13 +564,14 @@ impl DetailPanel {
                 .child(Scrollbar::vertical(&self.files_scroll))
                 .into_any_element()
         };
-
-        v_flex()
-            .size_full()
-            .child(header)
-            .child(files_header)
-            .child(div().flex_1().min_h_0().child(files_body))
-            .into_any_element()
+        [
+            files_header.into_any_element(),
+            div()
+                .flex_1()
+                .min_h_0()
+                .child(files_body)
+                .into_any_element(),
+        ]
     }
 
     fn run(&mut self, operation: Operation, cx: &mut Context<Self>) {
@@ -1429,13 +1541,24 @@ impl Render for DetailPanel {
             }
             Some(Selection::Issue(number)) => github_view::render_issue(&self.github, number, cx),
             Some(selection) => {
-                if let Some(error) = details_state.error.clone() {
+                let compare = matches!(selection, Selection::Compare { .. });
+                let error = if compare {
+                    repository.compare().error.clone()
+                } else {
+                    details_state.error.clone()
+                };
+                let compare_details = repository.compare().details.clone();
+                if let Some(error) = error {
                     v_flex()
                         .size_full()
                         .items_center()
                         .justify_center()
                         .gap_3()
-                        .child(div().font_semibold().child("Couldn't load this commit"))
+                        .child(div().font_semibold().child(if compare {
+                            "Couldn't compare these commits"
+                        } else {
+                            "Couldn't load this commit"
+                        }))
                         .child(
                             div()
                                 .text_sm()
@@ -1452,7 +1575,9 @@ impl Render for DetailPanel {
                                 })),
                         )
                         .into_any_element()
-                } else if let Some(details) = details_state.details.clone() {
+                } else if compare && let Some(details) = compare_details {
+                    self.render_compare(details, cx)
+                } else if !compare && let Some(details) = details_state.details.clone() {
                     let source = match selection {
                         Selection::Stash { oid, .. } => FileSource::Stash(oid),
                         _ => FileSource::Commit(details.oid),

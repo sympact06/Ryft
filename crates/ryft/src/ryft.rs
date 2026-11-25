@@ -306,6 +306,13 @@ pub struct InteractiveRebaseFrom {
     pub oid: SharedString,
 }
 
+/// Compares HEAD with the commit `oid` points at.
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct CompareWithHead {
+    pub oid: SharedString,
+}
+
 pub trait ResultExt<T> {
     fn log_err(self) -> Option<T>;
 }

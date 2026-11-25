@@ -121,6 +121,32 @@ fn summarize(commit: &git2::Commit<'_>) -> CommitSummary {
     }
 }
 
+/// Two commits and the files that differ between them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompareDetails {
+    pub base: CommitSummary,
+    pub target: CommitSummary,
+    pub files: Vec<ChangedFile>,
+}
+
+/// The changes from `base`'s tree to `target`'s, like `git diff base target`.
+pub fn load_compare(workdir: &Path, base: Oid, target: Oid) -> Result<CompareDetails, GitError> {
+    let repository = Repository::open(workdir)?;
+    let base_commit = repository.find_commit(base)?;
+    let target_commit = repository.find_commit(target)?;
+    let mut diff = repository.diff_tree_to_tree(
+        Some(&base_commit.tree()?),
+        Some(&target_commit.tree()?),
+        None,
+    )?;
+    diff.find_similar(Some(DiffFindOptions::new().renames(true)))?;
+    Ok(CompareDetails {
+        base: summarize(&base_commit),
+        target: summarize(&target_commit),
+        files: changed_files(&diff)?,
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileHistoryEntry {
     pub commit: CommitSummary,

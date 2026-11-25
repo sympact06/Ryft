@@ -7,10 +7,10 @@ use std::{
 use gpui_kit::{AppContext as _, Context, EventEmitter, SharedString, Task};
 use notify::Watcher as _;
 use ryft_git::{
-    CommandErrorKind, CommitDetails, CommitSummary, GitError, IgnoreChecker, Oid, Operation,
-    OperationOutcome, PendingUndo, Progress, RepoLocation, RepoSnapshot, RunOptions, SequenceState,
-    SwitchTarget, Topology, UndoEntry, WorkingTreeStatus, load_commit_details,
-    load_commit_summaries, load_snapshot, load_status, load_topology,
+    CommandErrorKind, CommitDetails, CommitSummary, CompareDetails, GitError, IgnoreChecker, Oid,
+    Operation, OperationOutcome, PendingUndo, Progress, RepoLocation, RepoSnapshot, RunOptions,
+    SequenceState, SwitchTarget, Topology, UndoEntry, WorkingTreeStatus, load_commit_details,
+    load_commit_summaries, load_compare, load_snapshot, load_status, load_topology,
 };
 use ryft_graph::{GraphBuilder, GraphRow};
 
@@ -33,7 +33,15 @@ const MAX_UNDO_ENTRIES: usize = 50;
 pub enum Selection {
     Wip,
     Commit(Oid),
-    Stash { index: usize, oid: Oid },
+    Stash {
+        index: usize,
+        oid: Oid,
+    },
+    /// The changes from `base` to `target`.
+    Compare {
+        base: Oid,
+        target: Oid,
+    },
     PullRequest(u64),
     WorkflowRun(u64),
     Issue(u64),
@@ -43,6 +51,7 @@ impl Selection {
     pub fn oid(&self) -> Option<Oid> {
         match self {
             Selection::Wip
+            | Selection::Compare { .. }
             | Selection::PullRequest(_)
             | Selection::WorkflowRun(_)
             | Selection::Issue(_) => None,
@@ -126,7 +135,9 @@ impl HistoryState {
     pub fn display_of_selection(&self, selection: &Selection) -> Option<usize> {
         match selection {
             Selection::Wip => self.has_wip.then_some(0),
-            Selection::Commit(oid) => self.display_of_oid(*oid),
+            Selection::Commit(oid) | Selection::Compare { target: oid, .. } => {
+                self.display_of_oid(*oid)
+            }
             Selection::Stash { .. }
             | Selection::PullRequest(_)
             | Selection::WorkflowRun(_)
@@ -160,6 +171,7 @@ impl HistoryState {
 pub enum FileSource {
     Commit(Oid),
     Stash(Oid),
+    Compare { base: Oid, target: Oid },
     Staged,
     Unstaged,
     Conflict,
@@ -186,6 +198,14 @@ pub struct DetailsState {
     pub error: Option<SharedString>,
 }
 
+#[derive(Default)]
+pub struct CompareState {
+    pub key: Option<(Oid, Oid)>,
+    pub details: Option<Arc<CompareDetails>>,
+    pub loading: bool,
+    pub error: Option<SharedString>,
+}
+
 pub struct Repository {
     location: RepoLocation,
     snapshot: Option<Arc<RepoSnapshot>>,
@@ -193,6 +213,7 @@ pub struct Repository {
     history: HistoryState,
     selection: Option<Selection>,
     details: DetailsState,
+    compare: CompareState,
     open_file: Option<OpenFile>,
     inspection: Option<FileInspection>,
     load_error: Option<SharedString>,
@@ -318,6 +339,7 @@ impl Repository {
             history: HistoryState::default(),
             selection: None,
             details: DetailsState::default(),
+            compare: CompareState::default(),
             open_file: None,
             inspection: None,
             load_error: None,
@@ -427,6 +449,10 @@ impl Repository {
 
     pub fn details(&self) -> &DetailsState {
         &self.details
+    }
+
+    pub fn compare(&self) -> &CompareState {
+        &self.compare
     }
 
     pub fn load_error(&self) -> Option<&SharedString> {
@@ -656,6 +682,12 @@ impl Repository {
             return;
         }
         self.selection = Some(selection);
+        if let Selection::Compare { base, target } = selection {
+            self.load_compare(base, target, cx);
+            cx.notify();
+            return;
+        }
+        self.compare = CompareState::default();
         match selection.oid() {
             Some(oid) => self.load_details(oid, cx),
             None => {
@@ -668,9 +700,45 @@ impl Repository {
     }
 
     pub fn reload_details(&mut self, cx: &mut Context<Self>) {
-        if let Some(oid) = self.selection.and_then(|selection| selection.oid()) {
-            self.load_details(oid, cx);
+        match self.selection {
+            Some(Selection::Compare { base, target }) => self.load_compare(base, target, cx),
+            selection => {
+                if let Some(oid) = selection.and_then(|selection| selection.oid()) {
+                    self.load_details(oid, cx);
+                }
+            }
         }
+    }
+
+    /// Shares `details_generation` with `load_details`, so whichever of the
+    /// two was started last wins.
+    fn load_compare(&mut self, base: Oid, target: Oid, cx: &mut Context<Self>) {
+        self.details_generation += 1;
+        let generation = self.details_generation;
+        self.details = DetailsState::default();
+        self.compare = CompareState {
+            key: Some((base, target)),
+            details: None,
+            loading: true,
+            error: None,
+        };
+        let workdir = self.location.workdir.clone();
+        let task = cx.background_spawn(async move { load_compare(&workdir, base, target) });
+        self.details_task = cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                if this.details_generation != generation {
+                    return;
+                }
+                this.compare.loading = false;
+                match result {
+                    Ok(details) => this.compare.details = Some(Arc::new(details)),
+                    Err(error) => this.compare.error = Some(error.to_string().into()),
+                }
+                cx.notify();
+            })
+            .log_err();
+        });
     }
 
     fn load_details(&mut self, oid: Oid, cx: &mut Context<Self>) {

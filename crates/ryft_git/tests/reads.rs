@@ -2,9 +2,9 @@ use std::{sync::atomic::AtomicBool, time::Instant};
 
 use ryft_git::{
     ChangeKind, FilePatch, HeadState, ImageKind, PatchOptions, RefKind, SequenceState,
-    SubmoduleInfo, SubmoduleState, blame_file, file_history, is_lfs_path, load_commit_details,
-    load_commit_summaries, load_snapshot, load_status, load_topology, search_commits,
-    staged_file_patch,
+    SubmoduleInfo, SubmoduleState, blame_file, compare_file_patch, file_history, is_lfs_path,
+    load_commit_details, load_commit_summaries, load_compare, load_snapshot, load_status,
+    load_topology, search_commits, staged_file_patch,
     test_support::{TestRepo, file_url},
     unstaged_file_patch, uses_lfs,
 };
@@ -181,6 +181,37 @@ fn blame_marks_uncommitted_lines() {
         [("one".to_string(), first), ("two".to_string(), first)]
     );
     assert!(blame_file(repo.workdir(), "missing.txt").is_err());
+}
+
+#[test]
+fn compare_lists_changes_between_two_commits() {
+    let repo = TestRepo::new().unwrap();
+    repo.write("x.txt", "one\n").unwrap();
+    let c1 = repo.commit_all("Add x").unwrap();
+    repo.write("y.txt", "why\n").unwrap();
+    repo.write("x.txt", "one\ntwo\n").unwrap();
+    let c2 = repo.commit_all("Add y, change x").unwrap();
+
+    let compare = load_compare(repo.workdir(), c1, c2).unwrap();
+    assert_eq!((compare.base.oid, compare.target.oid), (c1, c2));
+    let files: Vec<_> = compare
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), file.kind))
+        .collect();
+    assert_eq!(
+        files,
+        [
+            ("x.txt", ChangeKind::Modified),
+            ("y.txt", ChangeKind::Added)
+        ]
+    );
+    let FilePatch::Text(patch) =
+        compare_file_patch(repo.workdir(), c1, c2, "x.txt", PatchOptions::default()).unwrap()
+    else {
+        panic!("expected a text patch");
+    };
+    assert!(patch.contains("+two"), "{patch}");
 }
 
 #[test]

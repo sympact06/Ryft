@@ -19,11 +19,11 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, ContentMask, Context, Entity, EventEmitter,
-    FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _,
-    PathBuilder, Pixels, Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, UniformListScrollHandle, Window, canvas, div, fill, point,
-    prelude::FluentBuilder as _, px, size, uniform_list,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, ContentMask, Context, Entity,
+    EventEmitter, FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
+    ParentElement as _, PathBuilder, Pixels, Render, ScrollStrategy, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
+    Window, canvas, div, fill, point, prelude::FluentBuilder as _, px, size, uniform_list,
 };
 use ryft_git::{RefKind, RefLabel, ResetMode, search_commits};
 use ryft_graph::{GraphRow, Half};
@@ -261,6 +261,20 @@ impl GraphView {
             None if history.topology.is_some() && !history.loading => self.pending_scroll = None,
             None => {}
         }
+    }
+
+    /// Compares the clicked commit with the selected one, see `compare_selection`.
+    fn compare_display(&mut self, display: usize, cx: &mut Context<Self>) {
+        let repository = self.repository.read(cx);
+        let Some(RowContent::Commit { summary, .. }) = repository.history().row_content(display)
+        else {
+            return;
+        };
+        let selection = compare_selection(repository.selection(), summary.oid);
+        self.last_selection = Some(selection);
+        self.pending_scroll = None;
+        self.repository
+            .update(cx, |repository, cx| repository.select(selection, cx));
     }
 
     fn select_display(&mut self, display: usize, cx: &mut Context<Self>) {
@@ -535,7 +549,13 @@ impl GraphView {
                     }))
                     .into_any_element(),
                 RowContent::Commit { summary, .. } => {
-                    let selected = selection == Some(Selection::Commit(summary.oid));
+                    let selected = match selection {
+                        Some(Selection::Commit(oid)) => oid == summary.oid,
+                        Some(Selection::Compare { base, target }) => {
+                            base == summary.oid || target == summary.oid
+                        }
+                        _ => false,
+                    };
                     let labels = snapshot
                         .as_ref()
                         .and_then(|snapshot| snapshot.labels_by_oid.get(&summary.oid))
@@ -617,9 +637,13 @@ impl GraphView {
                                         .child(short_sha(summary.oid)),
                                 ),
                         )
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                             this.focus_handle.focus(window, cx);
-                            this.select_display(display, cx);
+                            if event.modifiers().secondary(cx) {
+                                this.compare_display(display, cx);
+                            } else {
+                                this.select_display(display, cx);
+                            }
                         }))
                         .context_menu({
                             let focus = self.focus_handle.clone();
@@ -638,6 +662,21 @@ impl GraphView {
             rows.push(element);
         }
         rows
+    }
+}
+
+/// The selection after a ⌘-click (Ctrl-click elsewhere) on `clicked`: it is
+/// compared with the selected commit, or with the base of the current
+/// comparison. Clicking the base again ends the comparison.
+fn compare_selection(current: Option<Selection>, clicked: ryft_git::Oid) -> Selection {
+    match current {
+        Some(Selection::Commit(base) | Selection::Compare { base, .. }) if base != clicked => {
+            Selection::Compare {
+                base,
+                target: clicked,
+            }
+        }
+        _ => Selection::Commit(clicked),
     }
 }
 
@@ -1044,8 +1083,113 @@ impl Render for GraphView {
 #[cfg(test)]
 mod tests {
     use chrono::{Duration, Local, TimeZone as _};
+    use ryft_git::Oid;
 
-    use super::relative_date_from;
+    use super::{compare_selection, relative_date_from};
+    use crate::repository::Selection;
+
+    #[test]
+    fn secondary_click_compares_with_the_selection() {
+        let a = Oid::from_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        let b = Oid::from_str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+        let c = Oid::from_str("cccccccccccccccccccccccccccccccccccccccc").unwrap();
+        let compare = |base, target| Selection::Compare { base, target };
+        assert_eq!(
+            compare_selection(Some(Selection::Commit(a)), b),
+            compare(a, b)
+        );
+        assert_eq!(compare_selection(Some(compare(a, b)), c), compare(a, c));
+        assert_eq!(
+            compare_selection(Some(compare(a, b)), a),
+            Selection::Commit(a)
+        );
+        assert_eq!(
+            compare_selection(Some(Selection::Commit(a)), a),
+            Selection::Commit(a)
+        );
+        assert_eq!(
+            compare_selection(Some(Selection::Wip), b),
+            Selection::Commit(b)
+        );
+        assert_eq!(compare_selection(None, b), Selection::Commit(b));
+    }
+
+    #[gpui_kit::test]
+    async fn compare_view_swaps_and_opens_file_diffs(cx: &mut gpui_kit::TestAppContext) {
+        use std::time::Duration;
+
+        use gpui_kit::{
+            AppContext as _,
+            test::{TestAppContextExt as _, TestWindowExt as _},
+        };
+        use ryft_git::test_support::TestRepo;
+
+        use crate::{
+            keyed_id,
+            repository::{FileSource, OpenFile},
+            workspace::tests::{init_test_app, open_workspace},
+        };
+
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_app(config_dir.path(), cx));
+        let repo = TestRepo::new().unwrap();
+        repo.write("x.txt", "one\n").unwrap();
+        let base = repo.commit_all("Add x").unwrap();
+        repo.write("y.txt", "why\n").unwrap();
+        repo.write("x.txt", "one\ntwo\n").unwrap();
+        let target = repo.commit_all("Add y, change x").unwrap();
+
+        let (handle, workspace) = open_workspace(&repo, cx);
+        let timeout = Duration::from_secs(30);
+        cx.wait_for(handle, timeout, |window, _| {
+            window
+                .try_find(keyed_id("commit-row", target.to_string()))
+                .is_some()
+        })
+        .await;
+        let repository = cx.update(|cx| workspace.read(cx).repository().cloned().unwrap());
+        cx.update(|cx| {
+            repository.update(cx, |repository, cx| {
+                repository.select(Selection::Compare { base, target }, cx)
+            })
+        });
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find(keyed_id("commit-file", "y.txt")).is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| window.click("compare-swap", cx))
+            .unwrap();
+        cx.wait_for(handle, timeout, |_, cx| {
+            repository.read(cx).selection()
+                == Some(Selection::Compare {
+                    base: target,
+                    target: base,
+                })
+        })
+        .await;
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find(keyed_id("commit-file", "y.txt")).is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.click(keyed_id("commit-file", "y.txt"), cx)
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |window, cx| {
+            repository.read(cx).open_file()
+                == Some(&OpenFile {
+                    source: FileSource::Compare {
+                        base: target,
+                        target: base,
+                    },
+                    path: "y.txt".into(),
+                    force: false,
+                })
+                && !window.find_all(("line", 0usize)).is_empty()
+        })
+        .await;
+    }
 
     #[test]
     fn relative_dates() {

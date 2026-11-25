@@ -2016,6 +2016,40 @@ impl Workspace {
         );
     }
 
+    /// Shows the changes from HEAD to `oid`, or HEAD's own details when they
+    /// are the same commit.
+    fn compare_with_head(&mut self, oid: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = &self.project else {
+            return;
+        };
+        let repository = project.repository.clone();
+        let focus = project.detail.read(cx).focus_handle().clone();
+        let Some(head) = repository
+            .read(cx)
+            .snapshot()
+            .and_then(|snapshot| snapshot.head_oid())
+        else {
+            window.push_notification(
+                Notification::warning("There's no current commit to compare with."),
+                cx,
+            );
+            return;
+        };
+        let Ok(oid) = Oid::from_str(oid) else {
+            return;
+        };
+        let selection = if oid == head {
+            Selection::Commit(oid)
+        } else {
+            Selection::Compare {
+                base: head,
+                target: oid,
+            }
+        };
+        repository.update(cx, |repository, cx| repository.select(selection, cx));
+        focus.focus(window, cx);
+    }
+
     fn commit_label(&self, oid: Oid, cx: &App) -> String {
         let summary = self
             .repository()
@@ -3286,6 +3320,11 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, action: &crate::MergeBranch, window, cx| {
                     this.merge_branch(action.name.to_string(), window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, action: &crate::CompareWithHead, window, cx| {
+                    this.compare_with_head(&action.oid, window, cx)
                 }),
             )
             .on_action(

@@ -21,13 +21,14 @@ pub use conflicts::{
 };
 pub use diff::{
     FilePatch, ImageKind, MAX_PATCH_BYTES, ParsedPatch, PatchHunk, PatchLine, PatchOptions,
-    commit_file_patch, parse_patch, partial_patch, staged_file_patch, unstaged_file_patch,
+    commit_file_patch, compare_file_patch, parse_patch, partial_patch, staged_file_patch,
+    unstaged_file_patch,
 };
 pub use git2::Oid;
 pub use history::{
-    BlameLine, CommitDetails, CommitSummary, FileHistoryEntry, RangeCommit, Signature, Topology,
-    blame_file, file_history, load_commit_details, load_commit_summaries, load_rebase_range,
-    load_topology, parent_count, search_commits,
+    BlameLine, CommitDetails, CommitSummary, CompareDetails, FileHistoryEntry, RangeCommit,
+    Signature, Topology, blame_file, file_history, load_commit_details, load_commit_summaries,
+    load_compare, load_rebase_range, load_topology, parent_count, search_commits,
 };
 pub use operations::{
     ConflictSide, HelperCommands, Operation, OperationOutcome, PatchKind, PullStrategy,

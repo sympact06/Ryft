@@ -23,8 +23,8 @@ use ryft_git::{HeadState, Oid, RepoSnapshot, SubmoduleState};
 use ryft_github::CheckState;
 
 use crate::{
-    CheckoutBranch, CheckoutCommit, CheckoutPullRequest, CheckoutRemoteBranch, ControlWorkflowRun,
-    CopyText, CreateBranchForIssue, CreatePullRequest, DeleteBranchPrompt,
+    CheckoutBranch, CheckoutCommit, CheckoutPullRequest, CheckoutRemoteBranch, CompareWithHead,
+    ControlWorkflowRun, CopyText, CreateBranchForIssue, CreatePullRequest, DeleteBranchPrompt,
     DeleteRemoteBranchPrompt, DeleteRemoteTagPrompt, DeleteTagPrompt, MergeBranch, NewBranchAt,
     NewWorktree, OpenRecentRepository, OpenUrl, PruneWorktrees, PushBranch, PushTag,
     RebaseOntoBranch, RemoveWorktreePrompt, RenameBranchPrompt, ResultExt as _, RevealPath,
@@ -1041,6 +1041,10 @@ fn leaf_menu(
         reference: leaf.oid.to_string().into(),
         label: leaf.name.clone(),
     });
+    let compare_label = format!("Compare with {}", head.map_or("HEAD", |head| head.as_ref()));
+    let compare = Box::new(CompareWithHead {
+        oid: leaf.oid.to_string().into(),
+    });
     match &leaf.kind {
         LeafKind::Local { is_head, .. } => menu
             .menu_with_disabled(
@@ -1103,6 +1107,7 @@ fn leaf_menu(
                 }),
                 *is_head || head.is_none(),
             )
+            .menu_with_disabled(compare_label, compare, *is_head)
             .separator()
             .menu(
                 "New Worktree…",
@@ -1129,6 +1134,7 @@ fn leaf_menu(
                 }),
             )
             .separator()
+            .menu(compare_label, compare)
             .menu("Copy Name", copy),
         LeafKind::Tag => menu
             .menu(
@@ -1158,6 +1164,7 @@ fn leaf_menu(
                 }),
             )
             .separator()
+            .menu(compare_label, compare)
             .menu("Copy Name", copy),
         LeafKind::Stash { index } => {
             let at = |kind| {

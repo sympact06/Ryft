@@ -20,7 +20,8 @@ use gpui_kit::{
 use ryft_config::{DiffInlineHighlight, DiffLayout};
 use ryft_git::{
     FilePatch, ImageKind, Operation, ParsedPatch, PatchKind, PatchLine, PatchOptions,
-    commit_file_patch, parse_patch, partial_patch, staged_file_patch, unstaged_file_patch,
+    commit_file_patch, compare_file_patch, parse_patch, partial_patch, staged_file_patch,
+    unstaged_file_patch,
 };
 
 use crate::{
@@ -333,6 +334,9 @@ impl DiffView {
                 FileSource::Commit(oid) | FileSource::Stash(oid) => {
                     commit_file_patch(&workdir, oid, path, options)?
                 }
+                FileSource::Compare { base, target } => {
+                    compare_file_patch(&workdir, base, target, path, options)?
+                }
                 FileSource::Staged => staged_file_patch(&workdir, path, options)?,
                 FileSource::Unstaged | FileSource::Conflict => {
                     unstaged_file_patch(&workdir, path, options)?
@@ -422,6 +426,12 @@ impl DiffView {
         match open.source {
             FileSource::Commit(_) | FileSource::Stash(_) => repository
                 .details()
+                .details
+                .as_ref()
+                .map(|details| details.files.iter().map(|file| file.path.clone()).collect())
+                .unwrap_or_default(),
+            FileSource::Compare { .. } => repository
+                .compare()
                 .details
                 .as_ref()
                 .map(|details| details.files.iter().map(|file| file.path.clone()).collect())

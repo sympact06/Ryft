@@ -80,6 +80,25 @@ pub fn commit_file_patch(
     render_patch(&repository, diff, path, options, None)
 }
 
+/// One file's changes from `base`'s tree to `target`'s.
+pub fn compare_file_patch(
+    workdir: &Path,
+    base: Oid,
+    target: Oid,
+    path: &str,
+    options: PatchOptions,
+) -> Result<FilePatch, GitError> {
+    let repository = Repository::open(workdir)?;
+    let base_tree = repository.find_commit(base)?.tree()?;
+    let target_tree = repository.find_commit(target)?.tree()?;
+    let diff = repository.diff_tree_to_tree(
+        Some(&base_tree),
+        Some(&target_tree),
+        Some(&mut diff_options(options)),
+    )?;
+    render_patch(&repository, diff, path, options, None)
+}
+
 pub fn staged_file_patch(
     workdir: &Path,
     path: &str,
