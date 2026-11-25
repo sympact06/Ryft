@@ -198,6 +198,33 @@ impl ConflictView {
         self.content = ConflictContent::Loading;
     }
 
+    /// Opens the shown file in the merge tool, then shows what the tool left
+    /// when the file is still conflicted.
+    fn open_merge_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let repository = self.repository.clone();
+        crate::external_tools::open_merge_tool(
+            &repository,
+            path.clone(),
+            window,
+            cx,
+            move |this, window, cx| {
+                let conflicted = this
+                    .repository
+                    .read(cx)
+                    .status()
+                    .conflicted
+                    .iter()
+                    .any(|entry| entry.path == path);
+                if conflicted && this.path.as_deref() == Some(path.as_str()) {
+                    this.load(path, window, cx);
+                }
+            },
+        );
+    }
+
     fn load(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         self.generation += 1;
         let generation = self.generation;
@@ -497,6 +524,14 @@ impl ConflictView {
                             .disabled(file_count < 2)
                             .on_click(cx.listener(|this, _, _, cx| this.step_file(1, cx))),
                     ),
+            )
+            .child(
+                Button::new("conflict-merge-tool")
+                    .small()
+                    .outline()
+                    .label("Merge Tool")
+                    .tooltip("Resolve this file in the merge tool from your Git configuration")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_merge_tool(window, cx))),
             )
             .child(
                 Button::new("conflict-use-ours")

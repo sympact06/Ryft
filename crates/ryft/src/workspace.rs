@@ -579,6 +579,7 @@ fn init_actions(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("Refresh", crate::Refresh),
             MenuItem::action("Repository Settings…", crate::RepositorySettings),
+            MenuItem::action("Open in Terminal", crate::OpenInTerminal),
             MenuItem::separator(),
             MenuItem::action(
                 "Create Pull Request…",
@@ -1525,6 +1526,12 @@ impl Workspace {
                 "Repository Settings…".into(),
                 IconName::Settings2,
                 Box::new(crate::RepositorySettings),
+                false,
+            ),
+            (
+                "Open in Terminal".into(),
+                IconName::SquareTerminal,
+                Box::new(crate::OpenInTerminal),
                 false,
             ),
             (
@@ -3508,6 +3515,12 @@ impl Render for Workspace {
                     }
                 }),
             )
+            .on_action(cx.listener(|this, _: &crate::OpenInTerminal, window, cx| {
+                if let Some(repository) = this.repository() {
+                    let workdir = repository.read(cx).workdir().to_path_buf();
+                    crate::external_tools::open_terminal(workdir, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &crate::Fetch, _, cx| this.fetch(cx)))
             .on_action(cx.listener(|this, _: &crate::Pull, window, cx| this.pull(None, window, cx)))
             .on_action(

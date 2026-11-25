@@ -1406,3 +1406,29 @@ fn worktrees_are_added_listed_and_removed() {
     assert!(!path.exists());
     assert!(load_snapshot(repo.workdir()).unwrap().worktrees.is_empty());
 }
+
+#[test]
+fn ignore_path_appends_each_pattern_once() {
+    let repo = TestRepo::new().unwrap();
+    repo.write(".gitignore", "target").unwrap();
+    let ignore = |pattern: &str| {
+        run(
+            &repo,
+            Operation::IgnorePath {
+                pattern: pattern.into(),
+            },
+        )
+        .unwrap()
+    };
+    ignore("*.log");
+    ignore("*.log");
+    assert_eq!(repo.read(".gitignore").unwrap(), "target\n*.log\n");
+    repo.write("debug.log", "noise\n").unwrap();
+    let status = load_status(repo.workdir()).unwrap();
+    assert!(
+        !status
+            .unstaged
+            .iter()
+            .any(|entry| entry.path == "debug.log")
+    );
+}

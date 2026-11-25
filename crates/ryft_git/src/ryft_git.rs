@@ -21,8 +21,8 @@ pub use conflicts::{
 };
 pub use diff::{
     FilePatch, ImageKind, MAX_PATCH_BYTES, ParsedPatch, PatchHunk, PatchLine, PatchOptions,
-    commit_file_patch, compare_file_patch, parse_patch, partial_patch, staged_file_patch,
-    unstaged_file_patch,
+    ToolSource, commit_file_patch, compare_file_patch, difftool_arguments, parse_patch,
+    partial_patch, staged_file_patch, unstaged_file_patch,
 };
 pub use git2::Oid;
 pub use history::{
@@ -34,7 +34,8 @@ pub use history::{
 pub use operations::{
     ConflictSide, HelperCommands, Operation, OperationOutcome, PatchKind, PullStrategy,
     REBASE_TODO_FILE, REWORD_DIRECTORY, RebaseAction, RebaseEntry, ResetMode, SequenceKind,
-    SwitchTarget, clear_rebase_plan, clone_repository, folder_name, init_repository,
+    SwitchTarget, clear_rebase_plan, clone_repository, folder_name, ignore_patterns,
+    init_repository,
 };
 pub use refs::{
     BranchInfo, HeadState, RefKind, RefLabel, RemoteBranchInfo, RemoteInfo, RepoSnapshot,

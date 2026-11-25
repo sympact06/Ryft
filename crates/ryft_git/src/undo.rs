@@ -273,6 +273,10 @@ pub fn prepare_undo(
             path,
             ..
         } => files_before(&repository, &location.workdir, [path])?,
+        Operation::IgnorePath { .. } => {
+            let gitignore = String::from(".gitignore");
+            files_before(&repository, &location.workdir, [&gitignore])?
+        }
         Operation::StashPush { .. } => Some(Before::StashPush {
             top: optional_ref(&repository, "refs/stash")?,
         }),

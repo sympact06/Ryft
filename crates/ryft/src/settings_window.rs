@@ -133,6 +133,7 @@ pub struct SettingsView {
     page: SettingsPage,
     profiles: Entity<ProfilesEditor>,
     default_branch: Entity<InputState>,
+    terminal_app: Entity<InputState>,
     branch_error: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
 }
@@ -146,6 +147,22 @@ impl SettingsView {
             InputState::new(window, cx)
                 .placeholder("main")
                 .default_value(branch)
+        });
+        let terminal = AppServices::global(cx)
+            .settings
+            .terminal_app
+            .clone()
+            .unwrap_or_default();
+        let terminal_app = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(if cfg!(target_os = "macos") {
+                    "Terminal"
+                } else if cfg!(target_os = "windows") {
+                    "Windows Terminal"
+                } else {
+                    "x-terminal-emulator"
+                })
+                .default_value(terminal)
         });
         Self {
             page,
@@ -165,8 +182,24 @@ impl SettingsView {
                         }
                     },
                 ),
+                cx.subscribe_in(
+                    &terminal_app,
+                    window,
+                    |_, input, event: &InputEvent, _, cx| {
+                        if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                            let app = input.read(cx).value().trim().to_string();
+                            let app = (!app.is_empty()).then_some(app);
+                            if AppServices::global(cx).settings.terminal_app != app {
+                                AppServices::update_settings(cx, |settings| {
+                                    settings.terminal_app = app
+                                });
+                            }
+                        }
+                    },
+                ),
             ],
             default_branch,
+            terminal_app,
             branch_error: None,
         }
     }
@@ -593,6 +626,27 @@ impl SettingsView {
                         cx,
                     ),
                 ],
+            ))
+            .child(ui::card(
+                "settings-git-tools",
+                Some("Tools"),
+                vec![ui::setting_row(
+                    "Terminal",
+                    Some(
+                        if cfg!(target_os = "macos") {
+                            "The app Open in Terminal uses, such as Terminal, iTerm or Ghostty"
+                        } else {
+                            "The program Open in Terminal starts in the folder"
+                        }
+                        .into(),
+                    ),
+                    div().w(px(200.)).child(
+                        Input::new(&self.terminal_app)
+                            .id("settings-terminal-app")
+                            .small(),
+                    ),
+                    cx,
+                )],
             ))
             .into_any_element()
     }

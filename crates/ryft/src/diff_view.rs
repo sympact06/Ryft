@@ -748,6 +748,29 @@ impl DiffView {
                         }),
                 )
             })
+            .when_some(
+                source.and_then(crate::external_tools::tool_source),
+                |this, tool_source| {
+                    let path = path.to_string();
+                    this.child(
+                        Button::new("diff-open-tool")
+                            .small()
+                            .ghost()
+                            .label("Diff Tool")
+                            .tooltip("Open this file in the diff tool from your Git configuration")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let repository = this.repository.clone();
+                                crate::external_tools::open_diff_tool(
+                                    &repository,
+                                    tool_source,
+                                    path.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                },
+            )
             .when(source == Some(FileSource::Unstaged), |this| {
                 this.child(
                     Button::new("diff-discard-lines")

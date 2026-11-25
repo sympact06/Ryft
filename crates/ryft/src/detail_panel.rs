@@ -1,4 +1,4 @@
-use std::{ops::Range, sync::Arc};
+use std::{ops::Range, path::Path, sync::Arc};
 
 use chrono::{Local, TimeZone as _};
 use gpui_kit::component::{
@@ -29,7 +29,7 @@ use ryft_git::{
 };
 
 use crate::{
-    ResultExt as _, dialogs, git_helpers,
+    ResultExt as _, dialogs, external_tools, git_helpers,
     github::GitHubRepository,
     github_view,
     graph_view::{self, render_ref_pills},
@@ -77,6 +77,27 @@ pub struct RevealWorkingFile {
 #[action(namespace = ryft, no_json)]
 pub struct CopyWorkingPath {
     pub path: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct IgnoreWorkingPath {
+    pub pattern: SharedString,
+}
+
+/// Opens a terminal in the folder of `path`, or in `path` when it is a
+/// folder (ends in `/`).
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct OpenWorkingTerminal {
+    pub path: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct OpenWorkingDiffTool {
+    pub path: SharedString,
+    pub staged: bool,
 }
 
 pub fn init(cx: &mut App) {
@@ -1248,6 +1269,7 @@ impl DetailPanel {
             Section::Conflicted => None,
         };
         let menu_path: SharedString = path.clone().into();
+        let untracked = section == Section::Unstaged && entry.kind == ChangeKind::Untracked;
         ListItem::new(keyed_id(section.row_id(), path.clone()))
             .selected(selected)
             .w_full()
@@ -1311,7 +1333,7 @@ impl DetailPanel {
                     }
                 }
             }))
-            .context_menu(move |menu, _, _| {
+            .context_menu(move |menu, window, cx| {
                 let path = menu_path.clone();
                 let menu = menu.action_context(focus.clone());
                 let menu = match section {
@@ -1321,6 +1343,23 @@ impl DetailPanel {
                             "Discard Changes…",
                             Box::new(DiscardFile { path: path.clone() }),
                         )
+                        .when(untracked, |menu| {
+                            let focus = focus.clone();
+                            let path = path.clone();
+                            menu.submenu("Add to .gitignore", window, cx, move |menu, _, _| {
+                                ryft_git::ignore_patterns(&path).into_iter().fold(
+                                    menu.action_context(focus.clone()),
+                                    |menu, (label, pattern)| {
+                                        menu.menu(
+                                            label,
+                                            Box::new(IgnoreWorkingPath {
+                                                pattern: pattern.into(),
+                                            }),
+                                        )
+                                    },
+                                )
+                            })
+                        })
                         .separator(),
                     Section::Staged => menu
                         .menu("Unstage", Box::new(UnstageFile { path: path.clone() }))
@@ -1343,6 +1382,19 @@ impl DetailPanel {
                     "Copy Path",
                     Box::new(CopyWorkingPath { path: path.clone() }),
                 )
+                .menu(
+                    "Open in Terminal",
+                    Box::new(OpenWorkingTerminal { path: path.clone() }),
+                )
+                .when(section != Section::Conflicted, |menu| {
+                    menu.menu(
+                        "Open in Diff Tool",
+                        Box::new(OpenWorkingDiffTool {
+                            path: path.clone(),
+                            staged: section == Section::Staged,
+                        }),
+                    )
+                })
                 .separator()
                 .menu(
                     "File History",
@@ -1631,6 +1683,43 @@ impl Render for DetailPanel {
             .on_action(cx.listener(|_, action: &CopyWorkingPath, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(action.path.to_string()));
             }))
+            .on_action(cx.listener(|this, action: &IgnoreWorkingPath, _, cx| {
+                this.run(
+                    Operation::IgnorePath {
+                        pattern: action.pattern.to_string(),
+                    },
+                    cx,
+                )
+            }))
+            .on_action(
+                cx.listener(|this, action: &OpenWorkingTerminal, window, cx| {
+                    let workdir = this.repository.read(cx).workdir().to_path_buf();
+                    let full = workdir.join(action.path.as_str());
+                    let dir = if action.path.ends_with('/') {
+                        full
+                    } else {
+                        full.parent().map_or(workdir, Path::to_path_buf)
+                    };
+                    external_tools::open_terminal(dir, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, action: &OpenWorkingDiffTool, window, cx| {
+                    let source = if action.staged {
+                        ryft_git::ToolSource::Staged
+                    } else {
+                        ryft_git::ToolSource::Unstaged
+                    };
+                    let repository = this.repository.clone();
+                    external_tools::open_diff_tool(
+                        &repository,
+                        source,
+                        action.path.to_string(),
+                        window,
+                        cx,
+                    );
+                }),
+            )
             .child(content)
     }
 }

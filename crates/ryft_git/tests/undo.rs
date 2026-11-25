@@ -202,6 +202,25 @@ fn discard_undo_restores_files_byte_for_byte() {
 }
 
 #[test]
+fn ignore_undo_removes_a_new_gitignore() {
+    let repo = committed_repo();
+    repo.write("build.log", "noise\n").unwrap();
+    let entry = run(
+        &repo,
+        Operation::IgnorePath {
+            pattern: "/build.log".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(entry.label(), "Ignore /build.log");
+    assert_eq!(repo.read(".gitignore").unwrap(), "/build.log\n");
+
+    undo(&repo, &entry).unwrap();
+    assert!(!repo.workdir().join(".gitignore").exists());
+    assert!(repo.workdir().join("build.log").exists());
+}
+
+#[test]
 fn delete_branch_undo_restores_ref_and_upstream() {
     let repo = committed_repo();
     let _remote = repo.bare_remote().unwrap();

@@ -99,6 +99,48 @@ pub fn compare_file_patch(
     render_patch(&repository, diff, path, options, None)
 }
 
+/// What `git difftool` compares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolSource {
+    Unstaged,
+    Staged,
+    /// A commit against its first parent.
+    Commit(Oid),
+    Compare {
+        base: Oid,
+        target: Oid,
+    },
+}
+
+/// Git's empty tree, the parent side of a root commit.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// The arguments of `git difftool` for one file of `source`.
+pub fn difftool_arguments(
+    workdir: &Path,
+    source: ToolSource,
+    path: &str,
+) -> Result<Vec<String>, GitError> {
+    let mut arguments = vec!["difftool".to_string(), "-y".to_string()];
+    match source {
+        ToolSource::Unstaged => {}
+        ToolSource::Staged => arguments.push("--cached".to_string()),
+        ToolSource::Commit(oid) => {
+            let repository = Repository::open(workdir)?;
+            let parent = match repository.find_commit(oid)?.parent_id(0) {
+                Ok(parent) => parent.to_string(),
+                Err(_) => EMPTY_TREE.to_string(),
+            };
+            arguments.extend([parent, oid.to_string()]);
+        }
+        ToolSource::Compare { base, target } => {
+            arguments.extend([base.to_string(), target.to_string()]);
+        }
+    }
+    arguments.extend(["--".to_string(), path.to_string()]);
+    Ok(arguments)
+}
+
 pub fn staged_file_patch(
     workdir: &Path,
     path: &str,
@@ -400,7 +442,44 @@ pub fn partial_patch(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_patch, partial_patch};
+    use super::{ToolSource, difftool_arguments, parse_patch, partial_patch};
+    use crate::test_support::TestRepo;
+
+    #[test]
+    fn difftool_arguments_name_both_sides() {
+        let repo = TestRepo::new().unwrap();
+        repo.write("a.txt", "one\n").unwrap();
+        let root = repo.commit_all("Root").unwrap();
+        repo.write("a.txt", "two\n").unwrap();
+        let second = repo.commit_all("Second").unwrap();
+        let arguments = |source| difftool_arguments(repo.workdir(), source, "a.txt").unwrap();
+        let (root_sha, second_sha) = (root.to_string(), second.to_string());
+        let expected = |middle: &[&str]| {
+            ["difftool", "-y"]
+                .iter()
+                .chain(middle)
+                .chain(&["--", "a.txt"])
+                .map(|argument| argument.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            arguments(ToolSource::Commit(root)),
+            expected(&["4b825dc642cb6eb9a060e54bf8d69288fbee4904", &root_sha])
+        );
+        assert_eq!(
+            arguments(ToolSource::Commit(second)),
+            expected(&[&root_sha, &second_sha])
+        );
+        assert_eq!(
+            arguments(ToolSource::Compare {
+                base: second,
+                target: root
+            }),
+            expected(&[&second_sha, &root_sha])
+        );
+        assert_eq!(arguments(ToolSource::Staged), expected(&["--cached"]));
+        assert_eq!(arguments(ToolSource::Unstaged), expected(&[]));
+    }
 
     const PATCH: &str = "diff --git a/f.txt b/f.txt\nindex 1..2 100644\n--- a/f.txt\n+++ b/f.txt\n@@ -1,4 +1,4 @@\n one\n-two\n+TWO\n three\n four\n@@ -8,3 +8,4 @@\n eight\n nine\n+nine and a half\n ten\n";
 

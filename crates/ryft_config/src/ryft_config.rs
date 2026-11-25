@@ -283,6 +283,9 @@ pub struct Settings {
     pub check_for_updates: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git_executable: Option<PathBuf>,
+    /// The app (macOS) or program Open in Terminal starts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_app: Option<String>,
 }
 
 impl Default for Settings {
@@ -302,6 +305,7 @@ impl Default for Settings {
             default_branch_name: "main".to_string(),
             check_for_updates: true,
             git_executable: None,
+            terminal_app: None,
         }
     }
 }

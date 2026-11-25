@@ -249,6 +249,10 @@ pub enum Operation {
     },
     PruneWorktrees,
     LfsPull,
+    /// Appends `pattern` to the repository's top-level `.gitignore`.
+    IgnorePath {
+        pattern: String,
+    },
     Undo(UndoEntry),
     Redo(UndoEntry),
 }
@@ -433,6 +437,7 @@ impl Operation {
             }
             Operation::PruneWorktrees => "Prune worktrees".into(),
             Operation::LfsPull => "Pull LFS files".into(),
+            Operation::IgnorePath { pattern } => format!("Ignore {pattern}"),
             Operation::Undo(entry) => format!("Undo {}", entry.label()),
             Operation::Redo(entry) => format!("Redo {}", entry.label()),
         }
@@ -825,6 +830,9 @@ impl Operation {
             Operation::LfsPull => {
                 runner.run(&["lfs", "pull"])?;
             }
+            Operation::IgnorePath { pattern } => {
+                append_ignore_pattern(&location.workdir.join(".gitignore"), pattern)?;
+            }
             Operation::Undo(entry) => {
                 entry.undo(git, location, context)?;
             }
@@ -841,6 +849,72 @@ pub fn folder_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+fn append_ignore_pattern(gitignore: &Path, pattern: &str) -> Result<(), GitError> {
+    let mut text = match fs::read_to_string(gitignore) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    if text.lines().any(|line| line == pattern) {
+        return Ok(());
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(pattern);
+    text.push('\n');
+    fs::write(gitignore, text)?;
+    Ok(())
+}
+
+/// Escapes the characters `.gitignore` treats specially in a literal path.
+fn escape_ignore_pattern(path: &str) -> String {
+    let mut escaped = String::with_capacity(path.len());
+    for character in path.chars() {
+        if matches!(character, '\\' | '*' | '?' | '[') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    if escaped.ends_with(' ') {
+        escaped.pop();
+        escaped.push_str("\\ ");
+    }
+    escaped
+}
+
+/// The `.gitignore` patterns offered for an untracked `path`, as
+/// `(menu label, pattern)`. A path ending in `/` is an untracked folder.
+pub fn ignore_patterns(path: &str) -> Vec<(String, String)> {
+    if path.ends_with('/') {
+        return vec![(
+            "This Folder".to_string(),
+            format!("/{}", escape_ignore_pattern(path)),
+        )];
+    }
+    let mut patterns = vec![(
+        "This File".to_string(),
+        format!("/{}", escape_ignore_pattern(path)),
+    )];
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    if let Some((stem, extension)) = file_name.rsplit_once('.')
+        && !stem.is_empty()
+        && !extension.is_empty()
+    {
+        patterns.push((
+            format!("All .{extension} Files"),
+            format!("*.{}", escape_ignore_pattern(extension)),
+        ));
+    }
+    if let Some((folder, _)) = path.rsplit_once('/') {
+        patterns.push((
+            format!("Folder {folder}/"),
+            format!("/{}/", escape_ignore_pattern(folder)),
+        ));
+    }
+    patterns
 }
 
 fn write_rebase_plan(
@@ -936,4 +1010,32 @@ pub fn init_repository(git: &GitCli, path: &Path, initial_branch: &str) -> Resul
         RunOptions::default(),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ignore_patterns;
+
+    #[test]
+    fn ignore_patterns_escape_special_characters() {
+        let pair = |label: &str, pattern: &str| (label.to_string(), pattern.to_string());
+        assert_eq!(
+            ignore_patterns("dir/a b*.png"),
+            [
+                pair("This File", "/dir/a b\\*.png"),
+                pair("All .png Files", "*.png"),
+                pair("Folder dir/", "/dir/"),
+            ]
+        );
+        assert_eq!(
+            ignore_patterns("Makefile"),
+            [pair("This File", "/Makefile")]
+        );
+        assert_eq!(ignore_patterns(".env"), [pair("This File", "/.env")]);
+        assert_eq!(
+            ignore_patterns("trailing "),
+            [pair("This File", "/trailing\\ ")]
+        );
+        assert_eq!(ignore_patterns("build/"), [pair("This Folder", "/build/")]);
+    }
 }

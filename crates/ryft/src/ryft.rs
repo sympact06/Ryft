@@ -9,6 +9,7 @@ pub mod conflict_view;
 pub mod detail_panel;
 pub mod dialogs;
 pub mod diff_view;
+pub mod external_tools;
 pub mod file_view;
 pub mod git_helpers;
 pub mod github;
@@ -82,6 +83,7 @@ gpui_kit::actions!(
         Minimize,
         Zoom,
         ToggleFullScreen,
+        OpenInTerminal,
     ]
 );
 

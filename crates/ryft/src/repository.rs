@@ -1441,6 +1441,7 @@ fn success_message(operation: &Operation, head: Option<Oid>) -> Option<String> {
         }
         Operation::PruneWorktrees => Some("Pruned missing worktrees".to_string()),
         Operation::LfsPull => Some("Pulled LFS files".to_string()),
+        Operation::IgnorePath { pattern } => Some(format!("Added {pattern} to .gitignore")),
     }
 }
 
