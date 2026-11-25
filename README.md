@@ -14,17 +14,17 @@ Ryft is a native Git desktop client written in Rust with [GPUI](https://github.c
 ## Features
 
 - **Commit graph** for large histories (100k+ commits) with colored lanes, branch / tag / remote pills, search by message, author or SHA, and keyboard navigation.
-- **Working tree**: stage, unstage or discard whole files, single hunks or selected lines; split or unified diffs with syntax highlighting; commit with amend, Undo Last Commit; live refresh when files change on disk.
-- **Conflicts**: each conflict of a file shows ours and theirs side by side with Use Ours, Use Theirs and Use Both, above the merged result, which you can edit freely before Mark Resolved stages it.
-- **Undo and redo** (⌘Z, ⇧⌘Z) for commits, resets, merges, rebases, pulls, cherry-picks, reverts, checkouts, branches, tags, stashes, discarded changes, remotes and config, up to 50 steps back. Undo checks that the repository hasn't changed since, and asks first when the commits were already pushed.
-- **History**: file history and blame, tags (create, annotated or lightweight, push, delete), reset to any commit (soft, mixed, hard), cherry-pick, revert, interactive rebase.
-- **Branches**: create, switch (with stash-and-switch when local changes are in the way), rename, delete, track remote branches, check out commits.
+- **Working tree**: stage, unstage or discard whole files, single hunks or selected lines; split or unified diffs with syntax highlighting, word or character highlighting within lines, Ignore Whitespace and side-by-side image diffs; commit with amend, Undo Last Commit; live refresh when files change on disk. Add untracked files to `.gitignore`, open a file's folder in a terminal, or open a diff in the diff tool from your Git configuration.
+- **Conflicts**: each conflict of a file shows ours and theirs side by side with Use Ours, Use Theirs and Use Both, above the merged result, which you can edit freely before Mark Resolved stages it. Merge Tool opens the file in the merge tool from your Git configuration.
+- **Undo and redo** (⌘Z, ⇧⌘Z) for commits, resets, merges, rebases, pulls, cherry-picks, reverts, checkouts, branches, tags, stashes, discarded changes, `.gitignore` additions, remotes and config, up to 50 steps back. Undo checks that the repository hasn't changed since, and asks first when the commits were already pushed.
+- **History**: file history that follows renames, blame that includes uncommitted lines, tags (create, annotated or lightweight, push, delete), reset to any commit (soft, mixed, hard), cherry-pick, revert, interactive rebase, and Reword, Squash, Fixup or Drop of a single commit from its menu. ⌘-click a second commit (or Compare with HEAD on a branch or tag) to compare two commits.
+- **Branches**: create, switch (with stash-and-switch when local changes are in the way), rename, delete, track remote branches, check out commits, and drag a branch onto another to merge or rebase it.
 - **Remotes**: fetch, pull (fast-forward, fast-forward only, rebase), push with publish-to-remote, clone with progress and cancel, new repositories, auto-fetch.
 - **Submodules, worktrees and Git LFS**: sidebar sections list submodules with their state (initialize or update them, open one) and worktrees (create one for any branch, open, reveal, remove, prune); clones include submodules. Files stored in Git LFS are marked, Pull LFS Files fetches them, and Ryft warns when a repository uses LFS but Git LFS isn't installed.
 - **Profiles**: several identities (name and email, SSH key, commit signing, HTTPS accounts with tokens in the system keychain, clone folder, recent repositories). Switch from the title bar or the command palette; a banner offers to write the profile into a repository's `.git/config` when it would commit as someone else outside Ryft.
 - **Credential prompts** inside the app for HTTPS passwords and tokens, SSH key passphrases and unknown host keys.
-- **GitHub**: sign in with a one-time code in the browser (or reuse the GitHub CLI login, or paste a token); your avatar shows in the profile switcher. Pull requests (open, check out, create from a branch, merge or close, merge state and reviews), issues (create a branch from one), Actions runs with jobs, steps and logs (re-run all or failed jobs, cancel, a notification when your branch's run finishes), a CI status icon on every commit in the graph, and your repositories in the Clone dialog.
-- **Repository switcher** in the title bar and ⌘P for recent repositories. Clicking the Ryft mark beside it closes the repository and returns to the welcome screen with your recent repositories.
+- **GitHub**: sign in with a one-time code in the browser (or reuse the GitHub CLI login, or paste a token); your avatar shows in the profile switcher. Pull requests (open, check out, create from a branch, merge or close, merge state and reviews, changed files and their diffs, and reviews with line comments), issues (create a branch from one), Actions runs with jobs, steps and logs (re-run all or failed jobs, cancel, a notification when your branch's run finishes), a CI status icon on every commit in the graph, and your repositories in the Clone dialog.
+- **Tabs** for several open repositories (⌘T, ⌘W, Ctrl-Tab), restored at launch. The repository switcher in the title bar and ⌘P open recent repositories in a tab. Clicking the Ryft mark beside it shows the welcome screen with your recent repositories.
 - **Setup assistant**: a first-run walkthrough of Git, your identity, GitHub, SSH keys and commit signing, theme and text size, fetch and pull defaults, and your first repository. Run it again from Ryft → Set Up Ryft….
 - Command palette (⌘K), keyboard shortcuts overview (⌘/), a Settings window (⌘, or the gear at the right of the title bar) with General, Appearance, Git, Profiles and Shortcuts pages, light, dark and system themes, and an About window. The main window reopens where you left it.
 
@@ -102,7 +102,7 @@ Settings, profiles and app state are TOML files in `~/Library/Application Suppor
 
 ## Not supported yet
 
-Verifying signed commits, file history across renames, blame of uncommitted changes, writing pull-request reviews, editing issues and GitHub Enterprise.
+Verifying signed commits, editing issues and GitHub Enterprise.
 
 ## Contributing
 
