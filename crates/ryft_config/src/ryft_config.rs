@@ -190,6 +190,10 @@ pub struct AppState {
     pub window_placement: Option<WindowPlacement>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ryft_account: Option<RyftAccount>,
+    /// The repositories open in tabs, in tab order, restored at launch.
+    pub open_repositories: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_repository: Option<PathBuf>,
 }
 
 impl Default for AppState {
@@ -204,6 +208,8 @@ impl Default for AppState {
             onboarding_completed: false,
             window_placement: None,
             ryft_account: None,
+            open_repositories: Vec::new(),
+            active_repository: None,
         }
     }
 }
@@ -604,6 +610,8 @@ mod tests {
                 height: 800.0,
                 maximized: true,
             }),
+            open_repositories: vec![PathBuf::from("/repo/a"), PathBuf::from("/repo/b")],
+            active_repository: Some(PathBuf::from("/repo/b")),
             ..AppState::default()
         };
         for ix in 0..25 {
@@ -635,6 +643,8 @@ mod tests {
         assert_eq!(state.active_profile_id.as_deref(), Some("personal"));
         assert!(!state.onboarding_completed);
         assert_eq!(state.window_placement, None);
+        assert!(state.open_repositories.is_empty());
+        assert_eq!(state.active_repository, None);
     }
 
     #[test]

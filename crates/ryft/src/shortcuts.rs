@@ -36,6 +36,10 @@ pub fn sections() -> Vec<ShortcutSection> {
                 ("New Repository", Box::new(crate::InitRepository)),
                 ("Toggle Sidebar", Box::new(crate::ToggleSidebar)),
                 ("Search Commits", Box::new(crate::FocusSearch)),
+                ("New Tab", Box::new(crate::NewTab)),
+                ("Close Tab", Box::new(crate::CloseTab)),
+                ("Next Tab", Box::new(crate::NextTab)),
+                ("Previous Tab", Box::new(crate::PreviousTab)),
             ],
         },
         ShortcutSection {

@@ -457,6 +457,10 @@ fn init_actions(cx: &mut App) {
         KeyBinding::new(key!("\\"), ToggleSidebar, context),
         KeyBinding::new(key!("z"), crate::UndoOperation, context),
         KeyBinding::new(key!("shift-z"), crate::RedoOperation, context),
+        KeyBinding::new(key!("t"), crate::NewTab, context),
+        KeyBinding::new(key!("w"), crate::CloseTab, context),
+        KeyBinding::new("ctrl-tab", crate::NextTab, context),
+        KeyBinding::new("ctrl-shift-tab", crate::PreviousTab, context),
         KeyBinding::new(key!(","), OpenSettings, None),
         KeyBinding::new(key!("q"), Quit, None),
         KeyBinding::new(key!("/"), crate::ShowShortcuts, None),
@@ -470,6 +474,8 @@ fn init_actions(cx: &mut App) {
             KeyBinding::new("alt-cmd-h", crate::HideOthers, None),
             KeyBinding::new("cmd-m", crate::Minimize, None),
             KeyBinding::new("ctrl-cmd-f", crate::ToggleFullScreen, None),
+            KeyBinding::new("cmd-shift-]", crate::NextTab, context),
+            KeyBinding::new("cmd-shift-[", crate::PreviousTab, context),
         ]);
     }
     cx.on_action(|_: &Quit, cx| cx.quit());
@@ -536,6 +542,8 @@ fn init_actions(cx: &mut App) {
             MenuItem::action("Open Repository…", OpenRepository),
             MenuItem::action("Clone Repository…", CloneRepository),
             MenuItem::action("New Repository…", InitRepository),
+            MenuItem::action("New Tab", crate::NewTab),
+            MenuItem::action("Close Tab", crate::CloseTab),
             MenuItem::separator(),
             MenuItem::action("Switch Repository…", crate::SwitchRepository),
         ]),
@@ -600,6 +608,9 @@ fn init_actions(cx: &mut App) {
         Menu::new("Window").items([
             MenuItem::action("Minimize", crate::Minimize),
             MenuItem::action("Zoom", crate::Zoom),
+            MenuItem::separator(),
+            MenuItem::action("Next Tab", crate::NextTab),
+            MenuItem::action("Previous Tab", crate::PreviousTab),
         ]),
         Menu::new("Help").items([
             MenuItem::action("Keyboard Shortcuts", crate::ShowShortcuts),
@@ -702,6 +713,44 @@ fn open_main_window(
     Ok(())
 }
 
+/// The tabs to open at launch: the ones open last time that still exist,
+/// plus the repository given on the command line, which is shown. Without
+/// either, the most recent repository.
+fn startup_tabs(path: Option<PathBuf>, cx: &App) -> (Vec<PathBuf>, Option<usize>) {
+    let services = AppServices::global(cx);
+    let state = &services.state;
+    let mut paths: Vec<PathBuf> = state
+        .open_repositories
+        .iter()
+        .filter(|path| path.exists())
+        .cloned()
+        .collect();
+    let mut active = state
+        .active_repository
+        .as_ref()
+        .and_then(|active| paths.iter().position(|path| path == active));
+    if let Some(path) = path {
+        active = Some(match paths.iter().position(|open| *open == path) {
+            Some(ix) => ix,
+            None => {
+                paths.push(path);
+                paths.len() - 1
+            }
+        });
+    }
+    if paths.is_empty()
+        && let Some(recent) = state
+            .recent_for(&services.active_profile().id)
+            .first()
+            .map(|recent| recent.path.clone())
+            .filter(|path| path.exists())
+    {
+        paths.push(recent);
+        active = Some(0);
+    }
+    (paths, active)
+}
+
 struct OpenProject {
     repository: Entity<Repository>,
     sidebar: Entity<Sidebar>,
@@ -719,7 +768,10 @@ struct OpenProject {
 pub struct Workspace {
     focus_handle: FocusHandle,
     split: Entity<ResizableState>,
-    project: Option<OpenProject>,
+    /// The open repositories, one per tab.
+    projects: Vec<OpenProject>,
+    /// The shown tab; `None` shows the welcome screen with the tabs kept open.
+    active: Option<usize>,
     sidebar_visible: bool,
     cloning: Option<CloneState>,
     _clone_task: Task<()>,
@@ -729,8 +781,9 @@ pub struct Workspace {
     onboarding_subscription: Option<Subscription>,
     sign_in: Option<Entity<SignIn>>,
     sign_in_subscription: Option<Subscription>,
-    /// The repository to open once the sign-in screen or first-run assistant closes.
-    pending_startup_path: Option<PathBuf>,
+    /// The repositories to open, and which of them to show, once the sign-in
+    /// screen or first-run assistant closes.
+    pending_startup: Option<(Vec<PathBuf>, Option<usize>)>,
     placement_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -768,8 +821,10 @@ impl Workspace {
                 let show_remote_branches = AppServices::global(cx).settings.show_remote_branches;
                 if show_remote_branches != this.show_remote_branches {
                     this.show_remote_branches = show_remote_branches;
-                    if let Some(repository) = this.repository() {
-                        repository.update(cx, |repository, cx| repository.reload_history(cx));
+                    for project in &this.projects {
+                        project
+                            .repository
+                            .update(cx, |repository, cx| repository.reload_history(cx));
                     }
                 }
                 cx.notify()
@@ -781,6 +836,15 @@ impl Workspace {
                 }
             }),
             cx.observe_window_bounds(window, |this, window, cx| this.save_placement(window, cx)),
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active()
+                    && let Some(repository) = this.repository()
+                {
+                    repository.update(cx, |repository, cx| {
+                        repository.refresh(RefreshScope::ALL, cx)
+                    });
+                }
+            }),
         ];
         let settings = AppServices::global(cx).settings.clone();
         theme::apply(&settings, Some(window), cx);
@@ -799,7 +863,8 @@ impl Workspace {
         let mut workspace = Self {
             focus_handle,
             split,
-            project: None,
+            projects: Vec::new(),
+            active: None,
             sidebar_visible: true,
             cloning: None,
             _clone_task: Task::ready(()),
@@ -809,27 +874,19 @@ impl Workspace {
             onboarding_subscription: None,
             sign_in: None,
             sign_in_subscription: None,
-            pending_startup_path: None,
+            pending_startup: None,
             placement_task: Task::ready(()),
             _subscriptions: subscriptions,
         };
-        let startup_path = path.or_else(|| {
-            let services = AppServices::global(cx);
-            services
-                .state
-                .recent_for(&services.active_profile().id)
-                .first()
-                .map(|recent| recent.path.clone())
-                .filter(|path| path.exists())
-        });
+        let (paths, active) = startup_tabs(path, cx);
         if let Some(reason) = crate::account::gate_reason(cx) {
-            workspace.pending_startup_path = startup_path;
+            workspace.pending_startup = Some((paths, active));
             workspace.show_sign_in(reason, window, cx);
         } else if !AppServices::global(cx).state.onboarding_completed {
-            workspace.pending_startup_path = startup_path;
+            workspace.pending_startup = Some((paths, active));
             workspace.show_onboarding(window, cx);
-        } else if let Some(path) = startup_path {
-            workspace.open_path(path, window, cx);
+        } else if !paths.is_empty() {
+            workspace.open_paths(paths, active, window, cx);
         }
         workspace
     }
@@ -858,8 +915,8 @@ impl Workspace {
                 this.focus_handle.focus(window, cx);
                 if !AppServices::global(cx).state.onboarding_completed {
                     this.show_onboarding(window, cx);
-                } else if let Some(path) = this.pending_startup_path.take() {
-                    this.open_path(path, window, cx);
+                } else if let Some((paths, active)) = this.pending_startup.take() {
+                    this.open_paths(paths, active, window, cx);
                 }
                 cx.notify();
             },
@@ -885,8 +942,8 @@ impl Workspace {
                 this.focus_handle.focus(window, cx);
                 match action.clone() {
                     FinishAction::None => {
-                        if let Some(path) = this.pending_startup_path.take() {
-                            this.open_path(path, window, cx);
+                        if let Some((paths, active)) = this.pending_startup.take() {
+                            this.open_paths(paths, active, window, cx);
                         }
                     }
                     FinishAction::Open => this.prompt_open(window, cx),
@@ -926,44 +983,99 @@ impl Workspace {
         });
     }
 
+    fn active_project(&self) -> Option<&OpenProject> {
+        self.active.and_then(|ix| self.projects.get(ix))
+    }
+
     pub fn repository(&self) -> Option<&Entity<Repository>> {
-        self.project.as_ref().map(|project| &project.repository)
+        self.active_project().map(|project| &project.repository)
     }
 
     pub fn github(&self) -> Option<&Entity<GitHubRepository>> {
-        self.project.as_ref().map(|project| &project.github)
+        self.active_project().map(|project| &project.github)
     }
 
     #[cfg(test)]
     pub(crate) fn conflict_view(&self) -> Option<&Entity<ConflictView>> {
-        self.project.as_ref().map(|project| &project.conflict)
+        self.active_project().map(|project| &project.conflict)
     }
 
+    #[cfg(test)]
+    pub(crate) fn tab_count(&self) -> usize {
+        self.projects.len()
+    }
+
+    /// Opens `path` in a new tab, or shows the tab it is already open in.
     pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let discovery = cx.background_spawn(async move { ryft_git::discover_repository(&path) });
+        self.open_paths(vec![path], Some(0), window, cx)
+    }
+
+    /// Opens a tab for each of `paths` in order and shows the one for
+    /// `paths[active]`, or else the first that opened.
+    pub fn open_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        active: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let discovery = cx.background_spawn(async move {
+            paths
+                .iter()
+                .map(|path| ryft_git::discover_repository(path))
+                .collect::<Vec<_>>()
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let result = discovery.await;
-            this.update_in(cx, |this, window, cx| match result {
-                Ok(location) => this.install_repository(location, window, cx),
-                Err(error) => window.push_notification(
-                    Notification::error(error.to_string()).title("Couldn't open repository"),
-                    cx,
-                ),
+            let results = discovery.await;
+            this.update_in(cx, |this, window, cx| {
+                let mut shown = None;
+                let mut first = None;
+                for (position, result) in results.into_iter().enumerate() {
+                    match result {
+                        Ok(location) => {
+                            let ix = this.install_repository(location, false, window, cx);
+                            first.get_or_insert(ix);
+                            if Some(position) == active {
+                                shown = Some(ix);
+                            }
+                        }
+                        Err(error) => window.push_notification(
+                            Notification::error(error.to_string())
+                                .title("Couldn't open repository"),
+                            cx,
+                        ),
+                    }
+                }
+                if let Some(ix) = shown.or(first) {
+                    this.activate_tab(ix, window, cx);
+                }
             })
             .log_err();
         })
         .detach();
     }
 
+    /// Adds a tab for `location` and returns its index; a repository that is
+    /// already open keeps its tab.
     fn install_repository(
         &mut self,
         location: RepoLocation,
+        activate: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> usize {
+        if let Some(ix) = self
+            .projects
+            .iter()
+            .position(|project| project.repository.read(cx).workdir() == location.workdir)
+        {
+            if activate {
+                self.activate_tab(ix, window, cx);
+            }
+            return ix;
+        }
         let workdir = location.workdir.clone();
         let repository = cx.new(|cx| Repository::new(location, true, cx));
-        window.set_window_title(&format!("{} — Ryft", repository.read(cx).name()));
         let github = cx.new(|cx| GitHubRepository::new(repository.clone(), cx));
         let log_view = cx.new(|cx| LogView::new(github.clone(), cx));
         let file_view = cx.new(|cx| FileView::new(repository.clone(), cx));
@@ -977,8 +1089,12 @@ impl Workspace {
             cx.new(|cx| ListState::new(BranchPicker::new(workspace), window, cx).searchable(true));
         let subscriptions = vec![
             cx.observe(&repository, |this, repository, cx| {
+                let project = this
+                    .projects
+                    .iter()
+                    .find(|project| project.repository == repository);
                 if let (Some(project), Some(snapshot)) =
-                    (&this.project, repository.read(cx).snapshot().cloned())
+                    (project, repository.read(cx).snapshot().cloned())
                 {
                     project.branch_picker.update(cx, |picker, cx| {
                         picker.delegate_mut().set_snapshot(&snapshot);
@@ -990,46 +1106,51 @@ impl Workspace {
             cx.subscribe_in(
                 &graph,
                 window,
-                |this, _, event: &GraphViewEvent, window, cx| match event {
+                |this, graph, event: &GraphViewEvent, window, cx| match event {
                     GraphViewEvent::FocusDetails => {
-                        if let Some(project) = &this.project {
+                        if let Some(project) =
+                            this.projects.iter().find(|project| project.graph == *graph)
+                        {
                             let focus = project.detail.read(cx).focus_handle().clone();
                             focus.focus(window, cx);
                         }
                     }
                 },
             ),
-            cx.subscribe_in(&repository, window, |this, _, event, window, cx| {
-                this.on_repository_event(event, window, cx)
-            }),
-            cx.observe_window_activation(window, |this, window, cx| {
-                if window.is_window_active()
-                    && let Some(repository) = this.repository()
-                {
-                    repository.update(cx, |repository, cx| {
-                        repository.refresh(RefreshScope::ALL, cx)
-                    });
-                }
-            }),
+            cx.subscribe_in(
+                &repository,
+                window,
+                |this, repository, event, window, cx| {
+                    this.on_repository_event(repository, event, window, cx)
+                },
+            ),
             cx.subscribe_in(
                 &github,
                 window,
-                |_, _, event: &GitHubEvent, window, cx| match event {
-                    GitHubEvent::Notice(message) => {
-                        window.push_notification(Notification::success(message.clone()), cx)
+                |this, github, event: &GitHubEvent, window, cx| {
+                    let prefix = this
+                        .projects
+                        .iter()
+                        .position(|project| project.github == *github)
+                        .filter(|ix| Some(*ix) != this.active)
+                        .map(|ix| format!("{}: ", this.projects[ix].repository.read(cx).name()))
+                        .unwrap_or_default();
+                    match event {
+                        GitHubEvent::Notice(message) => window.push_notification(
+                            Notification::success(format!("{prefix}{message}")),
+                            cx,
+                        ),
+                        GitHubEvent::Failed { title, message } => window.push_notification(
+                            Notification::error(message.clone())
+                                .title(format!("{prefix}{title}"))
+                                .autohide(false),
+                            cx,
+                        ),
                     }
-                    GitHubEvent::Failed { title, message } => window.push_notification(
-                        Notification::error(message.clone())
-                            .title(title.clone())
-                            .autohide(false),
-                        cx,
-                    ),
                 },
             ),
         ];
-        let graph_focus = graph.read(cx).focus_handle().clone();
-        graph_focus.focus(window, cx);
-        self.project = Some(OpenProject {
+        self.projects.push(OpenProject {
             repository,
             sidebar,
             graph,
@@ -1042,13 +1163,99 @@ impl Workspace {
             file_view,
             _subscriptions: subscriptions,
         });
+        let ix = self.projects.len() - 1;
         let now = chrono::Utc::now().timestamp();
         self.warn_if_lfs_missing(workdir.clone(), window, cx);
         AppServices::update_state(cx, |state| {
             let services_profile = state.active_profile_id.clone().unwrap_or_default();
             state.push_recent(&services_profile, workdir, now);
         });
+        if activate {
+            self.activate_tab(ix, window, cx);
+        } else {
+            self.save_tabs(cx);
+        }
         cx.notify();
+        ix
+    }
+
+    /// Shows tab `ix` and focuses its graph.
+    fn activate_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.projects.get(ix) else {
+            return;
+        };
+        self.active = Some(ix);
+        window.set_window_title(&format!("{} — Ryft", project.repository.read(cx).name()));
+        let graph_focus = project.graph.read(cx).focus_handle().clone();
+        graph_focus.focus(window, cx);
+        self.save_tabs(cx);
+        cx.notify();
+    }
+
+    /// Closes tab `ix` unless an operation runs in it, since closing would
+    /// drop the operation's task.
+    fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.projects.get(ix) else {
+            return;
+        };
+        let repository = project.repository.read(cx);
+        if let Some(operation) = repository.operation() {
+            window.push_notification(
+                Notification::warning(format!(
+                    "Wait for {} to finish before closing {}.",
+                    operation.label,
+                    repository.name()
+                )),
+                cx,
+            );
+            return;
+        }
+        self.projects.remove(ix);
+        self.active = match self.active {
+            Some(active) if active == ix => {
+                (!self.projects.is_empty()).then(|| ix.min(self.projects.len() - 1))
+            }
+            Some(active) if active > ix => Some(active - 1),
+            active => active,
+        };
+        match self.active {
+            Some(active) => self.activate_tab(active, window, cx),
+            None => {
+                window.set_window_title("Ryft");
+                self.focus_handle.focus(window, cx);
+                self.save_tabs(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Shows the tab after (`step` 1) or before (`step` -1) the active one,
+    /// wrapping around.
+    fn step_tab(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.projects.len();
+        if count == 0 {
+            return;
+        }
+        let next = match self.active {
+            Some(active) => (active as isize + step).rem_euclid(count as isize) as usize,
+            None if step < 0 => count - 1,
+            None => 0,
+        };
+        self.activate_tab(next, window, cx);
+    }
+
+    /// Remembers the open tabs for the next launch.
+    fn save_tabs(&self, cx: &mut Context<Self>) {
+        let workdirs: Vec<PathBuf> = self
+            .projects
+            .iter()
+            .map(|project| project.repository.read(cx).workdir().to_path_buf())
+            .collect();
+        let active = self.active.and_then(|ix| workdirs.get(ix).cloned());
+        AppServices::update_state(cx, |state| {
+            state.open_repositories = workdirs;
+            state.active_repository = active;
+        });
     }
 
     /// Large files of a repository that uses Git LFS stay pointer files
@@ -1101,24 +1308,46 @@ impl Workspace {
 
     fn on_repository_event(
         &mut self,
+        emitter: &Entity<Repository>,
         event: &RepositoryEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let emitter_ix = self
+            .projects
+            .iter()
+            .position(|project| project.repository == *emitter);
+        // Messages from a tab that isn't shown name their repository.
+        let background = emitter_ix != self.active;
+        let prefix = if background {
+            format!("{}: ", emitter.read(cx).name())
+        } else {
+            String::new()
+        };
         match event {
             RepositoryEvent::OperationSucceeded { message, action } => {
-                window.push_notification(success_notification(message.clone(), action.clone()), cx);
+                // Undo and Redo act on the shown tab.
+                let action = action
+                    .clone()
+                    .filter(|action| !background || matches!(action, SuccessAction::Open(_)));
+                window.push_notification(
+                    success_notification(format!("{prefix}{message}").into(), action),
+                    cx,
+                );
             }
             RepositoryEvent::Warning(message) => {
-                window.push_notification(Notification::warning(message.clone()), cx);
+                window.push_notification(Notification::warning(format!("{prefix}{message}")), cx);
             }
             RepositoryEvent::OperationFailed { label, error } => {
-                push_failure(label.clone(), error, window, cx);
+                push_failure(format!("{prefix}{label}").into(), error, window, cx);
             }
             RepositoryEvent::NeedsDecision(decision) => {
-                let Some(repository) = self.repository().cloned() else {
-                    return;
-                };
+                if let Some(ix) = emitter_ix
+                    && background
+                {
+                    self.activate_tab(ix, window, cx);
+                }
+                let repository = emitter.clone();
                 match decision {
                     Decision::StashAndSwitch(target) => {
                         dialogs::confirm_stash_and_switch(repository, target.clone(), window, cx)
@@ -1195,14 +1424,13 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Closes the repository and shows the welcome screen with the recent
-    /// repositories.
+    /// Shows the welcome screen with the recent repositories; the tabs stay
+    /// open.
     fn show_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.project.take().is_none() {
-            return;
-        }
+        self.active = None;
         window.set_window_title("Ryft");
         self.focus_handle.focus(window, cx);
+        self.save_tabs(cx);
         cx.notify();
     }
 
@@ -1219,34 +1447,29 @@ impl Workspace {
             || self
                 .repository()
                 .is_some_and(|repository| repository.read(cx).operation().is_some());
-        // Closing the repository would drop a running operation's task, so
-        // the mark only leads home while nothing runs. The text variant has
-        // no hover or pressed background; it has no padding either, so the
-        // mark's box is set here. Its height is in pixels like the mark: a
-        // button clips its content, and a rem height (`h_6` is 19.5px at the
-        // default text size) is lower than the mark.
+        // The text variant has no hover or pressed background; it has no
+        // padding either, so the mark's box is set here. Its height is in
+        // pixels like the mark: a button clips its content, and a rem height
+        // (`h_6` is 19.5px at the default text size) is lower than the mark.
         let home_button = Button::new("title-home")
             .text()
             .h(px(24.))
             .px_1p5()
             .child(brand::title_mark(title_key, busy, px(20.)))
-            .disabled(busy || self.project.is_none())
+            .disabled(self.active.is_none())
             .tooltip("Home")
             .on_click(cx.listener(|this, _, window, cx| this.show_home(window, cx)));
         let repository_switcher = self
             .render_repository_switcher(title, cx)
             .into_any_element();
         let branch_button = self
-            .project
-            .as_ref()
+            .active_project()
             .map(|project| self.render_branch_button(project, cx));
         let network_buttons = self
-            .project
-            .as_ref()
+            .active_project()
             .map(|project| self.render_network_buttons(project, cx));
         let search = self
-            .project
-            .as_ref()
+            .active_project()
             .map(|project| project.graph.read(cx).render_search(cx));
         h_flex()
             .size_full()
@@ -1604,7 +1827,7 @@ impl Workspace {
         }
         let services = AppServices::global(cx);
         let active_id = services.active_profile().id.clone();
-        if self.project.is_some() {
+        if self.active_project().is_some() {
             entries.push((
                 "Create Pull Request…".into(),
                 IconName::GitPullRequestArrow,
@@ -2026,7 +2249,7 @@ impl Workspace {
     /// Shows the changes from HEAD to `oid`, or HEAD's own details when they
     /// are the same commit.
     fn compare_with_head(&mut self, oid: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project) = &self.project else {
+        let Some(project) = self.active_project() else {
             return;
         };
         let repository = project.repository.clone();
@@ -2701,10 +2924,74 @@ impl Workspace {
     }
 
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(project) = &self.project {
+        if let Some(project) = self.active_project() {
             let input = project.graph.read(cx).search_input().clone();
             input.update(cx, |input, cx| input.focus(window, cx));
         }
+    }
+
+    /// One tab per open repository, and a button that shows the welcome
+    /// screen to open another; nothing while no repository is open.
+    fn render_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use gpui_kit::{
+            assets::IconName,
+            component::tab::{Tab, TabBar},
+        };
+
+        if self.projects.is_empty() {
+            return None;
+        }
+        let workspace = cx.entity().downgrade();
+        let tabs: Vec<Tab> = self
+            .projects
+            .iter()
+            .enumerate()
+            .map(|(ix, project)| {
+                let repository = project.repository.read(cx);
+                let path: SharedString = repository.workdir().display().to_string().into();
+                let tooltip = path.clone();
+                let close_workspace = workspace.clone();
+                Tab::new()
+                    .child(
+                        div()
+                            .id(keyed_id("tab", path.clone()))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tooltip.clone()).build(window, cx)
+                            })
+                            .child(repository.name()),
+                    )
+                    .suffix(
+                        Button::new(keyed_id("tab-close", path))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::X)
+                            .tooltip("Close Tab")
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                close_workspace
+                                    .update(cx, |workspace, cx| workspace.close_tab(ix, window, cx))
+                                    .log_err();
+                            }),
+                    )
+            })
+            .collect();
+        let bar = TabBar::new("repository-tabs")
+            .children(tabs)
+            .when_some(self.active, |bar, ix| bar.selected_index(ix))
+            .on_click(move |ix, window, cx| {
+                workspace
+                    .update(cx, |workspace, cx| workspace.activate_tab(*ix, window, cx))
+                    .log_err();
+            })
+            .suffix(
+                Button::new("tab-new")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Plus)
+                    .tooltip("New Tab")
+                    .on_click(cx.listener(|this, _, window, cx| this.show_home(window, cx))),
+            );
+        Some(bar.into_any_element())
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3284,7 +3571,7 @@ impl Render for Workspace {
         if let Some(onboarding) = &self.onboarding {
             return render_gate(onboarding.clone().into_any_element(), cx);
         }
-        let body = match &self.project {
+        let body = match self.active_project() {
             Some(project) => self.render_project(project, cx).into_any_element(),
             None => self.render_welcome(window, cx).into_any_element(),
         };
@@ -3300,7 +3587,7 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &FocusGraph, window, cx| {
-                if let Some(project) = &this.project {
+                if let Some(project) = this.active_project() {
                     let focus = project.graph.read(cx).focus_handle().clone();
                     focus.focus(window, cx);
                 }
@@ -3311,7 +3598,7 @@ impl Render for Workspace {
                 }),
             )
             .on_action(cx.listener(|this, _: &crate::Refresh, _, cx| {
-                if let Some(project) = &this.project {
+                if let Some(project) = this.active_project() {
                     project.repository.update(cx, |repository, cx| {
                         repository.refresh(RefreshScope::ALL, cx)
                     });
@@ -3349,7 +3636,7 @@ impl Render for Workspace {
             }))
             .on_action(
                 cx.listener(|this, action: &crate::CreateBranchForIssue, window, cx| {
-                    let Some(project) = &this.project else {
+                    let Some(project) = this.active_project() else {
                         return;
                     };
                     let name =
@@ -3361,7 +3648,7 @@ impl Render for Workspace {
             )
             .on_action(
                 cx.listener(|this, action: &crate::InspectFile, window, cx| {
-                    if let Some(project) = &this.project {
+                    if let Some(project) = this.active_project() {
                         let inspection = FileInspection {
                             path: action.path.to_string(),
                             blame: action.blame,
@@ -3600,7 +3887,7 @@ impl Render for Workspace {
             }))
             .on_action(
                 cx.listener(|this, action: &crate::CheckoutPullRequest, _, cx| {
-                    if let Some(project) = &this.project {
+                    if let Some(project) = this.active_project() {
                         github_view::checkout_pull_request(
                             &project.repository,
                             &project.github,
@@ -3612,7 +3899,7 @@ impl Render for Workspace {
             )
             .on_action(
                 cx.listener(|this, action: &crate::CreatePullRequest, window, cx| {
-                    if let Some(project) = &this.project {
+                    if let Some(project) = this.active_project() {
                         let branch = (!action.branch.is_empty()).then(|| action.branch.to_string());
                         github_view::open_create_pull_request(
                             project.repository.clone(),
@@ -3626,7 +3913,7 @@ impl Render for Workspace {
             )
             .on_action(
                 cx.listener(|this, action: &crate::ControlWorkflowRun, _, cx| {
-                    if let Some(project) = &this.project {
+                    if let Some(project) = this.active_project() {
                         project.github.update(cx, |github, cx| {
                             github.control_run(action.id, action.control, cx)
                         });
@@ -3636,7 +3923,24 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &InitRepository, window, cx| this.prompt_init(window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &crate::NewTab, window, cx| this.show_home(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &crate::CloseTab, window, cx| {
+                if let Some(ix) = this.active {
+                    this.close_tab(ix, window, cx);
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &crate::NextTab, window, cx| this.step_tab(1, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::PreviousTab, window, cx| {
+                    this.step_tab(-1, window, cx)
+                }),
+            )
             .child(TitleBar::new().child(self.render_title_bar(cx)))
+            .children(self.render_tabs(cx))
             .child(div().flex_1().min_h_0().child(body))
             .child(self.render_status_bar(cx))
             .into_any_element()
@@ -4223,6 +4527,102 @@ pub(crate) mod tests {
             .unwrap();
         cx.wait_for(handle, Duration::from_secs(30), |window, cx| {
             window.has_active_dialog(cx) && shows_text(window, "Clone Repository…")
+        })
+        .await;
+    }
+
+    fn active_workdir(workspace: &Entity<Workspace>, cx: &App) -> Option<std::path::PathBuf> {
+        workspace
+            .read(cx)
+            .repository()
+            .map(|repository| repository.read(cx).workdir().to_path_buf())
+    }
+
+    #[gpui_kit::test]
+    async fn tabs_open_switch_and_close(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_app(config_dir.path(), cx));
+        let first = TestRepo::new().unwrap();
+        first.write("a.txt", "one\n").unwrap();
+        first.commit_all("First").unwrap();
+        let second = TestRepo::new().unwrap();
+        second.write("b.txt", "two\n").unwrap();
+        second.commit_all("Second").unwrap();
+
+        let (handle, workspace) = open_workspace(&first, cx);
+        let timeout = Duration::from_secs(30);
+        cx.wait_for(handle, timeout, |_, cx| {
+            active_workdir(&workspace, cx).as_deref() == Some(first.workdir())
+        })
+        .await;
+        let second_path = second.workdir().to_path_buf();
+        cx.update_window(handle, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_path(second_path, window, cx)
+            })
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |_, cx| {
+            workspace.read(cx).tab_count() == 2
+                && active_workdir(&workspace, cx).as_deref() == Some(second.workdir())
+        })
+        .await;
+
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::PreviousTab), cx)
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |_, cx| {
+            active_workdir(&workspace, cx).as_deref() == Some(first.workdir())
+        })
+        .await;
+
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::CloseTab), cx)
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |_, cx| {
+            workspace.read(cx).tab_count() == 1
+                && active_workdir(&workspace, cx).as_deref() == Some(second.workdir())
+        })
+        .await;
+        let saved = cx.update(|cx| AppServices::global(cx).state.open_repositories.clone());
+        assert_eq!(saved, [second.workdir().to_path_buf()]);
+    }
+
+    #[gpui_kit::test]
+    async fn open_tabs_are_restored_at_launch(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        let first = TestRepo::new().unwrap();
+        first.write("a.txt", "one\n").unwrap();
+        first.commit_all("First").unwrap();
+        let second = TestRepo::new().unwrap();
+        second.write("b.txt", "two\n").unwrap();
+        second.commit_all("Second").unwrap();
+        let tabs = vec![
+            first.workdir().to_path_buf(),
+            second.workdir().to_path_buf(),
+        ];
+        let active = second.workdir().to_path_buf();
+        cx.update(|cx| {
+            init_test_app(config_dir.path(), cx);
+            AppServices::update_state(cx, |state| {
+                state.open_repositories = tabs;
+                state.active_repository = Some(active);
+            });
+        });
+
+        let (handle, workspace) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Workspace::new(None, Vec::new(), window, cx))
+            })
+            .unwrap()
+        });
+        cx.wait_for(handle, Duration::from_secs(30), |_, cx| {
+            workspace.read(cx).tab_count() == 2
+                && active_workdir(&workspace, cx).as_deref() == Some(second.workdir())
         })
         .await;
     }

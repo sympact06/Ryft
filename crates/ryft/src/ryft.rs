@@ -84,6 +84,10 @@ gpui_kit::actions!(
         Zoom,
         ToggleFullScreen,
         OpenInTerminal,
+        NewTab,
+        CloseTab,
+        NextTab,
+        PreviousTab,
     ]
 );
 
