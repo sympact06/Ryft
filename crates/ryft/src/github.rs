@@ -26,11 +26,12 @@ use gpui_kit::{
 use ryft_config::{
     ConfigError, GitHubAccount, HttpsAccount, Profile, SecretKey, SecretStore, TokenSource,
 };
-use ryft_git::Oid;
+use ryft_git::{ChangeKind, ChangedFile, Oid};
 use ryft_github::{
     CheckState, CommitChecks, DeviceCode, DevicePoll, Endpoints, GitHubClient, GitHubError, Issue,
-    Job, MergeMethod, NewPullRequest, PullRequest, PullRequestStatus, RepoSlug, SIGN_IN_SCOPES,
-    TokenGrant, WorkflowRun, poll_device_code, refresh_access_token, request_device_code,
+    Job, MergeMethod, NewPullRequest, NewReview, NewReviewComment, PullRequest, PullRequestFile,
+    PullRequestStatus, RepoSlug, ReviewEvent, SIGN_IN_SCOPES, TokenGrant, WorkflowRun,
+    poll_device_code, refresh_access_token, request_device_code,
 };
 use serde::{Deserialize, Serialize};
 
@@ -56,7 +57,71 @@ pub struct PullDetail {
     pub status: Option<PullRequestStatus>,
     /// `(login, review state)` of each reviewer's latest decision.
     pub reviews: Vec<(String, String)>,
+    pub files: Option<Arc<PullFiles>>,
     pub loading: bool,
+}
+
+/// The files of a pull request as of its head commit `head_sha`.
+pub struct PullFiles {
+    pub head_sha: String,
+    pub files: Vec<PullRequestFile>,
+    /// The same files in the shape the changed-file list shows.
+    pub changed: Arc<Vec<ChangedFile>>,
+}
+
+impl PullFiles {
+    fn new(head_sha: String, files: Vec<PullRequestFile>) -> PullFiles {
+        let changed = files
+            .iter()
+            .map(|file| ChangedFile {
+                path: file.filename.clone(),
+                old_path: file.previous_filename.clone(),
+                kind: match file.status.as_str() {
+                    "added" => ChangeKind::Added,
+                    "removed" => ChangeKind::Deleted,
+                    "renamed" => ChangeKind::Renamed,
+                    _ => ChangeKind::Modified,
+                },
+                additions: file.additions,
+                deletions: file.deletions,
+                binary: file.patch.is_none(),
+            })
+            .collect();
+        PullFiles {
+            head_sha,
+            files,
+            changed: Arc::new(changed),
+        }
+    }
+}
+
+/// The diff of one file of a pull request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PullPatch {
+    Loading,
+    /// GitHub shows no diff for binary and very large files.
+    Missing,
+    Text(String),
+}
+
+/// A git-style patch of `file`: GitHub's `patch` has only the hunks.
+fn pull_file_patch_text(file: &PullRequestFile, patch: &str) -> String {
+    let new = &file.filename;
+    let old = file.previous_filename.as_deref().unwrap_or(new);
+    let mut text = format!("diff --git a/{old} b/{new}\n");
+    text.push_str(&match file.status.as_str() {
+        "added" => format!("new file mode 100644\n--- /dev/null\n+++ b/{new}\n"),
+        "removed" => format!("deleted file mode 100644\n--- a/{old}\n+++ /dev/null\n"),
+        "renamed" => {
+            format!("rename from {old}\nrename to {new}\n--- a/{old}\n+++ b/{new}\n")
+        }
+        _ => format!("--- a/{old}\n+++ b/{new}\n"),
+    });
+    text.push_str(patch);
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -991,6 +1056,8 @@ pub struct GitHubRepository {
     issues: Vec<Issue>,
     pull_details: HashMap<u64, PullDetail>,
     pull_detail_task: Task<()>,
+    /// Line comments written for the next review of each pull request.
+    review_drafts: HashMap<u64, Vec<NewReviewComment>>,
     runs: Vec<WorkflowRun>,
     checks: Arc<HashMap<Oid, CommitChecks>>,
     default_branch: Option<String>,
@@ -1047,6 +1114,7 @@ impl GitHubRepository {
             issues: Vec::new(),
             pull_details: HashMap::new(),
             pull_detail_task: Task::ready(()),
+            review_drafts: HashMap::new(),
             runs: Vec::new(),
             checks: Arc::default(),
             default_branch: None,
@@ -1094,6 +1162,102 @@ impl GitHubRepository {
         self.pull_details.get(&number)
     }
 
+    /// The diff of `path` in pull request `number`, from the files GitHub
+    /// listed for it.
+    pub fn pull_file_patch(&self, number: u64, path: &str) -> PullPatch {
+        let Some(files) = self
+            .pull_details
+            .get(&number)
+            .and_then(|detail| detail.files.as_ref())
+        else {
+            return PullPatch::Loading;
+        };
+        match files.files.iter().find(|file| file.filename == path) {
+            Some(file) => match &file.patch {
+                Some(patch) => PullPatch::Text(pull_file_patch_text(file, patch)),
+                None => PullPatch::Missing,
+            },
+            None => PullPatch::Missing,
+        }
+    }
+
+    pub fn review_drafts(&self, number: u64) -> &[NewReviewComment] {
+        self.review_drafts
+            .get(&number)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    pub fn add_review_comment(
+        &mut self,
+        number: u64,
+        comment: NewReviewComment,
+        cx: &mut Context<Self>,
+    ) {
+        self.review_drafts.entry(number).or_default().push(comment);
+        cx.notify();
+    }
+
+    pub fn remove_review_comment(&mut self, number: u64, index: usize, cx: &mut Context<Self>) {
+        if let Some(drafts) = self.review_drafts.get_mut(&number)
+            && index < drafts.len()
+        {
+            drafts.remove(index);
+            cx.notify();
+        }
+    }
+
+    /// Submits a review of the pull request's head commit with the drafted
+    /// line comments, which are kept when GitHub refuses it.
+    pub fn submit_review(
+        &mut self,
+        number: u64,
+        event: ReviewEvent,
+        body: String,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(remote), Some(credentials)) = (self.remote.clone(), Credentials::active(cx))
+        else {
+            return;
+        };
+        let Some(commit_id) = self.pull(number).map(|pull| pull.head.sha.clone()) else {
+            return;
+        };
+        let review = NewReview {
+            commit_id,
+            event,
+            body,
+            comments: self.review_drafts(number).to_vec(),
+        };
+        let task = cx.background_spawn(async move {
+            credentials
+                .client()?
+                .submit_review(&remote.slug, number, &review)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.review_drafts.remove(&number);
+                        this.pull_details.remove(&number);
+                        this.load_pull_detail(number, cx);
+                        cx.emit(GitHubEvent::Notice(
+                            format!("Submitted review on #{number}").into(),
+                        ));
+                    }
+                    Err(error) => cx.emit(GitHubEvent::Failed {
+                        title: format!("Couldn't submit review on #{number}").into(),
+                        message: error.to_string().into(),
+                    }),
+                }
+                cx.notify();
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
     pub fn issues(&self) -> &[Issue] {
         &self.issues
     }
@@ -1138,12 +1302,22 @@ impl GitHubRepository {
         else {
             return;
         };
-        self.pull_details.entry(number).or_default().loading = true;
+        let head_sha = self.pull(number).map(|pull| pull.head.sha.clone());
+        let detail = self.pull_details.entry(number).or_default();
+        detail.loading = true;
+        let cached_head = detail.files.as_ref().map(|files| files.head_sha.clone());
+        let fetch_files = head_sha.filter(|head| Some(head) != cached_head.as_ref());
         let task = cx.background_spawn(async move {
             let client = credentials.client()?;
             let status = client.pull_request_status(&remote.slug, number)?;
             let reviews = client.reviews(&remote.slug, number)?;
-            Ok::<_, GitHubError>((status, ryft_github::review_summary(&reviews)))
+            // The merge state and reviews still show when the files fail.
+            let files = fetch_files.map(|head| {
+                client
+                    .pull_request_files(&remote.slug, number)
+                    .map(|files| PullFiles::new(head, files))
+            });
+            Ok::<_, GitHubError>((status, ryft_github::review_summary(&reviews), files))
         });
         self.pull_detail_task = cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -1151,9 +1325,16 @@ impl GitHubRepository {
                 let detail = this.pull_details.entry(number).or_default();
                 detail.loading = false;
                 match result {
-                    Ok((status, reviews)) => {
+                    Ok((status, reviews, files)) => {
                         detail.status = Some(status);
                         detail.reviews = reviews;
+                        match files {
+                            Some(Ok(files)) => detail.files = Some(Arc::new(files)),
+                            Some(Err(error)) => {
+                                tracing::warn!("files of pull request #{number}: {error}")
+                            }
+                            None => {}
+                        }
                     }
                     Err(error) => tracing::warn!("pull request #{number}: {error}"),
                 }
@@ -1184,6 +1365,7 @@ impl GitHubRepository {
                     Ok(()) => {
                         this.pulls.retain(|pull| pull.number != number);
                         this.pull_details.remove(&number);
+                        this.review_drafts.remove(&number);
                         this.changed(cx);
                         let verb = if merge.is_some() { "Merged" } else { "Closed" };
                         cx.emit(GitHubEvent::Notice(

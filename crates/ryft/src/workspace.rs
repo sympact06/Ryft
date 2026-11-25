@@ -970,7 +970,7 @@ impl Workspace {
         let sidebar = cx.new(|cx| Sidebar::new(repository.clone(), github.clone(), window, cx));
         let graph = cx.new(|cx| GraphView::new(repository.clone(), github.clone(), window, cx));
         let detail = cx.new(|cx| DetailPanel::new(repository.clone(), github.clone(), window, cx));
-        let diff = cx.new(|cx| DiffView::new(repository.clone(), cx));
+        let diff = cx.new(|cx| DiffView::new(repository.clone(), github.clone(), cx));
         let conflict = cx.new(|cx| ConflictView::new(repository.clone(), window, cx));
         let workspace = cx.entity().downgrade();
         let branch_picker =

@@ -46,6 +46,8 @@ const JOBS_JSON: &str = r#"{"total_count":1,"jobs":[{"id":202,"name":"test","sta
 
 const LOG_TEXT: &str = "2026-11-14T10:00:11.0000000Z ##[group]Run cargo test\n2026-11-14T10:03:59.0000000Z test result: FAILED\n2026-11-14T10:03:59.1000000Z ##[endgroup]\n2026-11-14T10:04:00.0000000Z ##[error]Process completed with exit code 101.\n";
 
+const PULL_FILES_JSON: &str = r#"[{"filename":"a.txt","status":"modified","additions":1,"deletions":1,"patch":"@@ -1,2 +1,2 @@\n one\n-two\n+TWO"}]"#;
+
 /// Answers the GitHub API calls of a repository whose remote is acme/widgets.
 fn repository_api(request: &Recorded, head: &str) -> Reply {
     match (request.method.as_str(), request.path.as_str()) {
@@ -77,6 +79,10 @@ fn repository_api(request: &Recorded, head: &str) -> Reply {
             reply(200, r#"[{"user":{"login":"reviewer"},"state":"APPROVED"}]"#)
         }
         ("PUT", "/repos/acme/widgets/pulls/7/merge") => reply(200, r#"{"merged":true}"#),
+        ("GET", path) if path.starts_with("/repos/acme/widgets/pulls/7/files") => {
+            reply(200, PULL_FILES_JSON)
+        }
+        ("POST", "/repos/acme/widgets/pulls/7/reviews") => reply(200, r#"{"id":1}"#),
         ("GET", path) if path.starts_with("/repos/acme/widgets/issues?") => reply(
             200,
             r#"[{"number":12,"title":"Crash on start","html_url":"https://github.com/acme/widgets/issues/12","user":{"login":"octo"},"labels":[{"name":"bug","color":"d73a4a"}],"body":"It crashes.","created_at":"2026-11-14T08:00:00Z","comments":1}]"#,
@@ -302,6 +308,98 @@ async fn actions_runs_logs_and_pull_requests_come_from_github(cx: &mut TestAppCo
     click_when_present(handle, keyed_id("branch-item", "issue:12"), cx).await;
     cx.wait_for(handle, TIMEOUT, |window, _| {
         window.try_find("issue-create-branch").is_some()
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn pull_request_files_open_diffs_and_reviews_carry_line_comments(cx: &mut TestAppContext) {
+    use ryft_github::{NewReviewComment, ReviewSide};
+
+    use crate::repository::{FileSource, OpenFile};
+
+    cx.executor().allow_parking();
+    let config_dir = tempfile::tempdir().unwrap();
+    cx.update(|cx| init_test_app(config_dir.path(), cx));
+    let repo = TestRepo::new().unwrap();
+    repo.write("a.txt", "one\n").unwrap();
+    let head = repo.commit_all("Add widgets").unwrap().to_string();
+    repo.git(&["remote", "add", "origin", REMOTE_URL]).unwrap();
+    let route_head = head.clone();
+    let server = Arc::new(
+        MockServer::start(move |request, _| repository_api(request, &route_head)).unwrap(),
+    );
+    cx.update(|cx| sign_in_as_octo(&server, cx));
+
+    let (handle, workspace) = open_workspace(&repo, cx);
+    click_when_present(handle, keyed_id("branch-item", "pr:7"), cx).await;
+    let github = github_entity(&workspace, cx);
+    cx.wait_for(handle, TIMEOUT, |_, cx| {
+        github
+            .read(cx)
+            .pull_detail(7)
+            .is_some_and(|detail| detail.files.is_some())
+    })
+    .await;
+    click_when_present(handle, keyed_id("commit-file", "a.txt"), cx).await;
+    let repository = cx.update(|cx| workspace.read(cx).repository().cloned().unwrap());
+    cx.wait_for(handle, TIMEOUT, |window, cx| {
+        repository.read(cx).open_file()
+            == Some(&OpenFile {
+                source: FileSource::PullRequest(7),
+                path: "a.txt".into(),
+                force: false,
+            })
+            && !window.find_all(("line", 0usize)).is_empty()
+    })
+    .await;
+
+    let comment = NewReviewComment {
+        path: "a.txt".into(),
+        body: "Why uppercase?".into(),
+        line: 2,
+        side: ReviewSide::Right,
+        start_line: None,
+        start_side: None,
+    };
+    cx.update(|cx| github.update(cx, |github, cx| github.add_review_comment(7, comment, cx)));
+    cx.wait_for(handle, TIMEOUT, |window, _| {
+        window
+            .try_find(keyed_id("review-draft-remove", "0"))
+            .is_some()
+    })
+    .await;
+
+    // octo wrote the pull request, so Comment is the only verdict offered.
+    click_when_present(handle, "pull-request-review".into(), cx).await;
+    click_when_present(handle, "dialog-ok".into(), cx).await;
+    let review_server = server.clone();
+    cx.wait_for(handle, TIMEOUT, move |_, _| {
+        requested(
+            &review_server,
+            "POST",
+            "/repos/acme/widgets/pulls/7/reviews",
+        )
+        .is_some()
+    })
+    .await;
+    let review = requested(&server, "POST", "/repos/acme/widgets/pulls/7/reviews").unwrap();
+    let body: serde_json::Value = serde_json::from_str(&review.body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "commit_id": head,
+            "event": "COMMENT",
+            "comments": [{
+                "path": "a.txt",
+                "body": "Why uppercase?",
+                "line": 2,
+                "side": "RIGHT"
+            }]
+        })
+    );
+    cx.wait_for(handle, TIMEOUT, |_, cx| {
+        github.read(cx).review_drafts(7).is_empty()
     })
     .await;
 }

@@ -124,7 +124,7 @@ pub fn tool_source(source: FileSource) -> Option<ToolSource> {
         FileSource::Compare { base, target } => Some(ToolSource::Compare { base, target }),
         FileSource::Staged => Some(ToolSource::Staged),
         FileSource::Unstaged => Some(ToolSource::Unstaged),
-        FileSource::Conflict => None,
+        FileSource::Conflict | FileSource::PullRequest(_) => None,
     }
 }
 

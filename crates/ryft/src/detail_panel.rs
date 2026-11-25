@@ -1526,7 +1526,7 @@ pub fn split_path(path: &str) -> (String, String) {
     }
 }
 
-fn render_changed_file(file: &ChangedFile, selected: bool, cx: &App) -> ListItem {
+pub(crate) fn render_changed_file(file: &ChangedFile, selected: bool, cx: &App) -> ListItem {
     let (name, directory) = split_path(&file.path);
     ListItem::new(keyed_id("commit-file", file.path.clone()))
         .selected(selected)

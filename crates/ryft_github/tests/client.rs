@@ -1,9 +1,10 @@
 use std::sync::{Arc, Mutex};
 
 use ryft_github::{
-    DevicePoll, GitHubClient, GitHubError, MergeMethod, NewPullRequest, Release, ReleaseAsset,
-    RepoSlug, TokenGrant, download_to_file, latest_release, poll_device_code, refresh_access_token,
-    request_device_code, review_summary,
+    DevicePoll, GitHubClient, GitHubError, MergeMethod, NewPullRequest, NewReview,
+    NewReviewComment, Release, ReleaseAsset, RepoSlug, ReviewEvent, ReviewSide, TokenGrant,
+    download_to_file, latest_release, poll_device_code, refresh_access_token, request_device_code,
+    review_summary,
     test_support::{MockServer, Reply, reply},
 };
 
@@ -126,6 +127,91 @@ fn errors_are_classified() {
     let body: serde_json::Value = serde_json::from_str(&post.body).unwrap();
     assert_eq!(body["head"], "feature");
     assert_eq!(body["draft"], true);
+}
+
+#[test]
+fn pull_request_files_and_reviews() {
+    let server = MockServer::start(|request, _| match request.method.as_str() {
+        "GET" => reply(
+            200,
+            r#"[{"filename":"new.rs","status":"renamed","previous_filename":"old.rs","additions":1,"deletions":2,"patch":"@@ -1 +1 @@\n-a\n+b"}]"#,
+        ),
+        _ => reply(200, r#"{"id":1}"#),
+    })
+    .unwrap();
+    let client = GitHubClient::new(server.endpoints(), "token".into());
+    let files = client.pull_request_files(&slug(), 7).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].filename, "new.rs");
+    assert_eq!(files[0].status, "renamed");
+    assert_eq!(files[0].previous_filename.as_deref(), Some("old.rs"));
+    assert_eq!((files[0].additions, files[0].deletions), (1, 2));
+    assert_eq!(files[0].patch.as_deref(), Some("@@ -1 +1 @@\n-a\n+b"));
+
+    client
+        .submit_review(
+            &slug(),
+            7,
+            &NewReview {
+                commit_id: "abc".into(),
+                event: ReviewEvent::RequestChanges,
+                body: "x".into(),
+                comments: vec![NewReviewComment {
+                    path: "a".into(),
+                    body: "c".into(),
+                    line: 3,
+                    side: ReviewSide::Right,
+                    start_line: Some(1),
+                    start_side: Some(ReviewSide::Right),
+                }],
+            },
+        )
+        .unwrap();
+    client
+        .submit_review(
+            &slug(),
+            7,
+            &NewReview {
+                commit_id: "abc".into(),
+                event: ReviewEvent::Approve,
+                body: String::new(),
+                comments: Vec::new(),
+            },
+        )
+        .unwrap();
+    let requests = server.requests();
+    assert!(
+        requests[0]
+            .path
+            .starts_with("/repos/octo/app/pulls/7/files")
+    );
+    let posts: Vec<serde_json::Value> = requests
+        .iter()
+        .filter(|request| request.method == "POST")
+        .map(|request| {
+            assert_eq!(request.path, "/repos/octo/app/pulls/7/reviews");
+            serde_json::from_str(&request.body).unwrap()
+        })
+        .collect();
+    assert_eq!(
+        posts,
+        [
+            serde_json::json!({
+                "commit_id": "abc",
+                "event": "REQUEST_CHANGES",
+                "body": "x",
+                "comments": [{
+                    "path": "a",
+                    "body": "c",
+                    "line": 3,
+                    "side": "RIGHT",
+                    "start_line": 1,
+                    "start_side": "RIGHT"
+                }]
+            }),
+            serde_json::json!({ "commit_id": "abc", "event": "APPROVE" }),
+        ]
+    );
 }
 
 #[test]

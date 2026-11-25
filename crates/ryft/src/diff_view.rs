@@ -4,8 +4,8 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonGroup, ButtonVariants as _},
     diff::{
-        Diff, DiffFile, DiffGutterMarker, DiffInlineUnit, DiffLinePosition, DiffLineRange,
-        DiffMode, DiffSide, DiffState,
+        Diff, DiffAnnotation, DiffFile, DiffGutterMarker, DiffInlineUnit, DiffLinePosition,
+        DiffLineRange, DiffMode, DiffSide, DiffState,
     },
     h_flex,
     spinner::Spinner,
@@ -23,9 +23,12 @@ use ryft_git::{
     commit_file_patch, compare_file_patch, parse_patch, partial_patch, staged_file_patch,
     unstaged_file_patch,
 };
+use ryft_github::ReviewSide;
 
 use crate::{
-    ResultExt as _, keyed_id,
+    ResultExt as _,
+    github::{GitHubRepository, PullPatch},
+    keyed_id,
     repository::{FileSource, OpenFile, Repository, RepositoryEvent},
     workspace::AppServices,
 };
@@ -192,6 +195,7 @@ fn hunk_markers(
 
 pub struct DiffView {
     repository: Entity<Repository>,
+    github: Entity<GitHubRepository>,
     state: Entity<DiffState>,
     focus_handle: FocusHandle,
     loaded_for: Option<OpenFile>,
@@ -199,6 +203,8 @@ pub struct DiffView {
     /// Whether the loaded patch hides whitespace changes. Such a patch
     /// doesn't match the index, so lines can't be staged from it.
     loaded_ignore_whitespace: bool,
+    /// The pull request files a pull request diff was loaded from.
+    loaded_pull_files: usize,
     content: Content,
     generation: u64,
     /// The loaded patch, for staging hunks and lines.
@@ -216,7 +222,11 @@ fn diff_mode(layout: DiffLayout) -> DiffMode {
 }
 
 impl DiffView {
-    pub fn new(repository: Entity<Repository>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        repository: Entity<Repository>,
+        github: Entity<GitHubRepository>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (layout, highlight) = cx.try_global::<AppServices>().map_or(
             (DiffLayout::Split, DiffInlineHighlight::Words),
             |services| {
@@ -233,6 +243,7 @@ impl DiffView {
         });
         let subscriptions = vec![
             cx.observe(&repository, |this, _, cx| this.sync(cx)),
+            cx.observe(&github, |this, _, cx| this.sync(cx)),
             cx.observe(&state, |_, _, cx| cx.notify()),
             cx.observe_global::<AppServices>(|this, cx| {
                 let unit = inline_unit(AppServices::global(cx).settings.diff_inline_highlight);
@@ -245,11 +256,13 @@ impl DiffView {
         ];
         let mut view = Self {
             repository,
+            github,
             state,
             focus_handle: cx.focus_handle().tab_stop(true),
             loaded_for: None,
             loaded_status: 0,
             loaded_ignore_whitespace: false,
+            loaded_pull_files: 0,
             content: Content::Empty,
             generation: 0,
             patch: None,
@@ -269,6 +282,18 @@ impl DiffView {
         &self.state
     }
 
+    /// The pull request files `source` loads from, as a pointer to compare.
+    fn pull_files_key(&self, source: Option<FileSource>, cx: &App) -> usize {
+        let Some(FileSource::PullRequest(number)) = source else {
+            return 0;
+        };
+        self.github
+            .read(cx)
+            .pull_detail(number)
+            .and_then(|detail| detail.files.as_ref())
+            .map_or(0, |files| Arc::as_ptr(files) as usize)
+    }
+
     /// Conflicted files belong to the conflict editor, so they count as no file.
     fn sync(&mut self, cx: &mut Context<Self>) {
         let ignore_whitespace = cx
@@ -284,14 +309,17 @@ impl DiffView {
             open.as_ref().map(|open| open.source),
             Some(FileSource::Staged | FileSource::Unstaged)
         );
+        let pull_files = self.pull_files_key(open.as_ref().map(|open| open.source), cx);
         let whitespace_changed = ignore_whitespace != self.loaded_ignore_whitespace;
         let stale = open != self.loaded_for
             || (working_tree_source && status != self.loaded_status)
+            || pull_files != self.loaded_pull_files
             || whitespace_changed;
         if !stale {
             return;
         }
         self.loaded_status = status;
+        self.loaded_pull_files = pull_files;
         self.loaded_ignore_whitespace = ignore_whitespace;
         if whitespace_changed {
             // The old patch stays on screen while the new one loads, but it
@@ -320,6 +348,24 @@ impl DiffView {
             self.content = Content::Loading;
             self.state.update(cx, |state, cx| state.set_files([], cx));
         }
+        if let FileSource::PullRequest(number) = open.source {
+            // GitHub's patch is already in memory.
+            self.load_task = Task::ready(());
+            match self.github.read(cx).pull_file_patch(number, &open.path) {
+                PullPatch::Loading => {
+                    self.content = Content::Loading;
+                    self.state.update(cx, |state, cx| state.set_files([], cx));
+                }
+                PullPatch::Missing => {
+                    self.content = Content::Error(
+                        "GitHub shows no diff for this file (binary or too large).".into(),
+                    )
+                }
+                PullPatch::Text(text) => self.install(Loaded::Patch(FilePatch::Text(text)), cx),
+            }
+            cx.notify();
+            return;
+        }
         let workdir = self.repository.read(cx).workdir().to_path_buf();
         let options = PatchOptions {
             force: open.force,
@@ -338,7 +384,7 @@ impl DiffView {
                     compare_file_patch(&workdir, base, target, path, options)?
                 }
                 FileSource::Staged => staged_file_patch(&workdir, path, options)?,
-                FileSource::Unstaged | FileSource::Conflict => {
+                FileSource::Unstaged | FileSource::Conflict | FileSource::PullRequest(_) => {
                     unstaged_file_patch(&workdir, path, options)?
                 }
             };
@@ -439,6 +485,13 @@ impl DiffView {
             FileSource::Staged => entries(&repository.status().staged),
             FileSource::Unstaged => entries(&repository.status().unstaged),
             FileSource::Conflict => entries(&repository.status().conflicted),
+            FileSource::PullRequest(number) => self
+                .github
+                .read(cx)
+                .pull_detail(number)
+                .and_then(|detail| detail.files.as_ref())
+                .map(|files| files.changed.iter().map(|file| file.path.clone()).collect())
+                .unwrap_or_default(),
         }
     }
 
@@ -578,6 +631,97 @@ impl DiffView {
         );
     }
 
+    /// Shows the drafted review comments of pull request `number` under
+    /// their lines and lets the user add more.
+    fn with_review_comments(&self, diff: Diff, number: u64, cx: &App) -> Diff {
+        let path = self.diff_path.clone();
+        let drafts: Vec<(ElementId, usize, SharedString, DiffLinePosition)> = self
+            .github
+            .read(cx)
+            .review_drafts(number)
+            .iter()
+            .enumerate()
+            .filter(|(_, draft)| draft.path == path.as_ref())
+            .map(|(index, draft)| {
+                let side = match draft.side {
+                    ReviewSide::Left => DiffSide::Original,
+                    ReviewSide::Right => DiffSide::Modified,
+                };
+                (
+                    keyed_id("review-draft", index.to_string()),
+                    index,
+                    SharedString::from(draft.body.clone()),
+                    DiffLinePosition::new(path.clone(), side, draft.line as usize),
+                )
+            })
+            .collect();
+        let annotations: Vec<DiffAnnotation> = drafts
+            .iter()
+            .map(|(id, _, _, position)| DiffAnnotation::line(id.clone(), position.clone()))
+            .collect();
+        let drafts = Rc::new(drafts);
+        let github = self.github.clone();
+        let add_github = self.github.clone();
+        diff.annotations(annotations)
+            .render_annotation(move |annotation, _, cx| {
+                let Some((_, index, body, _)) = drafts
+                    .iter()
+                    .find(|(id, _, _, _)| id == annotation.id())
+                    .cloned()
+                else {
+                    return div().into_any_element();
+                };
+                let github = github.clone();
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .gap_2()
+                    .p_2()
+                    .rounded(cx.theme().radius)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().muted)
+                    .text_sm()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Pending comment"),
+                            )
+                            .children(
+                                body.lines()
+                                    .map(|line| div().child(SharedString::from(line.to_string())))
+                                    .collect::<Vec<_>>(),
+                            ),
+                    )
+                    .child(
+                        Button::new(keyed_id("review-draft-remove", index.to_string()))
+                            .ghost()
+                            .xsmall()
+                            .label("Remove")
+                            .on_click(move |_, _, cx| {
+                                github.update(cx, |github, cx| {
+                                    github.remove_review_comment(number, index, cx)
+                                })
+                            }),
+                    )
+                    .into_any_element()
+            })
+            .on_add_annotation(move |range, window, cx| {
+                crate::github_view::open_review_comment_dialog(
+                    add_github.clone(),
+                    number,
+                    range.clone(),
+                    window,
+                    cx,
+                )
+            })
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let repository = self.repository.read(cx);
         let open = repository.open_file().cloned();
@@ -603,6 +747,7 @@ impl DiffView {
             }
         };
         let showing_image = matches!(self.content, Content::Image { .. });
+        let pull_request = matches!(source, Some(FileSource::PullRequest(_)));
         h_flex()
             .flex_none()
             .h_10()
@@ -628,7 +773,7 @@ impl DiffView {
                     .font_family(cx.theme().mono_font_family.clone())
                     .child(path.clone()),
             )
-            .map(|this| {
+            .when(!pull_request, |this| {
                 let history_path = path.clone();
                 let blame_path = path.clone();
                 this.child(
@@ -733,7 +878,7 @@ impl DiffView {
                         this.set_layout(layout, cx);
                     })),
             )
-            .when(!showing_image, |this| {
+            .when(!showing_image && !pull_request, |this| {
                 this.child(
                     Button::new("diff-ignore-whitespace")
                         .small()
@@ -989,6 +1134,12 @@ impl DiffView {
                                         }
                                     })
                             })
+                    }
+                    _ => diff,
+                };
+                let diff = match source {
+                    Some(FileSource::PullRequest(number)) => {
+                        self.with_review_comments(diff, number, cx)
                     }
                     _ => diff,
                 };

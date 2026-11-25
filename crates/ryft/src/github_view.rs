@@ -4,6 +4,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
+    diff::{DiffLineRange, DiffSide},
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
     notification::Notification,
@@ -21,17 +22,19 @@ use gpui_kit::{
 };
 use ryft_git::{Oid, Operation, SwitchTarget};
 use ryft_github::{
-    CheckState, CommitChecks, Job, Label, MergeMethod, NewPullRequest, PullRequest, WorkflowRun,
+    CheckState, CommitChecks, Job, Label, MergeMethod, NewPullRequest, NewReviewComment,
+    PullRequest, ReviewEvent, ReviewSide, WorkflowRun,
 };
 
 use crate::{
+    detail_panel,
     dialogs::{dialog_buttons, focus_once},
     github::{
         self, Credentials, GitHubRepository, PullDetail, RunControl, check_icon, duration_between,
         relative_time, run_label,
     },
     keyed_id,
-    repository::{Repository, Selection, short_sha},
+    repository::{FileSource, OpenFile, Repository, Selection, short_sha},
     workspace::AppServices,
 };
 
@@ -193,6 +196,25 @@ pub fn render_pull_request(
                             )
                         })
                 })
+                .when_some(Credentials::active(cx), |this, credentials| {
+                    let github = github.clone();
+                    let own = credentials.login() == pull.user.login;
+                    let drafts = state.review_drafts(number).len();
+                    let label = if drafts == 0 {
+                        "Review…".to_string()
+                    } else {
+                        format!("Review ({drafts})…")
+                    };
+                    this.child(
+                        Button::new("pull-request-review")
+                            .outline()
+                            .small()
+                            .label(label)
+                            .on_click(move |_, window, cx| {
+                                open_review_pull_request(github.clone(), number, own, window, cx)
+                            }),
+                    )
+                })
                 .child({
                     let github = github.clone();
                     Button::new("pull-request-close")
@@ -220,6 +242,7 @@ pub fn render_pull_request(
                 .child(open_button("pull-request-open", &pull.html_url)),
         )
         .child(render_pull_status(state.pull_detail(number), cx))
+        .child(render_pull_files(github, repository, number, cx))
         .when_some(checks, |this, checks| {
             this.child(section_title("CHECKS", cx))
                 .child(
@@ -357,6 +380,205 @@ fn open_merge_pull_request(
                 let method = methods.get(index).copied().unwrap_or(MergeMethod::Merge);
                 github.update(cx, |github, cx| {
                     github.finish_pull(number, Some(method), cx)
+                });
+                true
+            })
+    });
+}
+
+/// The files a pull request changes; clicking one shows GitHub's diff of it.
+fn render_pull_files(
+    github: &Entity<GitHubRepository>,
+    repository: &Entity<Repository>,
+    number: u64,
+    cx: &App,
+) -> AnyElement {
+    let detail = github.read(cx).pull_detail(number);
+    let files = detail.and_then(|detail| detail.files.clone());
+    let loading = detail.is_none_or(|detail| detail.loading);
+    let open_path = repository
+        .read(cx)
+        .open_file()
+        .filter(|open| open.source == FileSource::PullRequest(number))
+        .map(|open| open.path.clone());
+    let body = match files {
+        Some(files) => v_flex()
+            .children(files.changed.iter().map(|file| {
+                let selected = open_path.as_deref() == Some(file.path.as_str());
+                let path = file.path.clone();
+                let repository = repository.clone();
+                detail_panel::render_changed_file(file, selected, cx).on_click(move |_, _, cx| {
+                    let path = path.clone();
+                    repository.update(cx, |repository, cx| {
+                        repository.set_open_file(
+                            Some(OpenFile {
+                                source: FileSource::PullRequest(number),
+                                path,
+                                force: false,
+                            }),
+                            cx,
+                        )
+                    })
+                })
+            }))
+            .into_any_element(),
+        None => div()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(if loading {
+                "Loading files…"
+            } else {
+                "Couldn't load the changed files."
+            })
+            .into_any_element(),
+    };
+    v_flex()
+        .gap_1()
+        .child(section_title("CHANGED FILES", cx))
+        .child(body)
+        .into_any_element()
+}
+
+/// Asks for the verdict and summary of a review of pull request `number`,
+/// which includes the drafted line comments.
+fn open_review_pull_request(
+    github: Entity<GitHubRepository>,
+    number: u64,
+    own: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    // GitHub doesn't let authors approve or request changes on their own pull request.
+    let events = if own {
+        vec![ReviewEvent::Comment]
+    } else {
+        vec![
+            ReviewEvent::Comment,
+            ReviewEvent::Approve,
+            ReviewEvent::RequestChanges,
+        ]
+    };
+    let labels: Vec<SharedString> = events.iter().map(|event| event.label().into()).collect();
+    let select = cx.new(|cx| SelectState::new(labels, Some(IndexPath::default()), window, cx));
+    let body = cx.new(|cx| {
+        TextareaState::new(window, cx)
+            .auto_grow(4, 12)
+            .placeholder("Leave a comment")
+    });
+    let drafts = github.read(cx).review_drafts(number).len();
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let ok_select = select.clone();
+        let ok_body = body.clone();
+        let github = github.clone();
+        let events = events.clone();
+        dialog
+            .title(format!("Review pull request #{number}"))
+            .w(px(520.))
+            .child(
+                v_flex()
+                    .gap_3()
+                    .child(Select::new(&select).id("pull-request-review-event"))
+                    .child(Textarea::new(&body))
+                    .when(drafts > 0, |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(if drafts == 1 {
+                                    "1 line comment will be included".to_string()
+                                } else {
+                                    format!("{drafts} line comments will be included")
+                                }),
+                        )
+                    }),
+            )
+            .footer(dialog_buttons("Submit Review"))
+            .on_ok(move |_, _, cx| {
+                let index = ok_select
+                    .read(cx)
+                    .selected_index(cx)
+                    .map_or(0, |index| index.row);
+                let event = events.get(index).copied().unwrap_or(ReviewEvent::Comment);
+                let text = ok_body.read(cx).value().trim().to_string();
+                let has_drafts = !github.read(cx).review_drafts(number).is_empty();
+                let needs_text = match event {
+                    ReviewEvent::RequestChanges => true,
+                    ReviewEvent::Comment => !has_drafts,
+                    ReviewEvent::Approve => false,
+                };
+                if needs_text && text.is_empty() {
+                    return false;
+                }
+                github.update(cx, |github, cx| {
+                    github.submit_review(number, event, text, cx)
+                });
+                true
+            })
+    });
+}
+
+/// Asks for a comment on the lines of `range` in pull request `number`, kept
+/// as a draft until the review is submitted.
+pub fn open_review_comment_dialog(
+    github: Entity<GitHubRepository>,
+    number: u64,
+    range: DiffLineRange,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let review_side = |side: DiffSide| match side {
+        DiffSide::Original => ReviewSide::Left,
+        DiffSide::Modified => ReviewSide::Right,
+    };
+    let side = review_side(range.end_side());
+    let (start, end) = (
+        range.start().min(range.end()),
+        range.start().max(range.end()),
+    );
+    let multi_line = range.side() == range.end_side() && range.start() != range.end();
+    let (start_line, line) = if multi_line {
+        (Some(start as u32), end as u32)
+    } else {
+        (None, range.end() as u32)
+    };
+    let title = match start_line {
+        Some(start) => format!("Comment on lines {start}–{line}"),
+        None => format!("Comment on line {line}"),
+    };
+    let path = range.path().to_string();
+    let body = cx.new(|cx| {
+        TextareaState::new(window, cx)
+            .auto_grow(3, 10)
+            .placeholder("Comment")
+    });
+    let focused = Rc::new(std::cell::Cell::new(false));
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if !focused.replace(true) {
+            body.update(cx, |body, cx| body.focus(window, cx));
+        }
+        let ok_body = body.clone();
+        let github = github.clone();
+        let path = path.clone();
+        dialog
+            .title(title.clone())
+            .w(px(520.))
+            .child(Textarea::new(&body))
+            .footer(dialog_buttons("Add Comment"))
+            .on_ok(move |_, _, cx| {
+                let text = ok_body.read(cx).value().trim().to_string();
+                if text.is_empty() {
+                    return false;
+                }
+                let comment = NewReviewComment {
+                    path: path.clone(),
+                    body: text,
+                    line,
+                    side,
+                    start_line,
+                    start_side: start_line.map(|_| side),
+                };
+                github.update(cx, |github, cx| {
+                    github.add_review_comment(number, comment, cx)
                 });
                 true
             })

@@ -157,6 +157,72 @@ pub struct NewPullRequest {
     pub draft: bool,
 }
 
+/// One file of a pull request's diff.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct PullRequestFile {
+    pub filename: String,
+    /// `added`, `removed`, `modified`, `renamed`, `copied`, `changed` or `unchanged`.
+    pub status: String,
+    #[serde(default)]
+    pub previous_filename: Option<String>,
+    #[serde(default)]
+    pub additions: usize,
+    #[serde(default)]
+    pub deletions: usize,
+    /// The unified diff hunks; GitHub leaves it out for binary and very large files.
+    #[serde(default)]
+    pub patch: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReviewEvent {
+    Comment,
+    Approve,
+    RequestChanges,
+}
+
+impl ReviewEvent {
+    pub fn label(self) -> &'static str {
+        match self {
+            ReviewEvent::Comment => "Comment",
+            ReviewEvent::Approve => "Approve",
+            ReviewEvent::RequestChanges => "Request Changes",
+        }
+    }
+}
+
+/// The side of a diff a review comment belongs to: `Left` is the old file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum ReviewSide {
+    Left,
+    Right,
+}
+
+/// A comment on one line, or on the lines from `start_line` to `line`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NewReviewComment {
+    pub path: String,
+    pub body: String,
+    pub line: u32,
+    pub side: ReviewSide,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_side: Option<ReviewSide>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NewReview {
+    pub commit_id: String,
+    pub event: ReviewEvent,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<NewReviewComment>,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Label {
     pub name: String,
@@ -1077,6 +1143,30 @@ impl GitHubClient {
             &format!("/repos/{slug}/pulls/{number}"),
             Some(serde_json::json!({ "state": "closed" })),
         )?;
+        Ok(())
+    }
+
+    /// The files a pull request changes, up to GitHub's limit of 3000.
+    pub fn pull_request_files(
+        &self,
+        slug: &RepoSlug,
+        number: u64,
+    ) -> Result<Vec<PullRequestFile>, GitHubError> {
+        self.get_pages(
+            &format!("/repos/{slug}/pulls/{number}/files?per_page=100"),
+            30,
+        )
+    }
+
+    pub fn submit_review(
+        &self,
+        slug: &RepoSlug,
+        number: u64,
+        review: &NewReview,
+    ) -> Result<(), GitHubError> {
+        let body =
+            serde_json::to_value(review).map_err(|error| GitHubError::Decode(error.to_string()))?;
+        self.post(&format!("/repos/{slug}/pulls/{number}/reviews"), Some(body))?;
         Ok(())
     }
 }

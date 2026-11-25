@@ -171,7 +171,12 @@ impl HistoryState {
 pub enum FileSource {
     Commit(Oid),
     Stash(Oid),
-    Compare { base: Oid, target: Oid },
+    Compare {
+        base: Oid,
+        target: Oid,
+    },
+    /// A file of a pull request, as GitHub shows its diff.
+    PullRequest(u64),
     Staged,
     Unstaged,
     Conflict,
