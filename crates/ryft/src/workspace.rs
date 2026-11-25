@@ -2050,6 +2050,33 @@ impl Workspace {
         focus.focus(window, cx);
     }
 
+    fn drop_branch(
+        &mut self,
+        action: &crate::DropBranch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if action.source == action.target {
+            return;
+        }
+        let Some(repository) = self.repository().cloned() else {
+            return;
+        };
+        let head = repository
+            .read(cx)
+            .snapshot()
+            .and_then(|snapshot| snapshot.head_branch().map(SharedString::from));
+        dialogs::open_branch_drop(
+            repository,
+            action.source.clone(),
+            action.source_remote,
+            action.target.clone(),
+            head,
+            window,
+            cx,
+        );
+    }
+
     fn commit_label(&self, oid: Oid, cx: &App) -> String {
         let summary = self
             .repository()
@@ -3448,6 +3475,9 @@ impl Render for Workspace {
                     this.compare_with_head(&action.oid, window, cx)
                 }),
             )
+            .on_action(cx.listener(|this, action: &crate::DropBranch, window, cx| {
+                this.drop_branch(action, window, cx)
+            }))
             .on_action(
                 cx.listener(|this, action: &crate::RebaseOntoBranch, window, cx| {
                     this.rebase_onto(action.name.to_string(), window, cx)

@@ -809,6 +809,101 @@ pub fn confirm_operation(
     );
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BranchDropChoice {
+    Merge,
+    Rebase,
+}
+
+/// Asks whether to merge `source` into `target` or rebase `source` onto it,
+/// after `source` was dropped on the local branch `target`. The branch that
+/// changes is checked out first when it isn't the current branch `head`.
+pub fn open_branch_drop(
+    repository: Entity<Repository>,
+    source: SharedString,
+    source_remote: bool,
+    target: SharedString,
+    head: Option<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let mut choices = vec![(
+        BranchDropChoice::Merge,
+        SharedString::from(format!("Merge {source} into {target}")),
+    )];
+    if !source_remote {
+        choices.push((
+            BranchDropChoice::Rebase,
+            format!("Rebase {source} onto {target}").into(),
+        ));
+    }
+    let labels: Vec<SharedString> = choices.iter().map(|(_, label)| label.clone()).collect();
+    let select = cx.new(|cx| SelectState::new(labels, Some(IndexPath::default()), window, cx));
+    let title: SharedString = format!("Drop {source} on {target}").into();
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let ok_select = select.clone();
+        let repository = repository.clone();
+        let choices = choices.clone();
+        let (source, target, head) = (source.clone(), target.clone(), head.clone());
+        dialog
+            .title(title.clone())
+            .w(px(460.))
+            .child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("The branch that changes is checked out first."),
+                    )
+                    .child(Select::new(&select).id("branch-drop-choice")),
+            )
+            .footer(dialog_buttons("Continue"))
+            .on_ok(move |_, _, cx| {
+                let index = ok_select
+                    .read(cx)
+                    .selected_index(cx)
+                    .map_or(0, |index| index.row);
+                let choice = choices
+                    .get(index)
+                    .map_or(BranchDropChoice::Merge, |(choice, _)| *choice);
+                // The switch and the merge or rebase run as two operations, so
+                // each can be undone, and a failed switch stops the chain.
+                let (checkout, operation) = match choice {
+                    BranchDropChoice::Merge => (
+                        target.clone(),
+                        Operation::Merge {
+                            reference: source.to_string(),
+                        },
+                    ),
+                    BranchDropChoice::Rebase => (
+                        source.clone(),
+                        Operation::Rebase {
+                            onto: target.to_string(),
+                        },
+                    ),
+                };
+                repository.update(cx, |repository, cx| {
+                    if head.as_ref() == Some(&checkout) {
+                        repository.run(operation, cx);
+                    } else {
+                        repository.run_then(
+                            Operation::Switch(SwitchTarget::Local(checkout.to_string())),
+                            cx,
+                            move |repository, ok, cx| {
+                                if ok {
+                                    repository.run(operation, cx);
+                                }
+                            },
+                        );
+                    }
+                });
+                true
+            })
+    });
+}
+
 pub fn confirm_delete_branch(
     repository: Entity<Repository>,
     name: String,

@@ -22,14 +22,15 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, ContentMask, Context, Entity,
     EventEmitter, FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
     ParentElement as _, PathBuilder, Pixels, Render, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
-    Window, canvas, div, fill, point, prelude::FluentBuilder as _, px, size, uniform_list,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
+    UniformListScrollHandle, Window, canvas, div, fill, point, prelude::FluentBuilder as _, px,
+    size, uniform_list,
 };
 use ryft_git::{RefKind, RefLabel, ResetMode, search_commits};
 use ryft_graph::{GraphRow, Half};
 
 use crate::{
-    CheckoutCommit, CherryPickCommit, CommitEdit, CopyText, CreateTagAt, EditCommit,
+    CheckoutCommit, CherryPickCommit, CommitEdit, CopyText, CreateTagAt, DropBranch, EditCommit,
     InteractiveRebaseFrom, NewBranchAt, ResetTo, ResultExt as _, RevertCommit,
     github::GitHubRepository,
     github_view, keyed_id,
@@ -594,7 +595,12 @@ impl GraphView {
                                         .w(REFS_WIDTH)
                                         .min_w(REFS_MIN_WIDTH)
                                         .overflow_hidden()
-                                        .child(render_ref_pills(&labels, Some(node_color), cx)),
+                                        .child(render_ref_pills(
+                                            &labels,
+                                            Some(node_color),
+                                            true,
+                                            cx,
+                                        )),
                                 )
                                 .child(graph)
                                 .child(
@@ -835,9 +841,66 @@ pub fn graph_column_width(max_lane_count: u16) -> Pixels {
     LANE_WIDTH * f32::from(max_lane_count.clamp(1, MAX_PAINTED_LANES)) + px(8.)
 }
 
+/// A branch being dragged onto another branch, to merge or rebase it.
+#[derive(Clone)]
+pub struct DraggedBranch {
+    pub name: SharedString,
+    pub remote: bool,
+}
+
+impl Render for DraggedBranch {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        h_flex()
+            .h(px(18.))
+            .px_1p5()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.drag_border)
+            .bg(theme.background)
+            .text_xs()
+            .child(self.name.clone())
+    }
+}
+
+pub fn drag_preview(
+    dragged: &DraggedBranch,
+    _: gpui_kit::Point<Pixels>,
+    _: &mut Window,
+    cx: &mut App,
+) -> Entity<DraggedBranch> {
+    cx.new(|_| dragged.clone())
+}
+
+pub fn drop_target_style(
+    style: gpui_kit::StyleRefinement,
+    _: &DraggedBranch,
+    _: &mut Window,
+    cx: &mut App,
+) -> gpui_kit::StyleRefinement {
+    style.bg(cx.theme().drop_target)
+}
+
+/// Asks what to do with a branch dropped on the local branch `target`.
+pub fn drop_on_branch(target: SharedString) -> impl Fn(&DraggedBranch, &mut Window, &mut App) {
+    move |dragged, window, cx| {
+        window.dispatch_action(
+            Box::new(DropBranch {
+                source: dragged.name.clone(),
+                source_remote: dragged.remote,
+                target: target.clone(),
+            }),
+            cx,
+        )
+    }
+}
+
+/// With `draggable`, local branch pills can be dragged and dropped on each
+/// other and remote branch pills can be dragged.
 pub fn render_ref_pills(
     labels: &[RefLabel],
     tint: Option<Hsla>,
+    draggable: bool,
     cx: &App,
 ) -> impl IntoElement + use<> {
     let shown: Vec<RefLabel> = labels.iter().take(2).cloned().collect();
@@ -851,7 +914,34 @@ pub fn render_ref_pills(
     h_flex()
         .gap_1()
         .min_w_0()
-        .children(shown.into_iter().map(|label| ref_pill(&label, tint, cx)))
+        .children(shown.into_iter().map(|label| {
+            let pill = ref_pill(&label, tint, cx);
+            let draggable =
+                draggable && matches!(label.kind, RefKind::LocalBranch | RefKind::RemoteBranch);
+            if !draggable {
+                return pill.into_any_element();
+            }
+            let name: SharedString = label.name.clone().into();
+            let remote = label.kind == RefKind::RemoteBranch;
+            div()
+                .id(keyed_id("ref-pill", label.full_name.clone()))
+                .flex_shrink_0()
+                .rounded(cx.theme().radius)
+                .child(pill)
+                .on_drag(
+                    DraggedBranch {
+                        name: name.clone(),
+                        remote,
+                    },
+                    drag_preview,
+                )
+                .when(!remote, |this| {
+                    this.drag_over::<DraggedBranch>(drop_target_style)
+                        .on_drop(drop_on_branch(name))
+                })
+                .test_support()
+                .into_any_element()
+        }))
         .when(hidden > 0, |this| {
             this.child(
                 div()
@@ -1212,6 +1302,67 @@ mod tests {
                     force: false,
                 })
                 && !window.find_all(("line", 0usize)).is_empty()
+        })
+        .await;
+    }
+
+    #[gpui_kit::test]
+    async fn dropping_a_branch_on_the_current_branch_merges_it(cx: &mut gpui_kit::TestAppContext) {
+        use std::time::Duration;
+
+        use gpui_kit::{
+            AppContext as _,
+            test::{TestAppContextExt as _, TestWindowExt as _},
+        };
+        use ryft_git::test_support::TestRepo;
+
+        use crate::{
+            keyed_id,
+            workspace::tests::{init_test_app, open_workspace},
+        };
+
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_app(config_dir.path(), cx));
+        let repo = TestRepo::new().unwrap();
+        repo.write("a.txt", "one\n").unwrap();
+        repo.commit_all("Base").unwrap();
+        repo.git(&["checkout", "-q", "-b", "feature"]).unwrap();
+        repo.write("b.txt", "feature\n").unwrap();
+        let feature = repo.commit_all("Feature").unwrap();
+        repo.git(&["checkout", "-q", "main"]).unwrap();
+
+        let (handle, _workspace) = open_workspace(&repo, cx);
+        let timeout = Duration::from_secs(30);
+        cx.wait_for(handle, timeout, |window, _| {
+            window
+                .try_find(keyed_id("ref-pill", "refs/heads/feature"))
+                .is_some()
+                && window
+                    .try_find(keyed_id("ref-pill", "refs/heads/main"))
+                    .is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.drag_to(
+                keyed_id("ref-pill", "refs/heads/feature"),
+                keyed_id("ref-pill", "refs/heads/main"),
+                cx,
+            )
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find("dialog-ok").is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| window.click("dialog-ok", cx))
+            .unwrap();
+        let feature = feature.to_string();
+        cx.wait_for(handle, timeout, |_, _| {
+            repo.git(&["branch", "--contains", &feature])
+                .unwrap()
+                .lines()
+                .any(|line| line.trim_start_matches(['*', ' ']) == "main")
         })
         .await;
     }

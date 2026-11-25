@@ -329,6 +329,16 @@ pub struct EditCommit {
     pub edit: CommitEdit,
 }
 
+/// A branch dragged onto the local branch `target`; `source_remote` marks a
+/// remote-tracking branch such as `origin/main`.
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct DropBranch {
+    pub source: SharedString,
+    pub source_remote: bool,
+    pub target: SharedString,
+}
+
 pub trait ResultExt<T> {
     fn log_err(self) -> Option<T>;
 }

@@ -16,8 +16,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     Action, App, AppContext as _, ClickEvent, Context, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    Subscription, Window, div, prelude::FluentBuilder as _, px,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use ryft_git::{HeadState, Oid, RepoSnapshot, SubmoduleState};
 use ryft_github::CheckState;
@@ -30,6 +31,7 @@ use crate::{
     RebaseOntoBranch, RemoveWorktreePrompt, RenameBranchPrompt, ResultExt as _, RevealPath,
     SignInToGitHub, StashActionKind, StashAt, UpdateSubmodule,
     github::{GitHubRepository, RunControl, check_icon, run_label},
+    graph_view::{DraggedBranch, drag_preview, drop_on_branch, drop_target_style},
     keyed_id,
     repository::{Repository, Selection, short_sha},
 };
@@ -1312,7 +1314,33 @@ impl Render for Sidebar {
                             .then(|| leaves.get(&id).cloned())
                             .flatten();
                         let sidebar = sidebar.clone();
-                        render_tree_row(entry, &leaves, &counts, cx).when_some(leaf, |row, leaf| {
+                        let row = render_tree_row(entry, &leaves, &counts, cx);
+                        let row = match leaf.as_ref().map(|leaf| &leaf.kind) {
+                            Some(LeafKind::Local { .. }) => {
+                                let name = leaf
+                                    .as_ref()
+                                    .map(|leaf| leaf.name.clone())
+                                    .unwrap_or_default();
+                                row.on_drag(
+                                    DraggedBranch {
+                                        name: name.clone(),
+                                        remote: false,
+                                    },
+                                    drag_preview,
+                                )
+                                .drag_over::<DraggedBranch>(drop_target_style)
+                                .on_drop(drop_on_branch(name))
+                            }
+                            Some(LeafKind::Remote { remote, branch }) => row.on_drag(
+                                DraggedBranch {
+                                    name: format!("{remote}/{branch}").into(),
+                                    remote: true,
+                                },
+                                drag_preview,
+                            ),
+                            _ => row,
+                        };
+                        row.when_some(leaf, |row, leaf| {
                             row.on_click(move |event: &ClickEvent, window, cx| {
                                 if event.click_count() >= 2 {
                                     if let Some(action) = leaf_checkout_action(&leaf) {
