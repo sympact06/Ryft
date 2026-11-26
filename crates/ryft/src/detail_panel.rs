@@ -288,7 +288,7 @@ impl DetailPanel {
                 )
             })
             .when(!labels.is_empty(), |this| {
-                this.child(render_ref_pills(&labels, None, false, cx))
+                this.child(render_ref_pills(&labels, None, None, cx))
             })
             .child(
                 h_flex()

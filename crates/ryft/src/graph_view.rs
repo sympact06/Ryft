@@ -19,19 +19,20 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, ClickEvent, ContentMask, Context, Entity,
+    Action, AnyElement, App, AppContext as _, Bounds, ClickEvent, ContentMask, Context, Entity,
     EventEmitter, FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
     ParentElement as _, PathBuilder, Pixels, Render, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
     UniformListScrollHandle, Window, canvas, div, fill, point, prelude::FluentBuilder as _, px,
     size, uniform_list,
 };
-use ryft_git::{RefKind, RefLabel, ResetMode, search_commits};
+use ryft_git::{RefKind, RefLabel, RepoSnapshot, ResetMode, search_commits};
 use ryft_graph::{GraphRow, Half};
 
 use crate::{
-    CheckoutCommit, CherryPickCommit, CommitEdit, CopyText, CreateTagAt, DropBranch, EditCommit,
-    InteractiveRebaseFrom, NewBranchAt, ResetTo, ResultExt as _, RevertCommit,
+    CheckoutBranch, CheckoutCommit, CheckoutRemoteBranch, CherryPickCommit, CommitEdit, CopyText,
+    CreateTagAt, DropBranch, EditCommit, InteractiveRebaseFrom, NewBranchAt, ResetTo,
+    ResultExt as _, RevertCommit,
     github::GitHubRepository,
     github_view, keyed_id,
     repository::{Repository, RowContent, Selection, short_sha},
@@ -598,7 +599,7 @@ impl GraphView {
                                         .child(render_ref_pills(
                                             &labels,
                                             Some(node_color),
-                                            true,
+                                            snapshot.as_deref(),
                                             cx,
                                         )),
                                 )
@@ -895,12 +896,34 @@ pub fn drop_on_branch(target: SharedString) -> impl Fn(&DraggedBranch, &mut Wind
     }
 }
 
-/// With `draggable`, local branch pills can be dragged and dropped on each
-/// other and remote branch pills can be dragged.
+/// What a double click on a branch pill does: switch to the branch, or to a
+/// local branch tracking a remote one.
+fn branch_checkout(label: &RefLabel, snapshot: &RepoSnapshot) -> Option<Box<dyn Action>> {
+    match label.kind {
+        RefKind::LocalBranch if !label.is_head => Some(Box::new(CheckoutBranch {
+            name: label.name.clone().into(),
+        })),
+        RefKind::RemoteBranch => snapshot
+            .remote_branches
+            .iter()
+            .find(|branch| branch.full_name == label.full_name)
+            .map(|branch| {
+                Box::new(CheckoutRemoteBranch {
+                    remote: branch.remote.clone().into(),
+                    branch: branch.name.clone().into(),
+                }) as Box<dyn Action>
+            }),
+        _ => None,
+    }
+}
+
+/// Given the repository's snapshot, branch pills are interactive: a double
+/// click switches to the branch, local branch pills can be dragged and dropped
+/// on each other, and remote branch pills can be dragged.
 pub fn render_ref_pills(
     labels: &[RefLabel],
     tint: Option<Hsla>,
-    draggable: bool,
+    snapshot: Option<&RepoSnapshot>,
     cx: &App,
 ) -> impl IntoElement + use<> {
     let shown: Vec<RefLabel> = labels.iter().take(2).cloned().collect();
@@ -916,11 +939,12 @@ pub fn render_ref_pills(
         .min_w_0()
         .children(shown.into_iter().map(|label| {
             let pill = ref_pill(&label, tint, cx);
-            let draggable =
-                draggable && matches!(label.kind, RefKind::LocalBranch | RefKind::RemoteBranch);
-            if !draggable {
+            let Some(snapshot) = snapshot
+                .filter(|_| matches!(label.kind, RefKind::LocalBranch | RefKind::RemoteBranch))
+            else {
                 return pill.into_any_element();
-            }
+            };
+            let checkout = branch_checkout(&label, snapshot);
             let name: SharedString = label.name.clone().into();
             let remote = label.kind == RefKind::RemoteBranch;
             div()
@@ -938,6 +962,14 @@ pub fn render_ref_pills(
                 .when(!remote, |this| {
                     this.drag_over::<DraggedBranch>(drop_target_style)
                         .on_drop(drop_on_branch(name))
+                })
+                // A single click still reaches the row and selects the commit.
+                .when_some(checkout, |this, checkout| {
+                    this.on_click(move |event: &ClickEvent, window, cx| {
+                        if event.click_count() >= 2 {
+                            window.dispatch_action(checkout.boxed_clone(), cx);
+                        }
+                    })
                 })
                 .test_support()
                 .into_any_element()
@@ -1365,6 +1397,70 @@ mod tests {
                 .any(|line| line.trim_start_matches(['*', ' ']) == "main")
         })
         .await;
+    }
+
+    #[gpui_kit::test]
+    async fn double_clicking_a_branch_pill_switches_to_it(cx: &mut gpui_kit::TestAppContext) {
+        use std::time::Duration;
+
+        use gpui_kit::{
+            AppContext as _,
+            test::{TestAppContextExt as _, TestWindowExt as _},
+        };
+        use ryft_git::test_support::TestRepo;
+
+        use crate::{
+            keyed_id,
+            workspace::tests::{init_test_app, open_workspace},
+        };
+
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_app(config_dir.path(), cx));
+        let repo = TestRepo::new().unwrap();
+        repo.write("a.txt", "one\n").unwrap();
+        repo.commit_all("Base").unwrap();
+        let _remote = repo.bare_remote().unwrap();
+        repo.git(&["checkout", "-q", "-b", "topic"]).unwrap();
+        repo.write("c.txt", "topic\n").unwrap();
+        repo.commit_all("Topic").unwrap();
+        repo.git(&["push", "-q", "origin", "topic"]).unwrap();
+        repo.git(&["checkout", "-q", "main"]).unwrap();
+        repo.git(&["branch", "-q", "-D", "topic"]).unwrap();
+        repo.git(&["checkout", "-q", "-b", "feature"]).unwrap();
+        repo.write("b.txt", "feature\n").unwrap();
+        repo.commit_all("Feature").unwrap();
+        repo.git(&["checkout", "-q", "main"]).unwrap();
+        let current = || repo.git(&["branch", "--show-current"]).unwrap();
+
+        let (handle, _workspace) = open_workspace(&repo, cx);
+        let timeout = Duration::from_secs(30);
+        let local = keyed_id("ref-pill", "refs/heads/feature");
+        let remote = keyed_id("ref-pill", "refs/remotes/origin/topic");
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find(local.clone()).is_some() && window.try_find(remote.clone()).is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.double_click(local.clone(), cx)
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |_, _| current().trim() == "feature")
+            .await;
+
+        // A remote branch gets a local branch tracking it.
+        cx.update_window(handle, |_, window, cx| {
+            window.double_click(remote.clone(), cx)
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |_, _| current().trim() == "topic")
+            .await;
+        assert_eq!(
+            repo.git(&["rev-parse", "--abbrev-ref", "topic@{upstream}"])
+                .unwrap()
+                .trim(),
+            "origin/topic"
+        );
     }
 
     #[test]
