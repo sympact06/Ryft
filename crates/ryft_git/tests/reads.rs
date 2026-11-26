@@ -435,6 +435,28 @@ fn remote_branches_and_upstream_tracking() {
 }
 
 #[test]
+fn default_branch_follows_the_remote_head() {
+    let repo = TestRepo::new().unwrap();
+    repo.write("a.txt", "a\n").unwrap();
+    repo.commit_all("First").unwrap();
+    repo.git(&["branch", "develop"]).unwrap();
+    repo.git(&["branch", "master"]).unwrap();
+    let snapshot = load_snapshot(repo.workdir()).unwrap();
+    assert_eq!(snapshot.default_branch.as_deref(), Some("main"));
+
+    repo.git(&["branch", "-q", "-m", "main", "trunk"]).unwrap();
+    let snapshot = load_snapshot(repo.workdir()).unwrap();
+    assert_eq!(snapshot.default_branch.as_deref(), Some("master"));
+
+    let _remote = repo.bare_remote().unwrap();
+    repo.git(&["push", "-q", "origin", "develop"]).unwrap();
+    repo.git(&["remote", "set-head", "origin", "develop"])
+        .unwrap();
+    let snapshot = load_snapshot(repo.workdir()).unwrap();
+    assert_eq!(snapshot.default_branch.as_deref(), Some("develop"));
+}
+
+#[test]
 fn stash_list_is_newest_first() {
     let repo = TestRepo::new().unwrap();
     repo.write("a.txt", "a\n").unwrap();

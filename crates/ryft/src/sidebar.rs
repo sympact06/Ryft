@@ -52,6 +52,8 @@ const SIDEBAR_RUN_LIMIT: usize = 15;
 pub enum LeafKind {
     Local {
         is_head: bool,
+        /// The repository's main branch, pinned above the others.
+        is_default: bool,
         ahead: usize,
         behind: usize,
         has_upstream: bool,
@@ -59,6 +61,7 @@ pub enum LeafKind {
     Remote {
         remote: SharedString,
         branch: SharedString,
+        is_default: bool,
     },
     Tag,
     Stash {
@@ -105,6 +108,8 @@ pub struct Leaf {
 
 #[derive(Default)]
 struct FolderNode {
+    /// Shown above the folders under its full name, so it never hides in one.
+    pinned: Option<(String, SharedString)>,
     folders: BTreeMap<String, FolderNode>,
     leaves: Vec<(String, SharedString)>,
 }
@@ -121,6 +126,10 @@ impl FolderNode {
         }
     }
 
+    fn is_empty(&self) -> bool {
+        self.pinned.is_none() && self.folders.is_empty() && self.leaves.is_empty()
+    }
+
     fn into_items(
         self,
         prefix: &str,
@@ -128,6 +137,9 @@ impl FolderNode {
         force_expanded: bool,
     ) -> Vec<TreeItem> {
         let mut items = Vec::new();
+        if let Some((label, id)) = self.pinned {
+            items.push(TreeItem::new(id, label));
+        }
         for (name, node) in self.folders {
             let id: SharedString = format!("{prefix}/{name}").into();
             let expanded = force_expanded || !collapsed.contains(&id);
@@ -149,6 +161,15 @@ struct TreeModel {
     items: Vec<TreeItem>,
     leaves: HashMap<SharedString, Leaf>,
     counts: HashMap<SharedString, usize>,
+}
+
+/// A branch in a folder shows its last path segment; a pinned one shows its
+/// full name, since it sits above the folders.
+fn branch_label(name: &str, pinned: bool) -> SharedString {
+    if pinned {
+        return name.to_string().into();
+    }
+    name.rsplit('/').next().unwrap_or(name).to_string().into()
 }
 
 fn build_tree(
@@ -182,6 +203,11 @@ fn build_tree(
         );
     };
 
+    // GitHub knows the default branch for sure; the remote's HEAD is a copy
+    // of it from the last clone or fetch.
+    let default_branch = github
+        .default_branch()
+        .or(snapshot.default_branch.as_deref());
     let mut local = FolderNode::default();
     let mut local_count = 0;
     for branch in &snapshot.local_branches {
@@ -190,7 +216,12 @@ fn build_tree(
         }
         local_count += 1;
         let id = SharedString::from(branch.full_name.clone());
-        local.insert(&branch.name, id.clone());
+        let is_default = default_branch == Some(branch.name.as_str());
+        if is_default {
+            local.pinned = Some((branch.name.clone(), id.clone()));
+        } else {
+            local.insert(&branch.name, id.clone());
+        }
         let (ahead, behind, has_upstream) =
             branch.upstream.as_ref().map_or((0, 0, false), |upstream| {
                 (upstream.ahead, upstream.behind, true)
@@ -200,18 +231,13 @@ fn build_tree(
             Leaf {
                 kind: LeafKind::Local {
                     is_head: branch.is_head,
+                    is_default,
                     ahead,
                     behind,
                     has_upstream,
                 },
                 name: branch.name.clone().into(),
-                label: branch
-                    .name
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&branch.name)
-                    .to_string()
-                    .into(),
+                label: branch_label(&branch.name, is_default),
                 oid: branch.oid,
             },
         );
@@ -237,32 +263,30 @@ fn build_tree(
         }
         remote_count += 1;
         let id = SharedString::from(branch.full_name.clone());
-        remotes
-            .entry(branch.remote.clone())
-            .or_default()
-            .insert(&branch.name, id.clone());
+        let is_default = default_branch == Some(branch.name.as_str());
+        let node = remotes.entry(branch.remote.clone()).or_default();
+        if is_default {
+            node.pinned = Some((branch.name.clone(), id.clone()));
+        } else {
+            node.insert(&branch.name, id.clone());
+        }
         leaves.insert(
             id,
             Leaf {
                 kind: LeafKind::Remote {
                     remote: branch.remote.clone().into(),
                     branch: branch.name.clone().into(),
+                    is_default,
                 },
                 name: display.into(),
-                label: branch
-                    .name
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&branch.name)
-                    .to_string()
-                    .into(),
+                label: branch_label(&branch.name, is_default),
                 oid: branch.oid,
             },
         );
     }
     let remote_items = remotes
         .into_iter()
-        .filter(|(_, node)| !filtering || !node.folders.is_empty() || !node.leaves.is_empty())
+        .filter(|(_, node)| !filtering || !node.is_empty())
         .map(|(name, node)| {
             let id: SharedString = format!("remote:{name}").into();
             let expanded = filtering || !collapsed.contains(&id);
@@ -827,13 +851,34 @@ fn render_tree_row(
                 .child(div().min_w_0().truncate().child(item.label.clone())),
         );
     };
-    let (icon, is_head) = match &leaf.kind {
-        LeafKind::Local { is_head, .. } => (gpui_kit::assets::IconName::GitBranch, *is_head),
-        LeafKind::Remote { .. } => (gpui_kit::assets::IconName::Cloud, false),
-        LeafKind::Tag => (gpui_kit::assets::IconName::Tag, false),
-        LeafKind::Stash { .. } => (gpui_kit::assets::IconName::Archive, false),
+    // The default branch gets a house, in the accent color, to stand out.
+    let (icon, is_head, is_default) = match &leaf.kind {
+        LeafKind::Local {
+            is_head,
+            is_default,
+            ..
+        } => (
+            if *is_default {
+                gpui_kit::assets::IconName::House
+            } else {
+                gpui_kit::assets::IconName::GitBranch
+            },
+            *is_head,
+            *is_default,
+        ),
+        LeafKind::Remote { is_default, .. } => (
+            if *is_default {
+                gpui_kit::assets::IconName::House
+            } else {
+                gpui_kit::assets::IconName::Cloud
+            },
+            false,
+            *is_default,
+        ),
+        LeafKind::Tag => (gpui_kit::assets::IconName::Tag, false, false),
+        LeafKind::Stash { .. } => (gpui_kit::assets::IconName::Archive, false, false),
         LeafKind::Worktree { is_current, .. } => {
-            (gpui_kit::assets::IconName::FolderTree, *is_current)
+            (gpui_kit::assets::IconName::FolderTree, *is_current, false)
         }
         LeafKind::Submodule { state, .. } => {
             let state_text = match state {
@@ -964,11 +1009,11 @@ fn render_tree_row(
             .w_full()
             .gap_1p5()
             .text_sm()
-            .child(
-                Icon::new(icon)
-                    .small()
-                    .text_color(cx.theme().muted_foreground),
-            )
+            .child(Icon::new(icon).small().text_color(if is_default {
+                cx.theme().primary
+            } else {
+                cx.theme().muted_foreground
+            }))
             .child(
                 div()
                     .flex_1()
@@ -1000,7 +1045,7 @@ fn leaf_checkout_action(leaf: &Leaf) -> Option<Box<dyn Action>> {
         LeafKind::Local { is_head: false, .. } => Some(Box::new(CheckoutBranch {
             name: leaf.name.clone(),
         })),
-        LeafKind::Remote { remote, branch } => Some(Box::new(CheckoutRemoteBranch {
+        LeafKind::Remote { remote, branch, .. } => Some(Box::new(CheckoutRemoteBranch {
             remote: remote.clone(),
             branch: branch.clone(),
         })),
@@ -1118,7 +1163,7 @@ fn leaf_menu(
                 }),
             )
             .menu("Copy Name", copy),
-        LeafKind::Remote { remote, branch } => menu
+        LeafKind::Remote { remote, branch, .. } => menu
             .menu(
                 "Checkout",
                 Box::new(CheckoutRemoteBranch {
@@ -1331,7 +1376,7 @@ impl Render for Sidebar {
                                 .drag_over::<DraggedBranch>(drop_target_style)
                                 .on_drop(drop_on_branch(name))
                             }
-                            Some(LeafKind::Remote { remote, branch }) => row.on_drag(
+                            Some(LeafKind::Remote { remote, branch, .. }) => row.on_drag(
                                 DraggedBranch {
                                     name: format!("{remote}/{branch}").into(),
                                     remote: true,

@@ -25,6 +25,9 @@ pub struct RepoSnapshot {
     pub state: SequenceState,
     pub identity: Option<Identity>,
     pub labels_by_oid: HashMap<Oid, Vec<RefLabel>>,
+    /// The branch a remote's HEAD points at, preferring `origin`; without
+    /// one, `main` or `master` when such a branch exists.
+    pub default_branch: Option<String>,
     pub refs_fingerprint: u64,
 }
 
@@ -205,10 +208,19 @@ pub fn load_snapshot(workdir: &Path) -> Result<RepoSnapshot, GitError> {
     let mut remote_branches = Vec::new();
     let mut tags = Vec::new();
     let mut pairs = Vec::new();
+    let mut remote_heads = Vec::new();
     for reference in repository.references()? {
         let reference = reference?;
         let full_name = lossy(reference.name_bytes());
         if reference.kind() == Some(ReferenceType::Symbolic) {
+            if let Some(remote) = full_name
+                .strip_prefix("refs/remotes/")
+                .and_then(|rest| rest.strip_suffix("/HEAD"))
+                && let Some(target) = reference.symbolic_target_bytes().map(lossy)
+                && let Some(branch) = target.strip_prefix(&format!("refs/remotes/{remote}/"))
+            {
+                remote_heads.push((remote.to_string(), branch.to_string()));
+            }
             pairs.push((full_name, None));
             continue;
         }
@@ -244,6 +256,8 @@ pub fn load_snapshot(workdir: &Path) -> Result<RepoSnapshot, GitError> {
     }
     pairs.sort();
     pairs.hash(&mut fingerprint);
+    remote_heads.sort();
+    remote_heads.hash(&mut fingerprint);
     local_branches.sort_by(|left, right| left.name.cmp(&right.name));
     remote_branches.sort_by(|left, right| left.full_name.cmp(&right.full_name));
     tags.sort_by(|left, right| left.name.cmp(&right.name));
@@ -328,6 +342,7 @@ pub fn load_snapshot(workdir: &Path) -> Result<RepoSnapshot, GitError> {
         }
         _ => false,
     };
+    let default_branch = default_branch(&remote_heads, &local_branches, &remote_branches);
 
     Ok(RepoSnapshot {
         head,
@@ -342,8 +357,30 @@ pub fn load_snapshot(workdir: &Path) -> Result<RepoSnapshot, GitError> {
         state,
         identity,
         labels_by_oid,
+        default_branch,
         refs_fingerprint: fingerprint.finish(),
     })
+}
+
+fn default_branch(
+    remote_heads: &[(String, String)],
+    local_branches: &[BranchInfo],
+    remote_branches: &[RemoteBranchInfo],
+) -> Option<String> {
+    let remote_head = remote_heads
+        .iter()
+        .find(|(remote, _)| remote == "origin")
+        .or_else(|| remote_heads.first());
+    if let Some((_, branch)) = remote_head {
+        return Some(branch.clone());
+    }
+    ["main", "master"]
+        .into_iter()
+        .find(|name| {
+            local_branches.iter().any(|branch| branch.name == *name)
+                || remote_branches.iter().any(|branch| branch.name == *name)
+        })
+        .map(String::from)
 }
 
 fn load_submodules(repository: &Repository) -> Result<Vec<SubmoduleInfo>, GitError> {
