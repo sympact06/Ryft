@@ -35,7 +35,7 @@ use gpui_kit::component::{
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, Context, Div, Entity,
     FocusHandle, Focusable as _, Global, InteractiveElement as _, IntoElement, KeyBinding, Menu,
-    MenuItem, ParentElement as _, PathPromptOptions, Pixels, Render, SharedString,
+    MenuItem, MouseButton, ParentElement as _, PathPromptOptions, Pixels, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, SystemMenuType, Task,
     TestSupportExt as _, WeakEntity, Window, WindowBounds, WindowOptions, div, point,
     prelude::FluentBuilder as _, px, size,
@@ -81,6 +81,7 @@ use crate::{
 
 const DEFAULT_SIDEBAR_WIDTH: f32 = 260.;
 const DEFAULT_DETAIL_WIDTH: f32 = 400.;
+const TAB_MIN_WIDTH: f32 = 140.;
 
 static FALLBACK_PROFILE: LazyLock<Profile> = LazyLock::new(|| Profile {
     id: String::new(),
@@ -2951,14 +2952,35 @@ impl Workspace {
                 let path: SharedString = repository.workdir().display().to_string().into();
                 let tooltip = path.clone();
                 let close_workspace = workspace.clone();
+                let activate_workspace = workspace.clone();
+                // Tabs share the bar's width equally, like browser tabs, and
+                // scroll once they reach their minimum width.
                 Tab::new()
+                    .flex_1()
+                    .min_w(px(TAB_MIN_WIDTH))
                     .child(
+                        // Like browser tabs they switch on press rather than on
+                        // release. The tab itself stops mouse-down propagation,
+                        // so the press is caught by its content, which fills it.
                         div()
                             .id(keyed_id("tab", path.clone()))
+                            .flex_1()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                activate_workspace
+                                    .update(cx, |workspace, cx| {
+                                        workspace.activate_tab(ix, window, cx)
+                                    })
+                                    .log_err();
+                            })
                             .tooltip(move |window, cx| {
                                 Tooltip::new(tooltip.clone()).build(window, cx)
                             })
-                            .child(repository.name()),
+                            .child(repository.name())
+                            .test_support(),
                     )
                     .suffix(
                         Button::new(keyed_id("tab-close", path))
@@ -2978,9 +3000,14 @@ impl Workspace {
         let bar = TabBar::new("repository-tabs")
             .children(tabs)
             .when_some(self.active, |bar, ix| bar.selected_index(ix))
+            // A click on the tab's edge, outside its content, switches on release.
             .on_click(move |ix, window, cx| {
                 workspace
-                    .update(cx, |workspace, cx| workspace.activate_tab(*ix, window, cx))
+                    .update(cx, |workspace, cx| {
+                        if workspace.active != Some(*ix) {
+                            workspace.activate_tab(*ix, window, cx);
+                        }
+                    })
                     .log_err();
             })
             .suffix(
@@ -3961,7 +3988,8 @@ pub(crate) mod tests {
     use std::{path::Path, sync::Arc, time::Duration};
 
     use gpui_kit::{
-        AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window, WindowOptions,
+        AnyWindowHandle, App, AppContext as _, Entity, Modifiers, MouseButton, MouseDownEvent,
+        PlatformInput, TestAppContext, Window, WindowOptions,
         component::WindowExt as _,
         test::{TestAppContextExt as _, TestWindowExt as _},
     };
@@ -4625,5 +4653,78 @@ pub(crate) mod tests {
                 && active_workdir(&workspace, cx).as_deref() == Some(second.workdir())
         })
         .await;
+    }
+
+    #[gpui_kit::test]
+    async fn tab_clicks_switch_tabs_and_close_without_switching(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_app(config_dir.path(), cx));
+        let repos: Vec<TestRepo> = (0..3)
+            .map(|ix| {
+                let repo = TestRepo::new().unwrap();
+                repo.write("a.txt", &format!("{ix}\n")).unwrap();
+                repo.commit_all("Initial").unwrap();
+                repo
+            })
+            .collect();
+        let [first, second, third] = &repos[..] else {
+            unreachable!()
+        };
+        let key = |repo: &TestRepo| repo.workdir().display().to_string();
+
+        let (handle, workspace) = open_workspace(first, cx);
+        let timeout = Duration::from_secs(30);
+        let paths = vec![
+            second.workdir().to_path_buf(),
+            third.workdir().to_path_buf(),
+        ];
+        cx.update_window(handle, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_paths(paths, Some(1), window, cx)
+            })
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |window, cx| {
+            active_workdir(&workspace, cx).as_deref() == Some(third.workdir())
+                && window.try_find(keyed_id("tab", key(first))).is_some()
+        })
+        .await;
+
+        // Closing a tab in the background keeps the shown one.
+        cx.update_window(handle, |_, window, cx| {
+            window.click(keyed_id("tab-close", key(first)), cx)
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |_, cx| workspace.read(cx).tab_count() == 2)
+            .await;
+        cx.update(|cx| {
+            assert_eq!(
+                active_workdir(&workspace, cx).as_deref(),
+                Some(third.workdir())
+            )
+        });
+
+        // Pressing a tab shows it before the button is released.
+        cx.update_window(handle, |_, window, cx| {
+            let position = window.find(keyed_id("tab", key(second))).bounds().center();
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.update(|cx| {
+            assert_eq!(
+                active_workdir(&workspace, cx).as_deref(),
+                Some(second.workdir())
+            )
+        });
     }
 }
