@@ -2,6 +2,32 @@
 
 Ryft's changes in each release, written by script/changelog.sh from the commit history. Ryft shows them in What's New.
 
+## 0.1.7 - 2026-11-27
+
+### New
+
+- Sign commits and tags with SSH or OpenPGP keys
+- Keep open tabs per profile
+- Show What's New after an update
+
+### Changed
+
+- Link Windows updates to the release instead of installing them
+
+### Fixed
+
+- Keep Undo, Redo and Discard from losing changes
+- Stop rebases and confirmed actions when the branch changed since
+- Restore only Ryft's own stash, staged changes included, after switching branches
+- Stage and discard lines without changing line endings or encodings
+- Keep existing folders when a clone fails
+- Send stored GitHub tokens only to the servers an operation contacts
+- Stop repositories from choosing how signatures are checked
+
+### Removed
+
+- Drop the new-tab button from the tab bar
+
 ## 0.1.6 - 2026-11-26
 
 ### New
