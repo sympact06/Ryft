@@ -40,7 +40,7 @@ Settings and About are single-instance windows. Shared building blocks (icon til
 
 ## Credentials and profiles
 
-- **Profiles** are identities: commit name and email, SSH key, commit signing, HTTPS accounts, clone folder and recent repositories. One profile is active at a time and is switched by hand. Ryft writes a repository's `.git/config` only through "Apply to Repository".
+- **Profiles** are identities: commit name and email, SSH key, commit signing, HTTPS accounts, clone folder, recent repositories and open tabs. One profile is active at a time and is switched by hand. Switching replaces the workspace's tabs with the ones saved for the new profile (`AppState::open_tabs`, kept current on every tab change), and waits while an operation runs in a tab, since closing the tab would drop it. Ryft writes a repository's `.git/config` only through "Apply to Repository".
 - **Prompts in the app.** Ryft sets itself as `GIT_ASKPASS` and `SSH_ASKPASS`; prompts travel over a loopback socket to the running app and open a dialog. Each connection blocks a server thread, not a GPUI task, while the dialog is open. Dropping the reply answers "no answer", so closing the window can't leave git waiting; unanswered prompts time out after ten minutes.
 - **Token precedence.** When the profile has a token for a host, git runs with `credential.https://<host>.helper=` set to empty, which clears every earlier helper for that host, so another identity's keychain entry can't win. The token is answered through the askpass session and never appears on the command line or in the environment.
 - **Keychain access** goes through `CachedSecretStore`, so each item is read at most once per launch.

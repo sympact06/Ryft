@@ -8,6 +8,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputEvent, InputState},
     kbd::Kbd,
+    notification::Notification,
     spinner::Spinner,
     switch::Switch,
     v_flex,
@@ -1614,18 +1615,48 @@ impl Render for ProfilesEditor {
 }
 
 pub fn switch_profile(id: &str, cx: &mut App) {
-    if AppServices::global(cx).profiles.find(id).is_none() {
+    let services = AppServices::global(cx);
+    if services.profiles.find(id).is_none()
+        || services.active_profile().id == id
+        || profile_switch_blocked(cx)
+    {
         return;
     }
     let id = id.to_string();
     AppServices::update_profiles(cx, |_, state| state.active_profile_id = Some(id));
 }
 
+/// Switching profiles replaces the open tabs, which would drop an operation
+/// running in one of them; says so instead.
+fn profile_switch_blocked(cx: &mut App) -> bool {
+    let services = AppServices::global(cx);
+    let Some(blocker) = services
+        .workspace
+        .as_ref()
+        .and_then(WeakEntity::upgrade)
+        .and_then(|workspace| workspace.read(cx).switch_blocker(cx))
+    else {
+        return false;
+    };
+    if let Some(window) = cx.active_window().or(services.main_window) {
+        window
+            .update(cx, |_, window, cx| {
+                window.push_notification(Notification::warning(blocker), cx)
+            })
+            .log_err();
+    }
+    true
+}
+
 fn delete_profile(profile: &Profile, cx: &mut App) {
     let id = profile.id.clone();
+    if AppServices::global(cx).active_profile().id == id && profile_switch_blocked(cx) {
+        return;
+    }
     AppServices::update_profiles(cx, |profiles, state| {
         profiles.profiles.retain(|candidate| candidate.id != id);
         state.recent_repositories.remove(&id);
+        state.open_tabs.remove(&id);
         if state.active_profile_id.as_deref() == Some(id.as_str()) {
             state.active_profile_id = profiles.profiles.first().map(|profile| profile.id.clone());
         }

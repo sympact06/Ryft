@@ -42,7 +42,8 @@ use gpui_kit::{
 };
 use ryft_config::{
     AppState, CachedSecretStore, ConfigError, ConfigStore, HttpsAccount, KeyringSecretStore,
-    Loaded, Profile, ProfilesFile, PullMode, SecretKey, SecretStore, Settings, WindowPlacement,
+    Loaded, OpenTabs, Profile, ProfilesFile, PullMode, SecretKey, SecretStore, Settings,
+    WindowPlacement,
 };
 use ryft_git::{
     CommandErrorKind, GitCli, GitError, HeadState, Oid, Operation, Progress, PullStrategy,
@@ -738,22 +739,32 @@ fn open_main_window(
     Ok(())
 }
 
-/// The tabs to open at launch: the ones open last time that still exist,
-/// plus the repository given on the command line, which is shown. Without
-/// either, the most recent repository.
-fn startup_tabs(path: Option<PathBuf>, cx: &App) -> (Vec<PathBuf>, Option<usize>) {
-    let services = AppServices::global(cx);
-    let state = &services.state;
-    let mut paths: Vec<PathBuf> = state
-        .open_repositories
+/// The tabs `profile_id` had open that still exist, and which of them was
+/// shown.
+fn saved_tabs(state: &AppState, profile_id: &str) -> (Vec<PathBuf>, Option<usize>) {
+    let Some(tabs) = state.open_tabs.get(profile_id) else {
+        return (Vec::new(), None);
+    };
+    let paths: Vec<PathBuf> = tabs
+        .repositories
         .iter()
         .filter(|path| path.exists())
         .cloned()
         .collect();
-    let mut active = state
-        .active_repository
+    let active = tabs
+        .active
         .as_ref()
         .and_then(|active| paths.iter().position(|path| path == active));
+    (paths, active)
+}
+
+/// The tabs to open at launch: the ones the active profile had open last
+/// time, plus the repository given on the command line, which is shown.
+/// Without either, the profile's most recent repository.
+fn startup_tabs(path: Option<PathBuf>, cx: &App) -> (Vec<PathBuf>, Option<usize>) {
+    let services = AppServices::global(cx);
+    let state = &services.state;
+    let (mut paths, mut active) = saved_tabs(state, &services.active_profile().id);
     if let Some(path) = path {
         active = Some(match paths.iter().position(|open| *open == path) {
             Some(ix) => ix,
@@ -801,6 +812,11 @@ pub struct Workspace {
     cloning: Option<CloneState>,
     _clone_task: Task<()>,
     show_remote_branches: bool,
+    /// The profile whose tabs are open.
+    profile_id: String,
+    /// Bumped when the profile's tabs replace the open ones, so repositories
+    /// still being opened for the previous profile don't join them.
+    tabs_generation: u64,
     repository_switcher: Entity<ListState<RepositorySwitcher>>,
     onboarding: Option<Entity<Onboarding>>,
     onboarding_subscription: Option<Subscription>,
@@ -854,6 +870,14 @@ impl Workspace {
                 }
                 cx.notify()
             }),
+            // Each profile has its own tabs.
+            cx.observe_global_in::<AppServices>(window, |this: &mut Self, window, cx| {
+                let profile_id = AppServices::global(cx).active_profile().id.clone();
+                if profile_id != this.profile_id {
+                    this.profile_id = profile_id;
+                    this.show_profile_tabs(window, cx);
+                }
+            }),
             cx.observe_window_appearance(window, |_, window, cx| {
                 let settings = AppServices::global(cx).settings.clone();
                 if settings.appearance == ryft_config::Appearance::System {
@@ -894,6 +918,8 @@ impl Workspace {
             cloning: None,
             _clone_task: Task::ready(()),
             show_remote_branches: AppServices::global(cx).settings.show_remote_branches,
+            profile_id: AppServices::global(cx).active_profile().id.clone(),
+            tabs_generation: 0,
             repository_switcher,
             onboarding: None,
             onboarding_subscription: None,
@@ -1044,6 +1070,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let generation = self.tabs_generation;
         let discovery = cx.background_spawn(async move {
             paths
                 .iter()
@@ -1053,6 +1080,9 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let results = discovery.await;
             this.update_in(cx, |this, window, cx| {
+                if this.tabs_generation != generation {
+                    return;
+                }
                 let mut shown = None;
                 let mut first = None;
                 for (position, result) in results.into_iter().enumerate() {
@@ -1269,18 +1299,60 @@ impl Workspace {
         self.activate_tab(next, window, cx);
     }
 
-    /// Remembers the open tabs for the next launch.
+    /// Remembers the open tabs as the profile's, for the next launch and the
+    /// next switch to the profile.
     fn save_tabs(&self, cx: &mut Context<Self>) {
-        let workdirs: Vec<PathBuf> = self
+        let repositories: Vec<PathBuf> = self
             .projects
             .iter()
             .map(|project| project.repository.read(cx).workdir().to_path_buf())
             .collect();
-        let active = self.active.and_then(|ix| workdirs.get(ix).cloned());
+        let active = self.active.and_then(|ix| repositories.get(ix).cloned());
+        let profile_id = self.profile_id.clone();
         AppServices::update_state(cx, |state| {
-            state.open_repositories = workdirs;
-            state.active_repository = active;
+            state.open_tabs.insert(
+                profile_id,
+                OpenTabs {
+                    repositories,
+                    active,
+                },
+            );
         });
+    }
+
+    /// Replaces the open tabs with the ones the now active profile had open,
+    /// which were saved as it left them.
+    fn show_profile_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs_generation += 1;
+        let tabs = saved_tabs(&AppServices::global(cx).state, &self.profile_id);
+        if self.onboarding.is_some() || self.sign_in.is_some() {
+            self.pending_startup = Some(tabs);
+            return;
+        }
+        self.projects.clear();
+        self.active = None;
+        window.set_window_title("Ryft");
+        self.focus_handle.focus(window, cx);
+        let (paths, active) = tabs;
+        if !paths.is_empty() {
+            self.open_paths(paths, active, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Why switching profiles has to wait: an operation runs in a tab, and
+    /// closing the tab would drop it.
+    pub fn switch_blocker(&self, cx: &App) -> Option<String> {
+        self.projects.iter().find_map(|project| {
+            let repository = project.repository.read(cx);
+            repository.operation().map(|operation| {
+                format!(
+                    "Wait for {} to finish in {} before switching profiles.",
+                    operation.label,
+                    repository.name()
+                )
+            })
+        })
     }
 
     /// Large files of a repository that uses Git LFS stay pointer files
@@ -4067,7 +4139,7 @@ pub(crate) mod tests {
         component::WindowExt as _,
         test::{TestAppContextExt as _, TestWindowExt as _},
     };
-    use ryft_config::{ConfigStore, MemorySecretStore, Profile, RyftAccount};
+    use ryft_config::{ConfigStore, MemorySecretStore, OpenTabs, Profile, RyftAccount};
     use ryft_git::{GitCli, Operation, test_support::TestRepo};
 
     use super::{AppServices, Workspace, init, restored_bounds};
@@ -4554,6 +4626,19 @@ pub(crate) mod tests {
             )
         })
         .await;
+        // The repository is among the Work profile's tabs too.
+        let workdir = repo.workdir().to_path_buf();
+        cx.update(|cx| {
+            AppServices::update_state(cx, |state| {
+                state.open_tabs.insert(
+                    work_id.clone(),
+                    OpenTabs {
+                        repositories: vec![workdir.clone()],
+                        active: Some(workdir),
+                    },
+                );
+            })
+        });
         cx.update_window(handle, |_, window, cx| {
             window.dispatch_action(
                 Box::new(crate::SwitchToProfile {
@@ -4695,8 +4780,85 @@ pub(crate) mod tests {
                 && active_workdir(&workspace, cx).as_deref() == Some(second.workdir())
         })
         .await;
-        let saved = cx.update(|cx| AppServices::global(cx).state.open_repositories.clone());
+        let saved = cx.update(|cx| {
+            let services = AppServices::global(cx);
+            services.state.open_tabs[&services.active_profile().id]
+                .repositories
+                .clone()
+        });
         assert_eq!(saved, [second.workdir().to_path_buf()]);
+    }
+
+    fn switch_to_profile(handle: AnyWindowHandle, id: &str, cx: &mut TestAppContext) {
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::SwitchToProfile { id: id.into() }), cx)
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn each_profile_keeps_its_own_tabs(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        let (personal_id, work_id) = cx.update(|cx| {
+            init_test_app(config_dir.path(), cx);
+            let work = Profile {
+                name: "Work".into(),
+                ..Profile::default()
+            };
+            let work_id = work.id.clone();
+            AppServices::update_profiles(cx, |profiles, _| profiles.profiles.push(work));
+            (AppServices::global(cx).active_profile().id.clone(), work_id)
+        });
+        let first = TestRepo::new().unwrap();
+        first.write("a.txt", "one\n").unwrap();
+        first.commit_all("First").unwrap();
+        let second = TestRepo::new().unwrap();
+        second.write("b.txt", "two\n").unwrap();
+        second.commit_all("Second").unwrap();
+
+        let (handle, workspace) = open_workspace(&first, cx);
+        let timeout = Duration::from_secs(30);
+        cx.wait_for(handle, timeout, |_, cx| {
+            active_workdir(&workspace, cx).as_deref() == Some(first.workdir())
+        })
+        .await;
+
+        // Work had nothing open: its tabs replace Personal's.
+        switch_to_profile(handle, &work_id, cx);
+        cx.wait_for(handle, timeout, |_, cx| workspace.read(cx).tab_count() == 0)
+            .await;
+        let second_path = second.workdir().to_path_buf();
+        cx.update_window(handle, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_path(second_path, window, cx)
+            })
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |_, cx| {
+            active_workdir(&workspace, cx).as_deref() == Some(second.workdir())
+        })
+        .await;
+
+        // Personal gets back the tabs it left.
+        switch_to_profile(handle, &personal_id, cx);
+        cx.wait_for(handle, timeout, |_, cx| {
+            workspace.read(cx).tab_count() == 1
+                && active_workdir(&workspace, cx).as_deref() == Some(first.workdir())
+        })
+        .await;
+        let tabs = cx.update(|cx| AppServices::global(cx).state.open_tabs.clone());
+        assert_eq!(
+            tabs[&work_id].repositories,
+            [second.workdir().to_path_buf()]
+        );
+        assert_eq!(
+            tabs[&personal_id],
+            OpenTabs {
+                repositories: vec![first.workdir().to_path_buf()],
+                active: Some(first.workdir().to_path_buf()),
+            }
+        );
     }
 
     #[gpui_kit::test]
@@ -4716,9 +4878,15 @@ pub(crate) mod tests {
         let active = second.workdir().to_path_buf();
         cx.update(|cx| {
             init_test_app(config_dir.path(), cx);
+            let profile_id = AppServices::global(cx).active_profile().id.clone();
             AppServices::update_state(cx, |state| {
-                state.open_repositories = tabs;
-                state.active_repository = Some(active);
+                state.open_tabs.insert(
+                    profile_id,
+                    OpenTabs {
+                        repositories: tabs,
+                        active: Some(active),
+                    },
+                );
             });
         });
 

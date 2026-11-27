@@ -204,10 +204,20 @@ pub struct AppState {
     pub window_placement: Option<WindowPlacement>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ryft_account: Option<RyftAccount>,
-    /// The repositories open in tabs, in tab order, restored at launch.
-    pub open_repositories: Vec<PathBuf>,
+    /// The repositories each profile has open in tabs, by profile id,
+    /// restored at launch and when switching to the profile.
+    pub open_tabs: BTreeMap<String, OpenTabs>,
+}
+
+/// One profile's tabs.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenTabs {
+    /// In tab order.
+    pub repositories: Vec<PathBuf>,
+    /// The shown tab; `None` while the welcome screen shows.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub active_repository: Option<PathBuf>,
+    pub active: Option<PathBuf>,
 }
 
 impl Default for AppState {
@@ -222,8 +232,7 @@ impl Default for AppState {
             onboarding_completed: false,
             window_placement: None,
             ryft_account: None,
-            open_repositories: Vec::new(),
-            active_repository: None,
+            open_tabs: BTreeMap::new(),
         }
     }
 }
@@ -625,8 +634,13 @@ mod tests {
                 height: 800.0,
                 maximized: true,
             }),
-            open_repositories: vec![PathBuf::from("/repo/a"), PathBuf::from("/repo/b")],
-            active_repository: Some(PathBuf::from("/repo/b")),
+            open_tabs: BTreeMap::from([(
+                "personal".to_string(),
+                OpenTabs {
+                    repositories: vec![PathBuf::from("/repo/a"), PathBuf::from("/repo/b")],
+                    active: Some(PathBuf::from("/repo/b")),
+                },
+            )]),
             ..AppState::default()
         };
         for ix in 0..25 {
@@ -658,8 +672,7 @@ mod tests {
         assert_eq!(state.active_profile_id.as_deref(), Some("personal"));
         assert!(!state.onboarding_completed);
         assert_eq!(state.window_placement, None);
-        assert!(state.open_repositories.is_empty());
-        assert_eq!(state.active_repository, None);
+        assert!(state.open_tabs.is_empty());
     }
 
     #[test]
