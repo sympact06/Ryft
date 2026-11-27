@@ -1020,12 +1020,37 @@ impl Repository {
         let tokens = GitHubTokens::for_app(cx);
         let askpass = services.askpass.clone();
         let signing_tools = services.signing_tools.clone();
-        let remote_url = remote.as_ref().and_then(|remote| {
-            self.snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.remote_url(remote))
-                .map(str::to_string)
-        });
+        // The servers the operation may contact, whose secrets its askpass
+        // session gets: none for local operations.
+        let remote_urls: Vec<String> = match self.snapshot.as_deref() {
+            Some(snapshot) if operation.is_network() => match &operation {
+                Operation::Fetch | Operation::LfsPull | Operation::SubmoduleUpdate { .. } => {
+                    snapshot
+                        .remotes
+                        .iter()
+                        .map(|remote| remote.url.clone())
+                        .chain(
+                            snapshot
+                                .submodules
+                                .iter()
+                                .filter_map(|submodule| submodule.url.clone()),
+                        )
+                        .collect()
+                }
+                // A named remote, or a URL such as a fork's for a pull request.
+                _ => remote
+                    .as_ref()
+                    .and_then(|remote| {
+                        snapshot
+                            .remote_url(remote)
+                            .map(str::to_string)
+                            .or_else(|| remote.contains("://").then(|| remote.clone()))
+                    })
+                    .into_iter()
+                    .collect(),
+            },
+            _ => Vec::new(),
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         let is_network = operation.is_network();
         self.operation = Some(RunningOperation {
@@ -1049,7 +1074,7 @@ impl Repository {
             let result = (|| {
                 let (context, session) = profile::exec_context(
                     &profile,
-                    remote_url.as_deref(),
+                    &remote_urls,
                     &tokens,
                     &signing_tools,
                     askpass.as_ref(),

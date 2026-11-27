@@ -76,8 +76,7 @@ fn session(tokens: Vec<(String, String, String)>) -> SessionContext {
     SessionContext {
         profile_id: "work".into(),
         profile_name: "Work".into(),
-        remote_url: Some("https://example.com/acme/app.git".into()),
-        accounts: vec![("example.com".into(), "bob".into())],
+        accounts: vec![("https://example.com".into(), "bob".into())],
         tokens,
         interactive: true,
         ..SessionContext::default()
@@ -89,7 +88,7 @@ fn stored_token_is_answered_without_other_helpers() {
     let home = home_with_stored_credentials();
     let (server, _prompts) = AskpassServer::start(askpass_program()).unwrap();
     let handle = server.register(session(vec![(
-        "example.com".into(),
+        "https://example.com".into(),
         "bob".into(),
         "s3cret".into(),
     )]));
@@ -126,7 +125,8 @@ fn interactive_prompt_is_answered_and_saved() {
         responder.join().unwrap(),
         PromptKind::Password {
             username: "bob".into(),
-            host: "example.com".into()
+            host: "example.com".into(),
+            origin: "https://example.com".into(),
         }
     );
     assert_eq!(

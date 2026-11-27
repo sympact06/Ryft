@@ -2193,7 +2193,7 @@ impl Workspace {
         let task = cx.background_spawn(async move {
             let (context, session) = profile::exec_context(
                 &profile,
-                Some(&url),
+                std::slice::from_ref(&url),
                 &tokens,
                 &signing_tools,
                 askpass.as_ref(),

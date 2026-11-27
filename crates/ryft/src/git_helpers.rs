@@ -1,10 +1,14 @@
 use std::{
     collections::HashMap,
-    io::{self, BufRead as _, BufReader, Write as _},
+    io::{self, BufRead as _, BufReader, Read as _, Write as _},
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::{Arc, Mutex, MutexGuard, mpsc},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
@@ -14,13 +18,24 @@ use serde::{Deserialize, Serialize};
 use crate::profile::shell_quote;
 
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How long a connection may take to send its request.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// A prompt is one line of text; anything longer isn't from git.
+const MAX_REQUEST_BYTES: u64 = 64 * 1024;
+/// Connections served at once; each may wait on a dialog.
+const MAX_CONNECTIONS: usize = 16;
 
+/// What an askpass session may answer. It holds only the secrets the
+/// operation needs, because every process git starts (hooks, filters,
+/// credential helpers) can ask the session too.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionContext {
     pub profile_id: String,
     pub profile_name: String,
-    pub remote_url: Option<String>,
+    /// `(origin, username)` of the profile's HTTPS accounts, such as
+    /// `("https://github.com", "ada")`.
     pub accounts: Vec<(String, String)>,
+    /// `(origin, username, token)` for the servers the operation contacts.
     pub tokens: Vec<(String, String, String)>,
     /// `(private key path, passphrase)` remembered in the keychain.
     pub passphrases: Vec<(String, String)>,
@@ -37,6 +52,8 @@ pub enum PromptKind {
     Password {
         username: String,
         host: String,
+        /// `scheme://host[:port]` of the URL git asks about.
+        origin: String,
     },
     /// `key` is the key file the prompt names, when it names one.
     Passphrase {
@@ -161,6 +178,7 @@ impl AskpassServer {
         let sessions: Sessions = Arc::default();
         let (sender, receiver) = smol::channel::unbounded();
         let accept_sessions = sessions.clone();
+        let connections = Arc::new(AtomicUsize::new(0));
         std::thread::Builder::new()
             .name("ryft-askpass".into())
             .spawn(move || {
@@ -172,16 +190,24 @@ impl AskpassServer {
                             continue;
                         }
                     };
+                    if connections.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                        connections.fetch_sub(1, Ordering::SeqCst);
+                        tracing::warn!("askpass refused a connection: too many at once");
+                        continue;
+                    }
                     let sessions = accept_sessions.clone();
                     let sender = sender.clone();
+                    let connection_count = connections.clone();
                     let spawned = std::thread::Builder::new()
                         .name("ryft-askpass-connection".into())
                         .spawn(move || {
                             if let Err(error) = serve_connection(stream, &sessions, &sender) {
                                 tracing::warn!("askpass connection failed: {error}");
                             }
+                            connection_count.fetch_sub(1, Ordering::SeqCst);
                         });
                     if let Err(error) = spawned {
+                        connections.fetch_sub(1, Ordering::SeqCst);
                         tracing::warn!("couldn't start askpass connection thread: {error}");
                     }
                 }
@@ -230,9 +256,17 @@ fn serve_connection(
     sessions: &Sessions,
     sender: &smol::channel::Sender<PromptRequest>,
 ) -> io::Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
+    stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
+    stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
+    let mut reader = BufReader::new(stream.try_clone()?.take(MAX_REQUEST_BYTES));
     let mut line = String::new();
     reader.read_line(&mut line)?;
+    if !line.ends_with('\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "askpass request too long or incomplete",
+        ));
+    }
     let request: AskpassRequest = serde_json::from_str(line.trim())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let answer = answer_prompt(&request, sessions, sender);
@@ -277,7 +311,7 @@ fn answer_prompt(
         })
         .ok()?;
     let reply = reply_receiver.recv_timeout(PROMPT_TIMEOUT).ok()?;
-    if let (Some(answer), true, PromptKind::Password { username, host }) =
+    if let (Some(answer), true, PromptKind::Password { username, host, .. }) =
         (&reply.answer, reply.save_token, &kind)
         && let Some(session) = lock(sessions).get_mut(&request.session)
     {
@@ -345,30 +379,41 @@ fn remembered_passphrase(
     Some(passphrase)
 }
 
-/// The candidate key a passphrase prompt is for: the one with the same file
-/// name (git's msys ssh and Windows spell the same path differently), or,
-/// when the prompt names no key, the only candidate.
+/// The candidate key a passphrase prompt is for: the same file, comparing
+/// paths the way git's msys ssh and Windows spell them alike, or, when the
+/// prompt names no key, the only candidate.
 pub fn matching_key<'a>(
     prompt_key: Option<&str>,
     candidates: impl IntoIterator<Item = &'a str>,
 ) -> Option<&'a str> {
-    let file_name = |path: &str| -> Option<String> {
-        path.trim()
-            .rsplit(['/', '\\'])
-            .next()
-            .filter(|name| !name.is_empty())
-            .map(str::to_string)
-    };
     let mut candidates = candidates.into_iter();
     match prompt_key {
         Some(key) => {
-            let name = file_name(key)?;
-            candidates.find(|candidate| file_name(candidate).as_deref() == Some(name.as_str()))
+            let key = normalized_key_path(key);
+            candidates.find(|candidate| normalized_key_path(candidate) == key)
         }
         None => {
             let only = candidates.next()?;
             candidates.next().is_none().then_some(only)
         }
+    }
+}
+
+/// `path` with `/` separators and msys' `/c/…` spelled `c:/…`; on Windows,
+/// where paths ignore case, also lowercased.
+fn normalized_key_path(path: &str) -> String {
+    let path = path.trim().replace('\\', "/");
+    let bytes = path.as_bytes();
+    let path = match bytes {
+        [b'/', drive, b'/', ..] if drive.is_ascii_alphabetic() => {
+            format!("{}:/{}", *drive as char, &path[3..])
+        }
+        _ => path,
+    };
+    if cfg!(windows) || path.as_bytes().get(1) == Some(&b':') {
+        path.to_lowercase()
+    } else {
+        path
     }
 }
 
@@ -385,13 +430,36 @@ fn prompt_key_path(prompt: &str) -> Option<String> {
     (!path.is_empty()).then(|| path.to_string())
 }
 
-fn url_host(url: &str) -> &str {
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let authority = rest.split('/').next().unwrap_or(rest);
-    let host = authority
+/// `scheme://host[:port]` of a URL, lowercased and without the scheme's
+/// default port, so a secret for `https://github.com` never answers for
+/// `http://github.com` or another port. `None` for URLs without a scheme,
+/// such as scp-style SSH remotes.
+pub fn url_origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host_port = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
-    host.split(':').next().unwrap_or(host)
+    if scheme.is_empty() || host_port.is_empty() {
+        return None;
+    }
+    let scheme = scheme.to_lowercase();
+    let host_port = host_port.to_lowercase();
+    let default_port = match scheme.as_str() {
+        "https" => Some(":443"),
+        "http" => Some(":80"),
+        "ssh" => Some(":22"),
+        _ => None,
+    };
+    let host_port = default_port
+        .and_then(|port| host_port.strip_suffix(port))
+        .unwrap_or(&host_port);
+    Some(format!("{scheme}://{host_port}"))
+}
+
+/// The origin of an HTTPS account's `host` (which may include a port).
+pub fn account_origin(host: &str) -> Option<String> {
+    url_origin(&format!("https://{}", host.trim()))
 }
 
 pub fn classify_prompt(prompt: &str) -> PromptKind {
@@ -411,10 +479,12 @@ pub fn classify_prompt(prompt: &str) -> PromptKind {
         && let Some((username, host)) = rest.split_once('@')
         && !username.is_empty()
         && !host.is_empty()
+        && let Some(origin) = url_origin(&url)
     {
         return PromptKind::Password {
             username: username.to_string(),
             host: host.trim_end_matches('/').to_string(),
+            origin,
         };
     }
     let lower = trimmed.to_lowercase();
@@ -429,26 +499,27 @@ pub fn classify_prompt(prompt: &str) -> PromptKind {
     }
 }
 
+/// Answers from the session's accounts and tokens, only for the exact origin
+/// the prompt names.
 pub fn auto_answer(prompt: &str, session: &SessionContext) -> Option<String> {
     match classify_prompt(prompt) {
         PromptKind::Username { url } => {
-            let host = url_host(&url);
+            let origin = url_origin(&url)?;
             session
                 .accounts
                 .iter()
-                .find(|(account_host, _)| account_host == host)
+                .find(|(account_origin, _)| *account_origin == origin)
                 .map(|(_, username)| username.clone())
         }
-        PromptKind::Password { username, host } => {
-            let host = url_host(&host);
-            session
-                .tokens
-                .iter()
-                .find(|(token_host, token_username, _)| {
-                    token_host == host && *token_username == username
-                })
-                .map(|(_, _, token)| token.clone())
-        }
+        PromptKind::Password {
+            username, origin, ..
+        } => session
+            .tokens
+            .iter()
+            .find(|(token_origin, token_username, _)| {
+                *token_origin == origin && *token_username == username
+            })
+            .map(|(_, _, token)| token.clone()),
         _ => None,
     }
 }
@@ -644,9 +715,12 @@ mod tests {
         SessionContext {
             profile_id: "work".into(),
             profile_name: "Work".into(),
-            remote_url: Some("https://github.com/acme/app.git".into()),
-            accounts: vec![("github.com".into(), "ada".into())],
-            tokens: vec![("github.com".into(), "ada".into(), "secret-token".into())],
+            accounts: vec![("https://github.com".into(), "ada".into())],
+            tokens: vec![(
+                "https://github.com".into(),
+                "ada".into(),
+                "secret-token".into(),
+            )],
             interactive: true,
             ..SessionContext::default()
         }
@@ -664,7 +738,8 @@ mod tests {
             classify_prompt("Password for 'https://ada@github.com': "),
             PromptKind::Password {
                 username: "ada".into(),
-                host: "github.com".into()
+                host: "github.com".into(),
+                origin: "https://github.com".into(),
             }
         );
         assert_eq!(
@@ -726,7 +801,48 @@ mod tests {
     }
 
     #[test]
-    fn passphrase_prompts_match_keys_by_file_name() {
+    fn tokens_answer_only_their_exact_origin() {
+        let session = session();
+        for prompt in [
+            "Password for 'http://ada@github.com': ",
+            "Password for 'https://ada@github.com:8443': ",
+            "Password for 'https://ada@github.com.evil.example': ",
+        ] {
+            assert_eq!(auto_answer(prompt, &session), None, "{prompt}");
+        }
+        assert_eq!(
+            auto_answer("Password for 'https://ada@GitHub.com:443/': ", &session).as_deref(),
+            Some("secret-token")
+        );
+        assert_eq!(
+            auto_answer("Username for 'http://github.com': ", &session),
+            None
+        );
+    }
+
+    #[test]
+    fn url_origins_keep_scheme_and_port() {
+        assert_eq!(
+            url_origin("https://ada@GitHub.com:443/acme/app.git").as_deref(),
+            Some("https://github.com")
+        );
+        assert_eq!(
+            url_origin("https://git.example.com:8443/app.git").as_deref(),
+            Some("https://git.example.com:8443")
+        );
+        assert_eq!(
+            url_origin("http://github.com/acme/app").as_deref(),
+            Some("http://github.com")
+        );
+        assert_eq!(url_origin("git@github.com:acme/app.git"), None);
+        assert_eq!(
+            account_origin("git.example.com:8443").as_deref(),
+            Some("https://git.example.com:8443")
+        );
+    }
+
+    #[test]
+    fn passphrase_prompts_match_the_exact_key() {
         let keys = [
             "C:\\Users\\ada\\.ssh\\id_ed25519",
             "/Users/ada/.ssh/signing",
@@ -736,10 +852,10 @@ mod tests {
             Some("C:\\Users\\ada\\.ssh\\id_ed25519")
         );
         assert_eq!(
-            matching_key(Some("/tmp/signing"), keys),
+            matching_key(Some("/Users/ada/.ssh/signing"), keys),
             Some("/Users/ada/.ssh/signing")
         );
-        assert_eq!(matching_key(Some("/Users/ada/.ssh/other"), keys), None);
+        assert_eq!(matching_key(Some("/tmp/signing"), keys), None);
         assert_eq!(matching_key(None, keys), None);
         assert_eq!(
             matching_key(None, ["/Users/ada/.ssh/signing"]),

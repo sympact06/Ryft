@@ -876,7 +876,7 @@ impl SigningSetup {
         cx.notify();
         let task = cx.background_spawn(async move {
             let (context, session) =
-                profile::exec_context(&profile, None, &tokens, &tools, askpass.as_ref(), true)
+                profile::exec_context(&profile, &[], &tokens, &tools, askpass.as_ref(), true)
                     .map_err(|error| GitError::Invalid(error.to_string()))?;
             let verify = signing::verification_context(&profiles, &tools, &config_dir);
             match ryft_git::test_signing(&git, &context, &verify) {

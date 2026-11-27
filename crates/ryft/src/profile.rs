@@ -5,7 +5,9 @@ use ryft_config::{ConfigError, Profile, SecretKey};
 use ryft_git::{ExecContext, Identity, RepoSnapshot, SigningTools};
 
 use crate::{
-    git_helpers::{AskpassServer, AskpassSessionHandle, SessionContext},
+    git_helpers::{
+        AskpassServer, AskpassSessionHandle, SessionContext, account_origin, url_origin,
+    },
     github::{self, GitHubTokens},
     signing,
     workspace::AppServices,
@@ -29,11 +31,15 @@ pub fn profile_identity(profile: &Profile) -> Option<Identity> {
     })
 }
 
-/// Builds the per-command environment for the active profile. Runs on a
-/// background thread because reading the keychain may block.
+/// Builds the per-command environment for the active profile. `remote_urls`
+/// are the URLs the operation may contact, empty for local operations: its
+/// askpass session holds the tokens of only those HTTPS origins, and the
+/// profile's SSH key passphrase only when one of them is reached over SSH,
+/// since every process git starts can ask the session. Runs on a background
+/// thread because reading the keychain may block.
 pub fn exec_context(
     profile: &Profile,
-    remote_url: Option<&str>,
+    remote_urls: &[String],
     tokens: &GitHubTokens,
     tools: &SigningTools,
     askpass: Option<&AskpassServer>,
@@ -51,12 +57,20 @@ pub fn exec_context(
             .env
             .push(("GIT_SSH_COMMAND".into(), ssh_command(key_path)));
     }
+    let origins: Vec<String> = remote_urls
+        .iter()
+        .filter_map(|url| url_origin(url))
+        .collect();
     let mut answers = Vec::new();
     for account in &profile.https_accounts {
         context.config_overrides.push((
             format!("credential.https://{}.username", account.host),
             account.username.clone(),
         ));
+        let Some(origin) = account_origin(&account.host).filter(|origin| origins.contains(origin))
+        else {
+            continue;
+        };
         let key = SecretKey {
             profile_id: profile.id.clone(),
             host: account.host.clone(),
@@ -82,19 +96,24 @@ pub fn exec_context(
                     format!("credential.https://{}.helper", account.host),
                     String::new(),
                 ));
-                answers.push((account.host.clone(), account.username.clone(), token));
+                answers.push((origin, account.username.clone(), token));
             }
             Ok(None) => {}
             Err(error) => tracing::warn!("couldn't read the token for {}: {error}", account.host),
         }
     }
-    // The profile's SSH keys, whose passphrases the keychain may remember.
+    // The profile's SSH keys, whose passphrases the keychain may remember:
+    // the signing key, and the authentication key when SSH is used.
     let mut rememberable_keys: Vec<String> = Vec::new();
     let signing_key = profile
         .signing
         .as_ref()
         .and_then(signing::ssh_private_key_path);
-    for path in profile.ssh_key_path.iter().cloned().chain(signing_key) {
+    let authentication_key = profile
+        .ssh_key_path
+        .clone()
+        .filter(|_| remote_urls.iter().any(|url| is_ssh_url(url)));
+    for path in authentication_key.into_iter().chain(signing_key) {
         let path = path.display().to_string();
         if !rememberable_keys.contains(&path) {
             rememberable_keys.push(path);
@@ -115,11 +134,12 @@ pub fn exec_context(
         let handle = server.register(SessionContext {
             profile_id: profile.id.clone(),
             profile_name: profile.name.clone(),
-            remote_url: remote_url.map(str::to_string),
             accounts: profile
                 .https_accounts
                 .iter()
-                .map(|account| (account.host.clone(), account.username.clone()))
+                .filter_map(|account| {
+                    Some((account_origin(&account.host)?, account.username.clone()))
+                })
                 .collect(),
             tokens: answers,
             passphrases,
@@ -130,6 +150,21 @@ pub fn exec_context(
         handle
     });
     Ok((context, session))
+}
+
+/// Whether git reaches `url` over SSH: `ssh://` or scp-style `host:path`.
+fn is_ssh_url(url: &str) -> bool {
+    let url = url.trim();
+    match url.split_once("://") {
+        Some((scheme, _)) => matches!(
+            scheme.to_lowercase().as_str(),
+            "ssh" | "git+ssh" | "ssh+git"
+        ),
+        // A Windows drive (`C:\…`) or a local path isn't a host.
+        None => url
+            .split_once(':')
+            .is_some_and(|(host, _)| host.len() > 1 && !host.contains(['/', '\\'])),
+    }
 }
 
 /// The `.git/config` entries "Apply to Repository" writes so that commits made
@@ -244,7 +279,7 @@ mod tests {
     }
 
     fn context_of(profile: &Profile, tools: &SigningTools) -> ExecContext {
-        exec_context(profile, None, &tokens(Arc::default()), tools, None, true)
+        exec_context(profile, &[], &tokens(Arc::default()), tools, None, true)
             .unwrap()
             .0
     }
@@ -339,7 +374,7 @@ mod tests {
         };
         let (context, _) = exec_context(
             &profile,
-            None,
+            &[],
             &tokens(Arc::default()),
             &SigningTools::default(),
             None,
@@ -377,7 +412,7 @@ mod tests {
         let profile = Profile::default();
         let (context, session) = exec_context(
             &profile,
-            None,
+            &[],
             &tokens(Arc::default()),
             &SigningTools::default(),
             None,
@@ -402,7 +437,7 @@ mod tests {
         let secrets = Arc::new(MemorySecretStore::default());
         let (context, _) = exec_context(
             &profile,
-            None,
+            &[],
             &tokens(secrets.clone()),
             &SigningTools::default(),
             None,
@@ -430,8 +465,8 @@ mod tests {
         let (server, _prompts) = AskpassServer::start(PathBuf::from("/usr/bin/false")).unwrap();
         let (context, session) = exec_context(
             &profile,
-            None,
-            &tokens(secrets),
+            &["https://github.com/acme/app.git".to_string()],
+            &tokens(secrets.clone()),
             &SigningTools::default(),
             Some(&server),
             true,
@@ -450,6 +485,30 @@ mod tests {
                 .any(|(key, value)| key == "GIT_ASKPASS" && value == "/usr/bin/false")
         );
         assert!(session.take_pending_tokens().is_empty());
+
+        // A local operation, or one reaching github.com over plain HTTP or
+        // another port, doesn't get the token.
+        for remote_urls in [
+            Vec::new(),
+            vec!["http://github.com/acme/app.git".to_string()],
+            vec!["https://github.com:8443/acme/app.git".to_string()],
+        ] {
+            let (context, _) = exec_context(
+                &profile,
+                &remote_urls,
+                &tokens(secrets.clone()),
+                &SigningTools::default(),
+                None,
+                true,
+            )
+            .unwrap();
+            assert!(
+                !context
+                    .config_overrides
+                    .contains(&("credential.https://github.com.helper".into(), String::new())),
+                "{remote_urls:?}"
+            );
+        }
     }
 
     #[test]
