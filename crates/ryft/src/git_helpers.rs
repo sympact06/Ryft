@@ -497,18 +497,92 @@ pub fn helper_commands(program: &Path) -> HelperCommands {
     }
 }
 
-/// `GIT_SEQUENCE_EDITOR` mode: replaces git's todo list with Ryft's plan.
+/// `GIT_SEQUENCE_EDITOR` mode: replaces git's todo list with Ryft's plan when
+/// the plan covers exactly the commits git listed. Otherwise it exits
+/// non-zero, so git aborts the rebase without changing anything.
 pub fn run_sequence_editor(todo_path: &Path) -> ExitCode {
-    let result = std::env::var_os("RYFT_REBASE_TODO")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "RYFT_REBASE_TODO is not set"))
-        .and_then(|plan| std::fs::copy(plan, todo_path).map(|_| ()));
-    match result {
+    match apply_rebase_plan(todo_path) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("ryft sequence editor: {error}");
+            // Git reports the editor's first line as the failure summary.
+            eprintln!("error: {error}");
             ExitCode::FAILURE
         }
     }
+}
+
+fn apply_rebase_plan(todo_path: &Path) -> io::Result<()> {
+    let plan_path = std::env::var_os("RYFT_REBASE_TODO")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "RYFT_REBASE_TODO is not set"))?;
+    let plan = std::fs::read_to_string(plan_path)?;
+    let todo = std::fs::read_to_string(todo_path)?;
+    if let Some(problem) = plan_mismatch(&todo, &plan) {
+        return Err(io::Error::other(problem));
+    }
+    std::fs::write(todo_path, plan)
+}
+
+/// Why Ryft's rebase `plan` doesn't fit git's `todo` list, or `None` when
+/// every commit git listed is in the plan, kept or dropped, and the plan names
+/// no other commit.
+fn plan_mismatch(todo: &str, plan: &str) -> Option<String> {
+    let listed = todo_commits(todo);
+    let planned = todo_commits(plan);
+    let short = |oid: &str| oid.chars().take(7).collect::<String>();
+    if let Some(missing) = listed
+        .iter()
+        .find(|oid| !planned.iter().any(|entry| same_commit(entry, oid)))
+    {
+        return Some(format!(
+            "The branch has commit {} that the rebase plan doesn't include, so Ryft stopped the rebase. Plan it again.",
+            short(missing)
+        ));
+    }
+    planned
+        .iter()
+        .find(|entry| !listed.iter().any(|oid| same_commit(entry, oid)))
+        .map(|extra| {
+            format!(
+                "Commit {} of the rebase plan isn't on the branch anymore, so Ryft stopped the rebase. Plan it again.",
+                short(extra)
+            )
+        })
+}
+
+/// The commit names of a rebase todo list's commit lines, in order.
+fn todo_commits(todo: &str) -> Vec<&str> {
+    todo.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let command = words.next()?;
+            let names_commit = matches!(
+                command,
+                "pick"
+                    | "p"
+                    | "reword"
+                    | "r"
+                    | "edit"
+                    | "e"
+                    | "squash"
+                    | "s"
+                    | "fixup"
+                    | "f"
+                    | "drop"
+                    | "d"
+            );
+            // `fixup -C <commit>` puts its option before the commit.
+            names_commit
+                .then(|| words.find(|word| !word.starts_with('-')))
+                .flatten()
+        })
+        .collect()
+}
+
+/// Whether two object names name the same commit; git abbreviates them in
+/// its todo list, so one may be a prefix of the other.
+fn same_commit(a: &str, b: &str) -> bool {
+    let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
+    a.len().min(b.len()) >= 4 && (a.starts_with(&b) || b.starts_with(&a))
 }
 
 /// `GIT_EDITOR` mode during an interactive rebase: supplies the new message

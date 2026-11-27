@@ -23,7 +23,8 @@ use gpui_kit::{
 };
 use ryft_config::SigningFormat;
 use ryft_git::{
-    Operation, RepoSnapshot, SequenceKind, SwitchTarget, branch_name_is_valid, tag_name_is_valid,
+    Oid, Operation, RepoSnapshot, SequenceKind, SwitchTarget, branch_name_is_valid,
+    tag_name_is_valid,
 };
 
 use crate::{
@@ -926,16 +927,31 @@ pub fn open_branch_drop(
     });
 }
 
+/// The tip of local branch `name` in the loaded snapshot: the state a
+/// confirmation shows, which the operation then requires.
+fn shown_branch_tip(repository: &Entity<Repository>, name: &str, cx: &App) -> Option<Oid> {
+    repository
+        .read(cx)
+        .snapshot()
+        .and_then(|snapshot| snapshot.local_branch(name))
+        .map(|branch| branch.oid)
+}
+
 pub fn confirm_delete_branch(
     repository: Entity<Repository>,
     name: String,
     window: &mut Window,
     cx: &mut App,
 ) {
+    let expected = shown_branch_tip(&repository, &name, cx);
     confirm_operation(
         repository,
         Confirmation::new(format!("Delete branch {name}?"), "Delete").danger(),
-        Operation::DeleteBranch { name, force: false },
+        Operation::DeleteBranch {
+            name,
+            force: false,
+            expected,
+        },
         window,
         cx,
     );
@@ -947,6 +963,7 @@ pub fn confirm_force_delete_branch(
     window: &mut Window,
     cx: &mut App,
 ) {
+    let expected = shown_branch_tip(&repository, &name, cx);
     confirm_operation(
         repository,
         Confirmation::new(
@@ -954,7 +971,11 @@ pub fn confirm_force_delete_branch(
             "Force Delete",
         )
         .danger(),
-        Operation::DeleteBranch { name, force: true },
+        Operation::DeleteBranch {
+            name,
+            force: true,
+            expected,
+        },
         window,
         cx,
     );
@@ -967,6 +988,14 @@ pub fn confirm_delete_remote_branch(
     window: &mut Window,
     cx: &mut App,
 ) {
+    let full_name = format!("refs/remotes/{remote}/{branch}");
+    let expected = repository.read(cx).snapshot().and_then(|snapshot| {
+        snapshot
+            .remote_branches
+            .iter()
+            .find(|candidate| candidate.full_name == full_name)
+            .map(|candidate| candidate.oid)
+    });
     confirm_operation(
         repository,
         Confirmation::new(
@@ -974,7 +1003,11 @@ pub fn confirm_delete_remote_branch(
             "Delete",
         )
         .danger(),
-        Operation::DeleteRemoteBranch { remote, branch },
+        Operation::DeleteRemoteBranch {
+            remote,
+            branch,
+            expected,
+        },
         window,
         cx,
     );
@@ -1074,10 +1107,17 @@ pub fn confirm_drop_stash(
     window: &mut Window,
     cx: &mut App,
 ) {
+    let expected = repository.read(cx).snapshot().and_then(|snapshot| {
+        snapshot
+            .stashes
+            .iter()
+            .find(|stash| stash.index == index)
+            .map(|stash| stash.oid)
+    });
     confirm_operation(
         repository,
         Confirmation::new(format!("Drop stash@{{{index}}}?"), "Drop").danger(),
-        Operation::StashDrop(index),
+        Operation::StashDrop { index, expected },
         window,
         cx,
     );

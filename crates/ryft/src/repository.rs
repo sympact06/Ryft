@@ -1526,7 +1526,7 @@ fn success_message(operation: &Operation, head: Option<Oid>) -> Option<String> {
         }
         Operation::RenameBranch { new, .. } => Some(format!("Renamed branch to {new}")),
         Operation::DeleteBranch { name, .. } => Some(format!("Deleted branch {name}")),
-        Operation::DeleteRemoteBranch { remote, branch } => {
+        Operation::DeleteRemoteBranch { remote, branch, .. } => {
             Some(format!("Deleted {remote}/{branch}"))
         }
         Operation::Fetch => Some("Fetched".to_string()),
@@ -1549,7 +1549,7 @@ fn success_message(operation: &Operation, head: Option<Oid>) -> Option<String> {
         Operation::StashPush { .. } => Some("Stashed changes".to_string()),
         Operation::StashApply(index) => Some(format!("Applied stash@{{{index}}}")),
         Operation::StashPop(index) => Some(format!("Popped stash@{{{index}}}")),
-        Operation::StashDrop(index) => Some(format!("Dropped stash@{{{index}}}")),
+        Operation::StashDrop { index, .. } => Some(format!("Dropped stash@{{{index}}}")),
         Operation::Continue(kind, _) => Some(format!("{} completed", kind.label())),
         Operation::Abort(kind) => Some(format!("{} aborted", kind.label())),
         Operation::Skip => Some("Skipped commit".to_string()),

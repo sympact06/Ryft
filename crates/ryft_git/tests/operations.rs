@@ -109,6 +109,7 @@ fn rename_and_delete_branches() {
         Operation::DeleteBranch {
             name: "renamed".into(),
             force: false,
+            expected: None,
         },
     )
     .unwrap();
@@ -122,6 +123,7 @@ fn rename_and_delete_branches() {
         Operation::DeleteBranch {
             name: "unmerged".into(),
             force: false,
+            expected: None,
         },
     );
     assert_eq!(command_kind(result), CommandErrorKind::NotFullyMerged);
@@ -130,6 +132,7 @@ fn rename_and_delete_branches() {
         Operation::DeleteBranch {
             name: "unmerged".into(),
             force: true,
+            expected: None,
         },
     )
     .unwrap();
@@ -197,6 +200,130 @@ fn stash_and_switch_reapplies_or_keeps_the_stash() {
     let snapshot = load_snapshot(repo.workdir()).unwrap();
     assert_eq!(snapshot.stashes.len(), 1);
     assert!(snapshot.stashes[0].message.contains("Ryft: auto-stash"));
+}
+
+fn stash_list(repo: &TestRepo) -> Vec<(ryft_git::Oid, String)> {
+    load_snapshot(repo.workdir())
+        .unwrap()
+        .stashes
+        .into_iter()
+        .map(|stash| (stash.oid, stash.message))
+        .collect()
+}
+
+#[test]
+fn stash_and_switch_restores_only_its_own_stash() {
+    let repo = diverging_branches();
+    repo.write("partial.txt", "older\n").unwrap();
+    repo.git(&["stash", "push", "-q", "-m", "Older"]).unwrap();
+    let older = stash_list(&repo);
+    assert_eq!(older.len(), 1);
+
+    // Nothing to stash: the older stash must stay where it is.
+    let outcome = run(
+        &repo,
+        Operation::StashAndSwitch(SwitchTarget::Local("other".into())),
+    )
+    .unwrap();
+    assert_eq!(outcome, OperationOutcome::Done);
+    assert_eq!(current_branch(&repo), "other");
+    assert_eq!(repo.read("partial.txt").unwrap(), "a\nb\nc\n");
+    assert_eq!(stash_list(&repo), older);
+
+    repo.write("partial.txt", "a\nb\nc\nstaged\n").unwrap();
+    repo.git(&["add", "partial.txt"]).unwrap();
+    repo.write("partial.txt", "a\nb\nc\nstaged\nunstaged\n")
+        .unwrap();
+    let outcome = run(
+        &repo,
+        Operation::StashAndSwitch(SwitchTarget::Local("main".into())),
+    )
+    .unwrap();
+    assert_eq!(outcome, OperationOutcome::Done);
+    assert_eq!(current_branch(&repo), "main");
+    assert_eq!(
+        repo.git(&["show", ":partial.txt"]).unwrap(),
+        "a\nb\nc\nstaged\n"
+    );
+    assert_eq!(
+        repo.read("partial.txt").unwrap(),
+        "a\nb\nc\nstaged\nunstaged\n"
+    );
+    assert_eq!(stash_list(&repo), older);
+}
+
+#[test]
+fn confirmed_operations_refuse_a_changed_state() {
+    let repo = base_repo();
+    let initial = repo.head().unwrap();
+    repo.git(&["switch", "-q", "-c", "topic"]).unwrap();
+    repo.write("topic.txt", "topic\n").unwrap();
+    let shown = repo.commit_all("Topic").unwrap();
+    repo.git(&["switch", "-q", "main"]).unwrap();
+    repo.git(&["branch", "-f", "topic", &initial.to_string()])
+        .unwrap();
+    let result = run(
+        &repo,
+        Operation::DeleteBranch {
+            name: "topic".into(),
+            force: true,
+            expected: Some(shown),
+        },
+    );
+    assert!(matches!(result, Err(GitError::Invalid(_))), "{result:?}");
+    assert!(
+        load_snapshot(repo.workdir())
+            .unwrap()
+            .local_branch("topic")
+            .is_some()
+    );
+    run(
+        &repo,
+        Operation::DeleteBranch {
+            name: "topic".into(),
+            force: true,
+            expected: Some(initial),
+        },
+    )
+    .unwrap();
+
+    repo.write("modified.txt", "two\n").unwrap();
+    let second = repo.commit_all("Second").unwrap();
+    let result = run(
+        &repo,
+        Operation::Reset {
+            target: initial.to_string(),
+            mode: ResetMode::Hard,
+            expected: Some(initial),
+        },
+    );
+    assert!(matches!(result, Err(GitError::Invalid(_))), "{result:?}");
+    assert_eq!(repo.head().unwrap(), second);
+
+    repo.write("modified.txt", "first stash\n").unwrap();
+    repo.git(&["stash", "push", "-q"]).unwrap();
+    let shown_stash = stash_list(&repo)[0].0;
+    repo.write("modified.txt", "second stash\n").unwrap();
+    repo.git(&["stash", "push", "-q"]).unwrap();
+    let result = run(
+        &repo,
+        Operation::StashDrop {
+            index: 0,
+            expected: Some(shown_stash),
+        },
+    );
+    assert!(matches!(result, Err(GitError::Invalid(_))), "{result:?}");
+    assert_eq!(stash_list(&repo).len(), 2);
+    run(
+        &repo,
+        Operation::StashDrop {
+            index: 1,
+            expected: Some(shown_stash),
+        },
+    )
+    .unwrap();
+    assert_eq!(stash_list(&repo).len(), 1);
+    assert_ne!(stash_list(&repo)[0].0, shown_stash);
 }
 
 fn run(repo: &TestRepo, operation: Operation) -> Result<OperationOutcome, GitError> {
@@ -722,14 +849,36 @@ fn push_publishes_new_branches_and_reports_rejections() {
     );
     assert_eq!(command_kind(result), CommandErrorKind::Rejected);
 
-    run(
-        &fixture.repo,
-        Operation::DeleteRemoteBranch {
-            remote: "origin".into(),
-            branch: "topic".into(),
-        },
-    )
-    .unwrap();
+    // Someone else moved topic since this clone last fetched it.
+    let shown = rev(&fixture.repo, "origin/topic").parse().unwrap();
+    fixture.other.git(&["fetch", "-q"]).unwrap();
+    fixture
+        .other
+        .git(&["switch", "-q", "--track", "origin/topic"])
+        .unwrap();
+    fixture.other.write("topic.txt", "theirs\n").unwrap();
+    fixture.other.commit_all("Their topic work").unwrap();
+    fixture.other.git(&["push", "-q"]).unwrap();
+    let delete = |expected| Operation::DeleteRemoteBranch {
+        remote: "origin".into(),
+        branch: "topic".into(),
+        expected: Some(expected),
+    };
+    assert!(run(&fixture.repo, delete(shown)).is_err());
+    assert_eq!(
+        fixture
+            .remote
+            .git(&["branch", "--list", "topic"])
+            .unwrap()
+            .trim(),
+        "topic"
+    );
+
+    fixture.repo.git(&["fetch", "-q"]).unwrap();
+    let fetched = rev(&fixture.repo, "origin/topic").parse().unwrap();
+    let result = run(&fixture.repo, delete(shown));
+    assert!(matches!(result, Err(GitError::Invalid(_))), "{result:?}");
+    run(&fixture.repo, delete(fetched)).unwrap();
     assert!(
         fixture
             .remote
@@ -881,7 +1030,14 @@ fn stash_push_apply_pop_and_drop() {
     assert_eq!(remaining.len(), 1);
     assert!(remaining[0].message.ends_with("First"));
 
-    run(&repo, Operation::StashDrop(0)).unwrap();
+    run(
+        &repo,
+        Operation::StashDrop {
+            index: 0,
+            expected: None,
+        },
+    )
+    .unwrap();
     assert!(load_snapshot(repo.workdir()).unwrap().stashes.is_empty());
 }
 
@@ -1172,6 +1328,7 @@ fn reset_modes_move_the_branch() {
         Operation::Reset {
             target: "HEAD~1".into(),
             mode: ResetMode::Soft,
+            expected: None,
         },
     )
     .unwrap();
@@ -1187,6 +1344,7 @@ fn reset_modes_move_the_branch() {
         Operation::Reset {
             target: "HEAD".into(),
             mode: ResetMode::Mixed,
+            expected: None,
         },
     )
     .unwrap();
@@ -1199,6 +1357,7 @@ fn reset_modes_move_the_branch() {
         Operation::Reset {
             target: first.to_string(),
             mode: ResetMode::Hard,
+            expected: Some(repo.head().unwrap()),
         },
     )
     .unwrap();

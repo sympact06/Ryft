@@ -150,6 +150,7 @@ fn hard_reset_undo_restores_head_and_modifications() {
         Operation::Reset {
             target: first.to_string(),
             mode: ResetMode::Hard,
+            expected: None,
         },
     )
     .unwrap();
@@ -236,6 +237,7 @@ fn delete_branch_undo_restores_ref_and_upstream() {
         Operation::DeleteBranch {
             name: "feature".into(),
             force: true,
+            expected: None,
         },
     )
     .unwrap();
@@ -282,7 +284,14 @@ fn stash_drop_undo_restores_the_entry() {
     repo.git(&["stash", "push", "-q", "-m", "saved"]).unwrap();
     let stash = rev_parse(&repo, "stash@{0}").unwrap();
 
-    let entry = run(&repo, Operation::StashDrop(0)).unwrap();
+    let entry = run(
+        &repo,
+        Operation::StashDrop {
+            index: 0,
+            expected: None,
+        },
+    )
+    .unwrap();
     assert!(repo.git(&["stash", "list"]).unwrap().is_empty());
 
     undo(&repo, &entry).unwrap();

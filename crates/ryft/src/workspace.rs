@@ -2638,6 +2638,7 @@ impl Workspace {
                 }
                 let operation = Operation::InteractiveRebase {
                     base: range.base,
+                    head: rebase_editor::range_head(&range),
                     entries: ryft_git::edit_entries(&range, target, action, None),
                     helpers: crate::git_helpers::helper_commands(&program),
                 };
@@ -2784,6 +2785,9 @@ impl Workspace {
             return;
         };
         let head = self.head_name(cx);
+        let expected = self
+            .repository()
+            .and_then(|repository| repository.read(cx).snapshot()?.head_oid());
         let label = self.commit_label(oid, cx);
         let (description, confirmation) = match mode {
             ResetMode::Soft => (
@@ -2805,6 +2809,7 @@ impl Workspace {
             Operation::Reset {
                 target: oid.to_string(),
                 mode,
+                expected,
             },
             window,
             cx,
@@ -2851,6 +2856,7 @@ impl Workspace {
             Operation::Reset {
                 target: "HEAD~1".to_string(),
                 mode: ResetMode::Soft,
+                expected: Some(head),
             },
             window,
             cx,

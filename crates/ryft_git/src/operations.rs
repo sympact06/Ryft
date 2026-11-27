@@ -137,13 +137,19 @@ pub enum Operation {
         old: String,
         new: String,
     },
+    /// `expected` is the tip the user confirmed deleting; the deletion is
+    /// refused when the branch points elsewhere by the time it runs.
     DeleteBranch {
         name: String,
         force: bool,
+        expected: Option<Oid>,
     },
+    /// `expected` is the remote-tracking tip the user confirmed deleting; the
+    /// push is refused when the local copy or the remote branch moved.
     DeleteRemoteBranch {
         remote: String,
         branch: String,
+        expected: Option<Oid>,
     },
     Fetch,
     /// Fetches a GitHub pull request's head into a new local branch.
@@ -165,8 +171,12 @@ pub enum Operation {
     Rebase {
         onto: String,
     },
+    /// Rewrites the commits after `base` by `entries`. `head` is the HEAD the
+    /// plan was built from: the rebase is refused when HEAD moved, and the
+    /// sequence editor refuses a todo list that doesn't match the plan.
     InteractiveRebase {
         base: Oid,
+        head: Oid,
         entries: Vec<RebaseEntry>,
         helpers: HelperCommands,
     },
@@ -184,7 +194,11 @@ pub enum Operation {
     },
     StashApply(usize),
     StashPop(usize),
-    StashDrop(usize),
+    /// `expected` is the stash the user confirmed dropping at `index`.
+    StashDrop {
+        index: usize,
+        expected: Option<Oid>,
+    },
     Continue(SequenceKind, Option<HelperCommands>),
     Abort(SequenceKind),
     Skip,
@@ -223,9 +237,11 @@ pub enum Operation {
         remote: String,
         name: String,
     },
+    /// `expected` is the HEAD the user saw when confirming the reset.
     Reset {
         target: String,
         mode: ResetMode,
+        expected: Option<Oid>,
     },
     /// Applies a partial patch of the index or working tree (hunks or lines)
     /// to the single file at `path`.
@@ -391,7 +407,7 @@ impl Operation {
             }
             Operation::RenameBranch { new, .. } => format!("Rename branch to {new}"),
             Operation::DeleteBranch { name, .. } => format!("Delete branch {name}"),
-            Operation::DeleteRemoteBranch { remote, branch } => {
+            Operation::DeleteRemoteBranch { remote, branch, .. } => {
                 format!("Delete {remote}/{branch}")
             }
             Operation::Fetch => "Fetch".into(),
@@ -406,7 +422,7 @@ impl Operation {
             Operation::StashPush { .. } => "Stash changes".into(),
             Operation::StashApply(index) => format!("Apply stash@{{{index}}}"),
             Operation::StashPop(index) => format!("Pop stash@{{{index}}}"),
-            Operation::StashDrop(index) => format!("Drop stash@{{{index}}}"),
+            Operation::StashDrop { index, .. } => format!("Drop stash@{{{index}}}"),
             Operation::Continue(kind, _) => format!("Continue {}", kind.label().to_lowercase()),
             Operation::Abort(kind) => format!("Abort {}", kind.label().to_lowercase()),
             Operation::Skip => "Skip commit".into(),
@@ -532,32 +548,60 @@ impl Operation {
             }
             Operation::StashAndSwitch(target) => {
                 let message = format!("Ryft: auto-stash before switching to {target}");
+                let previous = resolve(&location.workdir, "refs/stash")?;
                 runner.run(&["stash", "push", "-u", "-m", &message])?;
+                // Without local changes `stash push` saves nothing and still succeeds.
+                let stash =
+                    resolve(&location.workdir, "refs/stash")?.filter(|top| Some(*top) != previous);
                 let arguments = switch_args(target);
                 let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
                 if let Err(error) = runner.run(&arguments) {
-                    if let Err(restore) = runner.run(&["stash", "pop"]) {
+                    if let Some(stash) = stash
+                        && let Err(restore) = restore_stash(&mut runner, &location.workdir, stash)
+                    {
                         tracing::warn!("couldn't restore the auto-stash: {restore}");
                     }
                     return Err(error);
                 }
-                match runner.run(&["stash", "pop"]) {
-                    Ok(_) => {}
-                    Err(error) if error.command_kind() == Some(CommandErrorKind::Conflict) => {
-                        return Ok(OperationOutcome::StashPopConflicted);
+                if let Some(stash) = stash {
+                    match restore_stash(&mut runner, &location.workdir, stash) {
+                        Ok(()) => {}
+                        Err(error) if error.command_kind() == Some(CommandErrorKind::Conflict) => {
+                            return Ok(OperationOutcome::StashPopConflicted);
+                        }
+                        Err(error) => return Err(error),
                     }
-                    Err(error) => return Err(error),
                 }
             }
             Operation::RenameBranch { old, new } => {
                 runner.run(&["branch", "-m", old, new])?;
             }
-            Operation::DeleteBranch { name, force } => {
+            Operation::DeleteBranch {
+                name,
+                force,
+                expected,
+            } => {
+                let reference = format!("refs/heads/{name}");
+                require_unchanged(&location.workdir, &reference, *expected, name)?;
                 runner.run(&["branch", if *force { "-D" } else { "-d" }, name])?;
             }
-            Operation::DeleteRemoteBranch { remote, branch } => {
-                runner.run(&["push", "--progress", remote, "--delete", branch])?;
-            }
+            Operation::DeleteRemoteBranch {
+                remote,
+                branch,
+                expected,
+            } => match expected {
+                Some(expected) => {
+                    let tracking = format!("refs/remotes/{remote}/{branch}");
+                    let label = format!("{remote}/{branch}");
+                    require_unchanged(&location.workdir, &tracking, Some(*expected), &label)?;
+                    // The lease makes the remote refuse when its branch moved too.
+                    let lease = format!("--force-with-lease=refs/heads/{branch}:{expected}");
+                    runner.run(&["push", "--progress", &lease, remote, "--delete", branch])?;
+                }
+                None => {
+                    runner.run(&["push", "--progress", remote, "--delete", branch])?;
+                }
+            },
             Operation::CreateTag {
                 name,
                 target,
@@ -587,7 +631,12 @@ impl Operation {
                 let reference = format!("refs/tags/{name}");
                 runner.run(&["push", "--progress", remote, "--delete", &reference])?;
             }
-            Operation::Reset { target, mode } => {
+            Operation::Reset {
+                target,
+                mode,
+                expected,
+            } => {
+                require_unchanged(&location.workdir, "HEAD", *expected, "The current branch")?;
                 runner.run(&["reset", "-q", mode.flag(), target])?;
             }
             Operation::ApplyPatch { patch, kind, .. } => {
@@ -646,9 +695,16 @@ impl Operation {
             }
             Operation::InteractiveRebase {
                 base,
+                head,
                 entries,
                 helpers,
             } => {
+                if resolve(&location.workdir, "HEAD")? != Some(*head) {
+                    return Err(GitError::Invalid(
+                        "The branch changed after you planned the rebase, so Ryft didn't start it. Plan it again."
+                            .to_string(),
+                    ));
+                }
                 let (todo_path, reword_directory) = write_rebase_plan(&location.git_dir, entries)?;
                 let base = base.to_string();
                 runner.run_with(
@@ -711,7 +767,12 @@ impl Operation {
             Operation::StashPop(index) => {
                 runner.run(&["stash", "pop", &format!("stash@{{{index}}}")])?;
             }
-            Operation::StashDrop(index) => {
+            Operation::StashDrop { index, expected } => {
+                if let Some(expected) = expected
+                    && stash_oids(&location.workdir)?.get(*index) != Some(expected)
+                {
+                    return Err(changed_since_confirmed(&format!("stash@{{{index}}}")));
+                }
                 runner.run(&["stash", "drop", &format!("stash@{{{index}}}")])?;
             }
             Operation::Continue(kind, helpers) => {
@@ -918,6 +979,73 @@ pub fn ignore_patterns(path: &str) -> Vec<(String, String)> {
         ));
     }
     patterns
+}
+
+/// The commit `reference` points at, or `None` when it doesn't exist.
+fn resolve(workdir: &Path, reference: &str) -> Result<Option<Oid>, GitError> {
+    match git2::Repository::open(workdir)?.refname_to_id(reference) {
+        Ok(oid) => Ok(Some(oid)),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The stash commits from `stash@{0}` down.
+fn stash_oids(workdir: &Path) -> Result<Vec<Oid>, GitError> {
+    let mut repository = git2::Repository::open(workdir)?;
+    let mut oids = Vec::new();
+    repository.stash_foreach(|_, _, oid| {
+        oids.push(*oid);
+        true
+    })?;
+    Ok(oids)
+}
+
+fn changed_since_confirmed(what: &str) -> GitError {
+    GitError::Invalid(format!(
+        "{what} changed after you confirmed, so Ryft left it alone. Check it and try again."
+    ))
+}
+
+/// Refuses to continue when `reference` no longer points at `expected`, the
+/// state the user confirmed. `None` means the confirmation showed no state.
+fn require_unchanged(
+    workdir: &Path,
+    reference: &str,
+    expected: Option<Oid>,
+    what: &str,
+) -> Result<(), GitError> {
+    match expected {
+        Some(expected) if resolve(workdir, reference)? != Some(expected) => {
+            Err(changed_since_confirmed(what))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Applies the stash commit `stash` with its staged changes, then drops the
+/// stash entry that holds it. A conflicting apply keeps the entry.
+fn restore_stash(runner: &mut Runner, workdir: &Path, stash: Oid) -> Result<(), GitError> {
+    let oid = stash.to_string();
+    match runner.run(&["stash", "apply", "--index", &oid]) {
+        Ok(_) => {}
+        // The staged changes don't fit the new branch's index; git touched
+        // nothing, so restore them as unstaged changes instead.
+        Err(GitError::Command(error)) if error.stderr.contains("Try without --index") => {
+            runner.run(&["stash", "apply", &oid])?;
+        }
+        Err(error) => return Err(error),
+    }
+    match stash_oids(workdir)?
+        .iter()
+        .position(|entry| *entry == stash)
+    {
+        Some(index) => {
+            runner.run(&["stash", "drop", "-q", &format!("stash@{{{index}}}")])?;
+        }
+        None => tracing::warn!("the auto-stash {oid} was already dropped"),
+    }
+    Ok(())
 }
 
 fn write_rebase_plan(

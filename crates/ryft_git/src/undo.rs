@@ -280,7 +280,7 @@ pub fn prepare_undo(
         Operation::StashPush { .. } => Some(Before::StashPush {
             top: optional_ref(&repository, "refs/stash")?,
         }),
-        Operation::StashDrop(index) => stash_entries(&mut repository)?
+        Operation::StashDrop { index, .. } => stash_entries(&mut repository)?
             .into_iter()
             .nth(*index)
             .map(|(oid, message)| Before::StashDrop { oid, message }),

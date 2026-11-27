@@ -47,6 +47,8 @@ struct RebaseRow {
 /// The plan for an interactive rebase of the commits after `base`, oldest first.
 pub struct RebaseEditor {
     base: Oid,
+    /// The HEAD the plan was built from: its newest commit.
+    head: Oid,
     rows: Vec<RebaseRow>,
 }
 
@@ -57,6 +59,7 @@ impl RebaseEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let head = commits.last().map_or(base, |commit| commit.oid);
         let rows = commits
             .into_iter()
             .map(|commit| {
@@ -73,7 +76,7 @@ impl RebaseEditor {
                 }
             })
             .collect();
-        Self { base, rows }
+        Self { base, head, rows }
     }
 
     fn set_action(&mut self, ix: usize, action: RebaseAction, cx: &mut Context<Self>) {
@@ -273,6 +276,7 @@ pub fn open_rebase_editor(
                 };
                 let operation = Operation::InteractiveRebase {
                     base: editor.base,
+                    head: editor.head,
                     entries: editor.entries(cx),
                     helpers: helper_commands(&program),
                 };
@@ -332,6 +336,7 @@ pub fn open_reword_dialog(
                 };
                 let operation = Operation::InteractiveRebase {
                     base: range.base,
+                    head: range_head(&range),
                     entries: edit_entries(&range, target, RebaseAction::Reword, Some(message)),
                     helpers: helper_commands(&program),
                 };
@@ -339,6 +344,12 @@ pub fn open_reword_dialog(
                 true
             })
     });
+}
+
+/// The HEAD `range` was loaded from: its newest commit. An edit planned from
+/// `range` is refused once HEAD moved past it.
+pub fn range_head(range: &EditRange) -> Oid {
+    range.commits.last().map_or(range.base, |commit| commit.oid)
 }
 
 #[cfg(test)]

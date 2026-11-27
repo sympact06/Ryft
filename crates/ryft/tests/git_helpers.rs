@@ -294,6 +294,7 @@ fn interactive_rebase_follows_the_plan_through_the_editors() {
         &repo,
         Operation::InteractiveRebase {
             base,
+            head: four,
             entries: vec![
                 entry(
                     RebaseAction::Reword,
@@ -336,6 +337,7 @@ fn reword_still_applies_after_resolving_a_conflict() {
         &repo,
         Operation::InteractiveRebase {
             base,
+            head: three,
             entries: vec![
                 entry(RebaseAction::Drop, one, "One", None),
                 entry(RebaseAction::Pick, two, "Two", None),
@@ -397,6 +399,7 @@ fn commit_menu_edits_rewrite_the_branch() {
             &repo,
             Operation::InteractiveRebase {
                 base: range.base,
+                head: range.commits.last().unwrap().oid,
                 entries: edit_entries(&range, target, action, message.map(str::to_string)),
                 helpers: helpers.clone(),
             },
@@ -424,4 +427,65 @@ fn commit_menu_edits_rewrite_the_branch() {
     );
     assert_eq!(subjects(&repo), vec!["Two and three", "One"]);
     assert!(repo.read("three.txt").is_ok());
+}
+
+#[test]
+fn interactive_rebase_refuses_a_plan_the_branch_outgrew() {
+    let repo = TestRepo::new().unwrap();
+    repo.write("base.txt", "base\n").unwrap();
+    let base = repo.commit_all("Base").unwrap();
+    repo.write("one.txt", "one\n").unwrap();
+    let one = repo.commit_all("One").unwrap();
+    repo.write("two.txt", "two\n").unwrap();
+    let two = repo.commit_all("Two").unwrap();
+    let helpers = helper_commands(&askpass_program());
+    let plan = |head| Operation::InteractiveRebase {
+        base,
+        head,
+        entries: vec![
+            entry(RebaseAction::Pick, one, "One", None),
+            entry(RebaseAction::Drop, two, "Two", None),
+        ],
+        helpers: helpers.clone(),
+    };
+
+    // A commit made after the plan was built would be lost by replaying it.
+    repo.write("three.txt", "three\n").unwrap();
+    let three = repo.commit_all("Three").unwrap();
+    let result = rebase(&repo, plan(two));
+    assert!(matches!(result, Err(GitError::Invalid(_))), "{result:?}");
+    assert_eq!(subjects(&repo), vec!["Three", "Two", "One", "Base"]);
+
+    // The sequence editor checks git's own list too, whatever HEAD claims.
+    match rebase(&repo, plan(three)) {
+        Err(GitError::Command(error)) => assert!(
+            error.summary.contains("doesn't include"),
+            "{}",
+            error.summary
+        ),
+        other => panic!("expected the editor to refuse the plan, got {other:?}"),
+    }
+    assert_eq!(subjects(&repo), vec!["Three", "Two", "One", "Base"]);
+    assert_eq!(repo.head().unwrap(), three);
+    assert_eq!(
+        load_snapshot(repo.workdir()).unwrap().state,
+        SequenceState::Clean
+    );
+
+    rebase(
+        &repo,
+        Operation::InteractiveRebase {
+            base,
+            head: three,
+            entries: vec![
+                entry(RebaseAction::Pick, one, "One", None),
+                entry(RebaseAction::Drop, two, "Two", None),
+                entry(RebaseAction::Pick, three, "Three", None),
+            ],
+            helpers,
+        },
+    )
+    .unwrap();
+    assert_eq!(subjects(&repo), vec!["Three", "One", "Base"]);
+    assert!(repo.read("two.txt").is_err());
 }
