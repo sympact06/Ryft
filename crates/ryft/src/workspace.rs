@@ -2978,8 +2978,8 @@ impl Workspace {
         }
     }
 
-    /// One tab per open repository, and a button that shows the welcome
-    /// screen to open another; nothing while no repository is open.
+    /// One tab per open repository; nothing while no repository is open.
+    /// New tabs open with ⌘T or File → New Tab.
     fn render_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         use gpui_kit::{
             assets::IconName,
@@ -3056,15 +3056,7 @@ impl Workspace {
                         }
                     })
                     .log_err();
-            })
-            .suffix(
-                Button::new("tab-new")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Plus)
-                    .tooltip("New Tab")
-                    .on_click(cx.listener(|this, _, window, cx| this.show_home(window, cx))),
-            );
+            });
         Some(bar.into_any_element())
     }
 
