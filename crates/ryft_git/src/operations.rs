@@ -1,7 +1,7 @@
 use std::{
     ffi::{OsStr, OsString},
     fmt, fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
 };
 
@@ -1099,14 +1099,26 @@ pub fn clone_repository(
     context: &ExecContext,
     options: RunOptions,
 ) -> Result<PathBuf, GitError> {
-    let destination = parent.join(directory_name);
-    if destination.exists() {
+    let mut components = Path::new(directory_name).components();
+    let single_component = matches!(components.next(), Some(Component::Normal(_)))
+        && components.next().is_none()
+        && !directory_name.contains(['/', '\\']);
+    if !single_component {
         return Err(GitError::Invalid(format!(
-            "{} already exists",
-            destination.display()
+            "“{directory_name}” isn't a valid folder name"
         )));
     }
+    let destination = parent.join(directory_name);
     fs::create_dir_all(parent)?;
+    // Creating the folder exclusively makes it Ryft's, so a failed clone can
+    // remove it without touching anything that was there before.
+    if let Err(error) = fs::create_dir(&destination) {
+        return Err(if error.kind() == std::io::ErrorKind::AlreadyExists {
+            GitError::Invalid(format!("{} already exists", destination.display()))
+        } else {
+            error.into()
+        });
+    }
     let result = git.run(
         parent,
         &[
@@ -1114,16 +1126,14 @@ pub fn clone_repository(
             OsStr::new("--progress"),
             OsStr::new("--recurse-submodules"),
             OsStr::new(url),
-            OsStr::new(directory_name),
+            destination.as_os_str(),
         ],
         context,
         options,
     );
     // A cancelled clone is killed before git can remove its partial checkout.
     if let Err(error) = result {
-        if destination.exists()
-            && let Err(cleanup) = fs::remove_dir_all(&destination)
-        {
+        if let Err(cleanup) = fs::remove_dir_all(&destination) {
             tracing::warn!("couldn't remove {}: {cleanup}", destination.display());
         }
         return Err(error);

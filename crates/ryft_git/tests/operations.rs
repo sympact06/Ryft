@@ -959,6 +959,48 @@ fn cancelled_clone_reports_cancelled() {
 }
 
 #[test]
+fn clone_never_removes_a_folder_it_did_not_create() {
+    let source = remote_with_history(5);
+    let parent = tempfile::tempdir().unwrap();
+    let existing = parent.path().join("copy");
+    std::fs::create_dir(&existing).unwrap();
+    std::fs::write(existing.join("keep.txt"), "mine\n").unwrap();
+    let clone = |name: &str, url: &str| {
+        clone_repository(
+            &source.git,
+            parent.path(),
+            url,
+            name,
+            &source.context(),
+            RunOptions::default(),
+        )
+    };
+    let url = file_url(source.workdir());
+    match clone("copy", &url) {
+        Err(GitError::Invalid(message)) => assert!(message.ends_with("already exists")),
+        other => panic!("expected an existing destination error, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_to_string(existing.join("keep.txt")).unwrap(),
+        "mine\n"
+    );
+
+    for name in ["", ".", "..", "a/b", "a\\b", "../copy", "/tmp"] {
+        match clone(name, &url) {
+            Err(GitError::Invalid(message)) => {
+                assert!(message.contains("isn't a valid folder name"), "{message}")
+            }
+            other => panic!("expected {name:?} to be refused, got {other:?}"),
+        }
+    }
+    assert!(existing.join("keep.txt").exists());
+
+    let missing = parent.path().join("no-such-repository");
+    assert!(clone("failed", &file_url(&missing)).is_err());
+    assert!(!parent.path().join("failed").exists());
+}
+
+#[test]
 fn init_creates_a_repository_on_the_requested_branch() {
     let repo = TestRepo::new().unwrap();
     let parent = tempfile::tempdir().unwrap();
