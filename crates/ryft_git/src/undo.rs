@@ -1,6 +1,13 @@
-use std::{collections::BTreeMap, ffi::OsStr, fs, io, path::Path};
+use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
+    fs,
+    io::{self, Write as _},
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
-use git2::{ConfigLevel, ErrorCode, ObjectType, Oid, Repository, RepositoryState, StatusOptions};
+use git2::{ConfigLevel, Delta, ErrorCode, ObjectType, Oid, Repository, RepositoryState, Tree};
 
 use crate::{
     ExecContext, GitCli, GitError, Operation, PatchKind, RepoLocation, ResetMode, RunOptions,
@@ -8,11 +15,20 @@ use crate::{
 
 const MAX_SAVED_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Refs that keep the objects of live undo entries from being pruned. They
+/// last one session: entries release theirs as they leave the undo and redo
+/// stacks, and [`clear_undo_pins`] drops what an earlier session left.
+const PIN_REFS: &str = "refs/ryft/undo";
+
+static NEXT_PIN: AtomicU64 = AtomicU64::new(0);
+
 /// A finished Git operation that can be reverted and reapplied.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UndoEntry {
     label: String,
     change: Change,
+    /// The ref prefix pinning the objects `change` refers to.
+    pin: Option<String>,
 }
 
 /// The repository state captured before an operation runs; `finish` turns it
@@ -218,13 +234,7 @@ pub fn prepare_undo(
             ..
         } => match head_position(&repository)? {
             (branch, Some(oid)) => {
-                let output = run_git(git, location, context, &["stash", "create"])?;
-                let saved = output.trim();
-                let saved = if saved.is_empty() {
-                    None
-                } else {
-                    Some(Oid::from_str(saved)?)
-                };
+                let saved = stash_create(git, location, context)?;
                 Some(Before::HardReset { branch, oid, saved })
             }
             (_, None) => None,
@@ -267,15 +277,16 @@ pub fn prepare_undo(
             &repository,
             &location.workdir,
             tracked.iter().chain(untracked),
+            "discard anything",
         )?,
         Operation::ApplyPatch {
             kind: PatchKind::Discard,
             path,
             ..
-        } => files_before(&repository, &location.workdir, [path])?,
+        } => files_before(&repository, &location.workdir, [path], "discard anything")?,
         Operation::IgnorePath { .. } => {
             let gitignore = String::from(".gitignore");
-            files_before(&repository, &location.workdir, [&gitignore])?
+            files_before(&repository, &location.workdir, [&gitignore], "change it")?
         }
         Operation::StashPush { .. } => Some(Before::StashPush {
             top: optional_ref(&repository, "refs/stash")?,
@@ -427,10 +438,66 @@ impl PendingUndo {
                     .then_some(Change::Config(changes))
             }
         };
-        Ok(change.map(|change| UndoEntry {
+        let Some(change) = change else {
+            return Ok(None);
+        };
+        let pin = pin(&repository, &change)?;
+        Ok(Some(UndoEntry {
             label: self.label,
             change,
+            pin,
         }))
+    }
+}
+
+impl Change {
+    /// The objects reverting or reapplying this change reads, any of which
+    /// may be unreachable from refs: blobs, then everything else.
+    fn objects(&self) -> (Vec<Oid>, Vec<Oid>) {
+        let mut blobs = Vec::new();
+        let mut objects = Vec::new();
+        match self {
+            Change::Head { before, after, .. } => {
+                objects.extend(*before);
+                objects.push(*after);
+            }
+            Change::HardReset {
+                before,
+                after,
+                saved,
+                ..
+            } => {
+                objects.extend([*before, *after]);
+                objects.extend(*saved);
+            }
+            Change::Checkout {
+                before,
+                after,
+                created,
+            } => {
+                for target in [before, after] {
+                    if let HeadTarget::Detached(oid) = target {
+                        objects.push(*oid);
+                    }
+                }
+                objects.extend(created.iter().map(|branch| branch.oid));
+            }
+            Change::Refs { refs, .. } => {
+                for change in refs {
+                    objects.extend(change.before);
+                    objects.extend(change.after);
+                }
+            }
+            Change::Files(changes) => {
+                for change in changes {
+                    blobs.extend(change.before.map(|saved| saved.blob));
+                    blobs.extend(change.after.map(|saved| saved.blob));
+                }
+            }
+            Change::StashPush { oid } | Change::StashDrop { oid, .. } => objects.push(*oid),
+            Change::RenameBranch { .. } | Change::Remote { .. } | Change::Config(_) => {}
+        }
+        (blobs, objects)
     }
 }
 
@@ -501,6 +568,11 @@ impl UndoEntry {
             } => {
                 let (expected, target) = direction.sides(*before, Some(*after));
                 require(head_position(&repository)? == (branch.clone(), expected))?;
+                if *mode == HeadMode::Mixed {
+                    // The mixed reset left the index matching HEAD; anything
+                    // staged since then would be lost.
+                    require(!has_staged_changes(&repository)?)?;
+                }
                 match (target, branch) {
                     (Some(target), Some(branch)) if expected.is_none() => {
                         run(&["update-ref", &branch_ref(branch), &target.to_string(), ""])
@@ -520,13 +592,54 @@ impl UndoEntry {
             } => {
                 let (expected, target) = direction.sides(*before, *after);
                 require(head_position(&repository)? == (branch.clone(), Some(expected)))?;
-                if direction == Direction::Undo {
-                    require(!has_tracked_changes(&repository)?)?;
+                // The index and tracked files must be exactly as this entry
+                // left them: clean after the reset, holding the saved changes
+                // after undoing it.
+                let recorded = match direction {
+                    Direction::Undo => None,
+                    Direction::Redo => saved.map(|saved| stash_trees(&repository, saved)),
+                };
+                let current = stash_create(git, location, context)?
+                    .map(|current| stash_trees(&repository, current));
+                require(current.transpose()? == recorded.transpose()?)?;
+
+                let commit_tree =
+                    |oid: Oid| repository.find_commit(oid).and_then(|commit| commit.tree());
+                let head = commit_tree(expected)?;
+                let mut known = vec![head.clone()];
+                let mut incoming = vec![commit_tree(target)?];
+                if let Some(saved) = saved {
+                    let saved = repository.find_commit(*saved)?;
+                    match direction {
+                        // The entry keeps the changes redo replaces.
+                        Direction::Redo => known.extend([saved.tree()?, saved.parent(1)?.tree()?]),
+                        // Undo writes them back after the reset.
+                        Direction::Undo => incoming.push(saved.tree()?),
+                    }
                 }
+                for tree in &incoming {
+                    require(!untracked_in_the_way(
+                        &repository,
+                        &location.workdir,
+                        &known,
+                        &head,
+                        tree,
+                    )?)?;
+                }
+
                 run(&["reset", "-q", "--hard", &target.to_string()])?;
                 match saved {
                     Some(saved) if direction == Direction::Undo => {
-                        run(&["stash", "apply", "--index", &saved.to_string()])
+                        let saved = saved.to_string();
+                        if let Err(error) = run(&["stash", "apply", "--index", &saved]) {
+                            let message = format!("Changes from before “{}”", self.label);
+                            run(&["stash", "store", "-m", &message, &saved])?;
+                            return Err(GitError::Invalid(format!(
+                                "Ryft couldn't put back your changes from before “{}”, so it kept them in the stash list: {error}",
+                                self.label
+                            )));
+                        }
+                        Ok(())
                     }
                     _ => Ok(()),
                 }
@@ -853,20 +966,195 @@ fn stash_entries(repository: &mut Repository) -> Result<Vec<(Oid, String)>, GitE
     Ok(entries)
 }
 
-fn has_tracked_changes(repository: &Repository) -> Result<bool, GitError> {
-    let mut options = StatusOptions::new();
-    options.include_untracked(false).include_ignored(false);
-    Ok(!repository.statuses(Some(&mut options))?.is_empty())
+/// Runs `git stash create`: a commit of the index and tracked files, or
+/// `None` when they match HEAD.
+fn stash_create(
+    git: &GitCli,
+    location: &RepoLocation,
+    context: &ExecContext,
+) -> Result<Option<Oid>, GitError> {
+    let output = run_git(git, location, context, &["stash", "create"])?;
+    match output.trim() {
+        "" => Ok(None),
+        oid => Ok(Some(Oid::from_str(oid)?)),
+    }
+}
+
+/// The index tree and working-tree tree a `git stash create` commit holds.
+fn stash_trees(repository: &Repository, stash: Oid) -> Result<(Oid, Oid), GitError> {
+    let commit = repository.find_commit(stash)?;
+    Ok((commit.parent(1)?.tree_id(), commit.tree_id()))
+}
+
+fn has_staged_changes(repository: &Repository) -> Result<bool, GitError> {
+    let head = repository.head()?.peel_to_tree()?;
+    let diff = repository.diff_tree_to_index(Some(&head), None, None)?;
+    Ok(diff.deltas().len() > 0)
+}
+
+/// Whether one of `trees` has a file or submodule at `path`.
+fn in_trees(trees: &[Tree], path: &Path) -> bool {
+    trees.iter().any(|tree| {
+        tree.get_path(path)
+            .is_ok_and(|entry| entry.kind() != Some(ObjectType::Tree))
+    })
+}
+
+/// Whether checking out `target` in place of `head` would overwrite a file
+/// none of the `known` trees has (an untracked or ignored file): one at a
+/// path `target` adds, one inside a directory `target` turns into a file, or
+/// one where `target` needs a directory.
+fn untracked_in_the_way(
+    repository: &Repository,
+    workdir: &Path,
+    known: &[Tree],
+    head: &Tree,
+    target: &Tree,
+) -> Result<bool, GitError> {
+    let diff = repository.diff_tree_to_tree(Some(head), Some(target), None)?;
+    for delta in diff.deltas() {
+        let Some(path) = delta.new_file().path() else {
+            continue;
+        };
+        if delta.status() != Delta::Added || in_trees(known, path) {
+            continue;
+        }
+        let mut ancestor = path.parent();
+        while let Some(directory) = ancestor.filter(|directory| !directory.as_os_str().is_empty()) {
+            if fs::symlink_metadata(workdir.join(directory))
+                .is_ok_and(|metadata| !metadata.is_dir())
+                && !in_trees(known, directory)
+            {
+                return Ok(true);
+            }
+            ancestor = directory.parent();
+        }
+        match fs::symlink_metadata(workdir.join(path)) {
+            Ok(metadata) if metadata.is_dir() => {
+                if holds_untracked(workdir, known, path)? {
+                    return Ok(true);
+                }
+            }
+            Ok(_) => return Ok(true),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the directory at `directory` holds a file none of the `known`
+/// trees has.
+fn holds_untracked(workdir: &Path, known: &[Tree], directory: &Path) -> Result<bool, GitError> {
+    for entry in fs::read_dir(workdir.join(directory))? {
+        let entry = entry?;
+        let path = directory.join(entry.file_name());
+        if in_trees(known, &path) {
+            continue;
+        }
+        if !entry.file_type()?.is_dir() || holds_untracked(workdir, known, &path)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The pins of the worktree `repository` was opened in; linked worktrees
+/// share refs, so each keeps its own.
+fn pin_root(repository: &Repository) -> Result<String, GitError> {
+    if !repository.is_worktree() {
+        return Ok(format!("{PIN_REFS}/main"));
+    }
+    let name = repository
+        .path()
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let root = format!("{PIN_REFS}/worktrees/{name}");
+    if git2::Reference::is_valid_name(&format!("{root}/pin")) {
+        Ok(root)
+    } else {
+        let hash = Oid::hash_object(ObjectType::Blob, name.as_bytes())?;
+        Ok(format!("{PIN_REFS}/worktrees/{hash}"))
+    }
+}
+
+/// Points refs at the objects `change` needs so `git gc` keeps them; returns
+/// their common prefix.
+fn pin(repository: &Repository, change: &Change) -> Result<Option<String>, GitError> {
+    let (blobs, objects) = change.objects();
+    if blobs.is_empty() && objects.is_empty() {
+        return Ok(None);
+    }
+    let prefix = format!(
+        "{}/{:x}-{}",
+        pin_root(repository)?,
+        std::process::id(),
+        NEXT_PIN.fetch_add(1, Ordering::Relaxed)
+    );
+    for oid in objects {
+        repository.reference(&format!("{prefix}/{oid}"), oid, true, "Ryft undo")?;
+    }
+    if !blobs.is_empty() {
+        let mut tree = repository.treebuilder(None)?;
+        for blob in blobs {
+            tree.insert(blob.to_string(), blob, 0o100644)?;
+        }
+        repository.reference(&format!("{prefix}/files"), tree.write()?, true, "Ryft undo")?;
+    }
+    Ok(Some(prefix))
+}
+
+/// Lets Git prune the objects `entries` kept; call once they have left the
+/// undo and redo stacks.
+pub fn release_undo_pins(workdir: &Path, entries: &[UndoEntry]) -> Result<(), GitError> {
+    let repository = Repository::open(workdir)?;
+    for prefix in entries.iter().filter_map(|entry| entry.pin.as_deref()) {
+        delete_refs(&repository, &format!("{prefix}/*"))?;
+    }
+    Ok(())
+}
+
+/// Removes the pins an earlier session left in this worktree; undo entries
+/// live only as long as the session that recorded them.
+pub fn clear_undo_pins(workdir: &Path) -> Result<(), GitError> {
+    let repository = Repository::open(workdir)?;
+    delete_refs(&repository, &format!("{}/*", pin_root(&repository)?))
+}
+
+fn delete_refs(repository: &Repository, glob: &str) -> Result<(), GitError> {
+    let names = repository
+        .references_glob(glob)?
+        .names()
+        .map(|name| name.map(str::to_string))
+        .collect::<Result<Vec<_>, _>>()?;
+    for name in names {
+        repository.find_reference(&name)?.delete()?;
+    }
+    Ok(())
 }
 
 fn files_before<'a>(
     repository: &Repository,
     workdir: &Path,
     paths: impl IntoIterator<Item = &'a String>,
+    refused: &str,
 ) -> Result<Option<Before>, GitError> {
     let mut files = Vec::new();
     for path in paths {
         let Some(state) = file_state(repository, workdir, path, Capture::Store)? else {
+            // These operations leave directories (submodules) alone, but a
+            // file too large to copy would be gone for good.
+            if fs::symlink_metadata(workdir.join(path)).is_ok_and(|metadata| metadata.is_file()) {
+                return Err(GitError::Invalid(format!(
+                    "Ryft can't keep an undo copy of {path} (over {} MB), so it didn't {refused}.",
+                    MAX_SAVED_FILE_BYTES / (1024 * 1024)
+                )));
+            }
             return Ok(None);
         };
         files.push((path.clone(), state));
@@ -906,6 +1194,8 @@ fn file_state(
     Ok(Some(Some(SavedFile { blob, kind })))
 }
 
+/// Puts `state` at `path`. A replacement is written next to the file first
+/// and renamed over it, so the current file stays until it is ready.
 fn write_file_state(
     repository: &Repository,
     workdir: &Path,
@@ -913,25 +1203,30 @@ fn write_file_state(
     state: Option<SavedFile>,
 ) -> Result<(), GitError> {
     let full = workdir.join(path);
-    match fs::remove_file(&full) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
     let Some(saved) = state else {
-        return Ok(());
+        return match fs::remove_file(&full) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        };
     };
-    if let Some(parent) = full.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let parent = full.parent().unwrap_or(workdir);
+    fs::create_dir_all(parent)?;
     let blob = repository.find_blob(saved.blob)?;
-    match saved.kind {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".ryft-undo-");
+    let replacement = match saved.kind {
         FileKind::Regular { executable } => {
-            fs::write(&full, blob.content())?;
-            set_executable(&full, executable)?;
+            let mut file = builder.tempfile_in(parent)?;
+            file.write_all(blob.content())?;
+            set_executable(file.path(), executable)?;
+            file.into_temp_path()
         }
-        FileKind::Symlink => write_symlink(&full, blob.content())?,
-    }
+        FileKind::Symlink => builder
+            .make_in(parent, |temp| write_symlink(temp, blob.content()))?
+            .into_temp_path(),
+    };
+    replacement.persist(&full).map_err(|error| error.error)?;
     Ok(())
 }
 

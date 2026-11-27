@@ -1,6 +1,6 @@
 use ryft_git::{
     GitError, Oid, Operation, OperationOutcome, ResetMode, RunOptions, SwitchTarget, UndoEntry,
-    prepare_undo, test_support::TestRepo,
+    clear_undo_pins, prepare_undo, release_undo_pins, test_support::TestRepo,
 };
 
 fn run(repo: &TestRepo, operation: Operation) -> Option<UndoEntry> {
@@ -391,4 +391,210 @@ fn undo_refuses_when_the_repository_changed() {
         other => panic!("unexpected result {other:?}"),
     }
     assert_eq!(repo.head().unwrap(), latest);
+}
+
+fn assert_refused(result: Result<OperationOutcome, GitError>) {
+    match result {
+        Err(GitError::Invalid(message)) => assert!(message.contains("changed since"), "{message}"),
+        other => panic!("unexpected result {other:?}"),
+    }
+}
+
+fn hard_reset(repo: &TestRepo, target: Oid) -> UndoEntry {
+    run(
+        repo,
+        Operation::Reset {
+            target: target.to_string(),
+            mode: ResetMode::Hard,
+            expected: None,
+        },
+    )
+    .unwrap()
+}
+
+fn pins(repo: &TestRepo) -> Vec<String> {
+    repo.git(&["for-each-ref", "--format=%(refname)", "refs/ryft/"])
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn hard_reset_redo_keeps_edits_made_after_undo() {
+    let repo = committed_repo();
+    let first = repo.head().unwrap();
+    repo.write("a.txt", "two\n").unwrap();
+    let second = repo.commit_all("Second").unwrap();
+    let entry = hard_reset(&repo, first);
+    undo(&repo, &entry).unwrap();
+
+    repo.write("a.txt", "edited\n").unwrap();
+    assert_refused(redo(&repo, &entry));
+    assert_eq!(repo.head().unwrap(), second);
+    assert_eq!(repo.read("a.txt").unwrap(), "edited\n");
+
+    // Staging the edit doesn't make it safe to throw away either.
+    repo.git(&["add", "a.txt"]).unwrap();
+    assert_refused(redo(&repo, &entry));
+    assert_eq!(repo.read("a.txt").unwrap(), "edited\n");
+}
+
+#[test]
+fn hard_reset_redo_keeps_edits_to_restored_changes() {
+    let repo = committed_repo();
+    let first = repo.head().unwrap();
+    repo.write("a.txt", "two\n").unwrap();
+    let second = repo.commit_all("Second").unwrap();
+    repo.write("a.txt", "local\n").unwrap();
+    let entry = hard_reset(&repo, first);
+    undo(&repo, &entry).unwrap();
+    assert_eq!(repo.read("a.txt").unwrap(), "local\n");
+
+    repo.write("a.txt", "local, edited\n").unwrap();
+    assert_refused(redo(&repo, &entry));
+    assert_eq!(repo.head().unwrap(), second);
+    assert_eq!(repo.read("a.txt").unwrap(), "local, edited\n");
+}
+
+#[test]
+fn hard_reset_undo_and_redo_keep_untracked_files() {
+    let repo = committed_repo();
+    let first = repo.head().unwrap();
+    repo.write("b.txt", "tracked\n").unwrap();
+    repo.write("dir/x.txt", "x\n").unwrap();
+    let second = repo.commit_all("Second").unwrap();
+    let back = hard_reset(&repo, first);
+    assert!(!repo.workdir().join("b.txt").exists());
+
+    // An untracked file where undo would put a tracked one.
+    repo.write("b.txt", "mine\n").unwrap();
+    assert_refused(undo(&repo, &back));
+    assert_eq!(repo.head().unwrap(), first);
+    assert_eq!(repo.read("b.txt").unwrap(), "mine\n");
+    std::fs::remove_file(repo.workdir().join("b.txt")).unwrap();
+
+    // An untracked file where undo needs a directory.
+    repo.write("dir", "mine\n").unwrap();
+    assert_refused(undo(&repo, &back));
+    assert_eq!(repo.read("dir").unwrap(), "mine\n");
+    std::fs::remove_file(repo.workdir().join("dir")).unwrap();
+
+    undo(&repo, &back).unwrap();
+    assert_eq!(repo.head().unwrap(), second);
+
+    // Resetting forward, then redoing over an untracked file.
+    repo.git(&["reset", "-q", "--hard", &first.to_string()])
+        .unwrap();
+    let forward = hard_reset(&repo, second);
+    undo(&repo, &forward).unwrap();
+    assert_eq!(repo.head().unwrap(), first);
+    repo.write("b.txt", "mine again\n").unwrap();
+    assert_refused(redo(&repo, &forward));
+    assert_eq!(repo.head().unwrap(), first);
+    assert_eq!(repo.read("b.txt").unwrap(), "mine again\n");
+}
+
+#[test]
+fn discard_refuses_when_a_file_is_too_large_to_keep() {
+    let repo = committed_repo();
+    repo.write("a.txt", "changed\n").unwrap();
+    let big = std::fs::File::create(repo.workdir().join("big.bin")).unwrap();
+    let size = 256 * 1024 * 1024 + 1;
+    big.set_len(size).unwrap();
+    drop(big);
+
+    let operation = Operation::Discard {
+        tracked: vec!["a.txt".into()],
+        untracked: vec!["big.bin".into()],
+    };
+    match prepare_undo(&repo.git, &repo.location, &repo.context(), &operation) {
+        Err(GitError::Invalid(message)) => {
+            assert!(message.contains("big.bin"), "{message}");
+            assert!(message.contains("didn't discard anything"), "{message}");
+        }
+        Err(error) => panic!("unexpected error {error:?}"),
+        Ok(_) => panic!("discard wasn't refused"),
+    }
+    assert_eq!(repo.read("a.txt").unwrap(), "changed\n");
+    let metadata = std::fs::metadata(repo.workdir().join("big.bin")).unwrap();
+    assert_eq!(metadata.len(), size);
+}
+
+#[cfg(unix)]
+#[test]
+fn discard_undo_restores_modes_and_links_in_place() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let repo = committed_repo();
+    let tool = repo.workdir().join("tool.sh");
+    let link = repo.workdir().join("link");
+    repo.write("tool.sh", "echo one\n").unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    symlink("a.txt", &link).unwrap();
+    repo.commit_all("Tool").unwrap();
+    repo.write("tool.sh", "echo two\n").unwrap();
+    std::fs::remove_file(&link).unwrap();
+    symlink("elsewhere", &link).unwrap();
+
+    let entry = run(
+        &repo,
+        Operation::Discard {
+            tracked: vec!["tool.sh".into(), "link".into()],
+            untracked: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert_eq!(repo.read("tool.sh").unwrap(), "echo one\n");
+
+    undo(&repo, &entry).unwrap();
+    assert_eq!(repo.read("tool.sh").unwrap(), "echo two\n");
+    let mode = std::fs::metadata(&tool).unwrap().permissions().mode();
+    assert_eq!(mode & 0o111, 0o111);
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        std::path::Path::new("elsewhere")
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(repo.workdir())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with(".ryft-undo-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn pinned_objects_survive_gc_until_released() {
+    let repo = committed_repo();
+    let first = repo.head().unwrap();
+    repo.write("a.txt", "two\n").unwrap();
+    let second = repo.commit_all("Second").unwrap();
+    repo.write("a.txt", "local\n").unwrap();
+    let reset = hard_reset(&repo, first);
+    repo.write("b.txt", "untracked\n").unwrap();
+    let discard = run(
+        &repo,
+        Operation::Discard {
+            tracked: Vec::new(),
+            untracked: vec!["b.txt".into()],
+        },
+    )
+    .unwrap();
+    assert!(!pins(&repo).is_empty());
+
+    repo.git(&["reflog", "expire", "--expire=now", "--all"])
+        .unwrap();
+    repo.git(&["gc", "-q", "--prune=now"]).unwrap();
+
+    undo(&repo, &discard).unwrap();
+    assert_eq!(repo.read("b.txt").unwrap(), "untracked\n");
+    std::fs::remove_file(repo.workdir().join("b.txt")).unwrap();
+    undo(&repo, &reset).unwrap();
+    assert_eq!(repo.head().unwrap(), second);
+    assert_eq!(repo.read("a.txt").unwrap(), "local\n");
+
+    release_undo_pins(repo.workdir(), std::slice::from_ref(&discard)).unwrap();
+    assert!(!pins(&repo).is_empty());
+    clear_undo_pins(repo.workdir()).unwrap();
+    assert!(pins(&repo).is_empty());
 }

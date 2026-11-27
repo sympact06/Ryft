@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, LazyLock, atomic::AtomicBool},
     time::Duration,
 };
 
@@ -30,6 +30,10 @@ pub const HISTORY_BATCH: usize = 2000;
 pub const WIP_ID: u32 = u32::MAX;
 const PREFETCH_ROWS: usize = 500;
 const MAX_UNDO_ENTRIES: usize = 50;
+
+/// Removes the undo pins an earlier session left, once: when the repository
+/// opens, or before its first operation pins anything if that comes first.
+type StaleUndoPins = Arc<LazyLock<(), Box<dyn FnOnce() + Send>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Selection {
@@ -237,6 +241,7 @@ pub struct Repository {
     _auto_fetch_task: Task<()>,
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
+    stale_undo_pins: StaleUndoPins,
     pending_sequence: Option<PendingUndo>,
     /// Git's checks of commit signatures, kept until something they depend
     /// on changes.
@@ -352,6 +357,15 @@ impl Repository {
         });
         let subscriptions =
             vec![cx.observe_global::<AppServices>(|this, cx| this.signing_changed(cx))];
+        let workdir = location.workdir.clone();
+        let stale_undo_pins: StaleUndoPins = Arc::new(LazyLock::new(Box::new(move || {
+            ryft_git::clear_undo_pins(&workdir).log_err();
+        })));
+        let cleanup = stale_undo_pins.clone();
+        cx.background_spawn(async move {
+            LazyLock::force(&cleanup);
+        })
+        .detach();
         let mut repository = Self {
             location,
             snapshot: None,
@@ -376,6 +390,7 @@ impl Repository {
             _auto_fetch_task: Task::ready(()),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            stale_undo_pins,
             pending_sequence: None,
             signatures: HashMap::new(),
             signatures_digest,
@@ -1023,6 +1038,7 @@ impl Repository {
         let location = self.location.clone();
         let (progress_sender, progress_receiver) = smol::channel::unbounded::<Progress>();
         let background_operation = operation.clone();
+        let stale_undo_pins = self.stale_undo_pins.clone();
         let pending_sequence = if matches!(operation, Operation::Continue(..)) {
             self.pending_sequence.take()
         } else {
@@ -1044,6 +1060,7 @@ impl Repository {
                     background_operation,
                     Operation::Undo(_) | Operation::Redo(_) | Operation::Continue(..)
                 ) {
+                    LazyLock::force(&stale_undo_pins);
                     pending =
                         ryft_git::prepare_undo(&git, &location, &context, &background_operation)?;
                 }
@@ -1197,7 +1214,7 @@ impl Repository {
                 if !pending_passphrases.is_empty() {
                     save_pending_passphrases(pending_passphrases, cx);
                 }
-                let action = self.record_undo(&operation, undo_entry);
+                let action = self.record_undo(&operation, undo_entry, cx);
                 if !interactive {
                     self.background_error = None;
                 } else if let Some(message) = success_message(&operation, head) {
@@ -1209,8 +1226,9 @@ impl Repository {
             }
             Err(error) => {
                 if matches!(operation, Operation::Undo(_) | Operation::Redo(_)) {
-                    self.undo_stack.clear();
-                    self.redo_stack.clear();
+                    let mut released = std::mem::take(&mut self.undo_stack);
+                    released.append(&mut self.redo_stack);
+                    self.release_undo_entries(released, cx);
                 }
                 let kind = error.command_kind();
                 match (kind, &operation) {
@@ -1283,6 +1301,7 @@ impl Repository {
         &mut self,
         operation: &Operation,
         undo_entry: Option<UndoEntry>,
+        cx: &mut Context<Self>,
     ) -> Option<SuccessAction> {
         match operation {
             Operation::Undo(entry) => {
@@ -1291,7 +1310,9 @@ impl Repository {
                     self.redo_stack.push(entry.clone());
                     Some(SuccessAction::Redo)
                 } else {
-                    self.redo_stack.clear();
+                    let mut released = std::mem::take(&mut self.redo_stack);
+                    released.push(entry.clone());
+                    self.release_undo_entries(released, cx);
                     None
                 }
             }
@@ -1311,11 +1332,25 @@ impl Repository {
             _ => {
                 self.undo_stack.push(undo_entry?);
                 let excess = self.undo_stack.len().saturating_sub(MAX_UNDO_ENTRIES);
-                self.undo_stack.drain(..excess);
-                self.redo_stack.clear();
+                let mut released: Vec<UndoEntry> = self.undo_stack.drain(..excess).collect();
+                released.append(&mut self.redo_stack);
+                self.release_undo_entries(released, cx);
                 Some(SuccessAction::Undo)
             }
         }
+    }
+
+    /// Lets Git prune the objects of entries that left the undo and redo
+    /// stacks.
+    fn release_undo_entries(&self, entries: Vec<UndoEntry>, cx: &mut Context<Self>) {
+        if entries.is_empty() {
+            return;
+        }
+        let workdir = self.location.workdir.clone();
+        cx.background_spawn(async move {
+            ryft_git::release_undo_pins(&workdir, &entries).log_err();
+        })
+        .detach();
     }
 
     /// The remote whose credentials an operation needs: the explicit remote,

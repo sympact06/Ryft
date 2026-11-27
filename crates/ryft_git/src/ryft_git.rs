@@ -51,7 +51,9 @@ pub use signing::{
     parse_key_created, remove_invalid_gpg_format, signature_format, test_signing, verify_commit,
 };
 pub use status::{ChangeKind, ChangedFile, StatusEntry, WorkingTreeStatus, load_status};
-pub use undo::{PendingUndo, UndoEntry, prepare_undo, sequence_finished};
+pub use undo::{
+    PendingUndo, UndoEntry, clear_undo_pins, prepare_undo, release_undo_pins, sequence_finished,
+};
 
 pub fn branch_name_is_valid(name: &str) -> bool {
     git2::Branch::name_is_valid(name).unwrap_or(false)
