@@ -59,13 +59,16 @@ The script signs the bundle with your first Developer ID Application identity (e
 
 `script/publish.sh [notes.md]` publishes the Cargo version of Ryft. From a clean, pushed branch it starts the `Release` workflow for the commit with `publish` set and waits for it; it needs a signed-in GitHub CLI and runs on macOS, Linux and Windows (Git Bash). The workflow builds, signs and notarizes the macOS app, builds the Windows installer with Inno Setup and the Linux tarball, and uploads `Ryft-<version>-macos-<arch>.zip`, `Ryft-<version>-windows-x86_64-setup.exe` and `Ryft-<version>-linux-x86_64.tar.gz` to the website (https://ryft.accesshlabs.com), which serves the downloads and the update feed. It checks each upload's SHA-256 and publishes the release with the notes file, or the commit subjects since the previous release. It then tags the commit `v<version>` and creates the GitHub release (`sympact06/Ryft`), updates the `ryft` cask in `sympact06/homebrew-tap` when the `TAP_TOKEN` secret is set, and submits `Sympact06.Ryft` to WinGet when `WINGET_TOKEN` is set. The Windows installer is not code-signed.
 
-The workflow needs these repository secrets:
+The build jobs get no secrets and only read access to the repository; the macOS app they build is signed ad hoc. With `publish`, jobs in the `release` environment check out the same commit, sign and notarize that app, upload to the website and check its update feed lists the new version and files; only the job that tags the commit and creates the GitHub release can write to the repository. The `release` environment (Settings → Environments) holds these secrets:
 
 - `MACOS_CERTIFICATE`: a Developer ID Application certificate with its private key, as a base64-encoded `.p12`, and `MACOS_CERTIFICATE_PASSWORD`, the password of that file.
 - `NOTARY_KEY`: the contents of an App Store Connect API key (`.p8`), with `NOTARY_KEY_ID` and `NOTARY_ISSUER_ID`.
 - `RYFT_RELEASE_TOKEN`: the website's upload token.
+- `TAP_TOKEN` and `WINGET_TOKEN`, both optional.
 
-To only build, run the workflow without `publish`: `gh workflow run release-windows.yml`, then `gh run download` fetches the macOS zip, the setup with its checksum and `Ryft-<version>-linux-x86_64.tar.gz`. The Windows installer can't be built on a Mac, because gpui compiles its DirectX shaders with the Windows SDK's `fxc.exe`.
+Limit the environment's deployment branches to `master`, and add required reviewers to approve each release; publish.sh waits while they do.
+
+To only build, run the workflow without `publish`: `gh workflow run release-windows.yml`, then `gh run download` fetches the ad hoc signed macOS app (`macos-unsigned`), the setup with its checksum and `Ryft-<version>-linux-x86_64.tar.gz`. The Windows installer can't be built on a Mac, because gpui compiles its DirectX shaders with the Windows SDK's `fxc.exe`.
 
 Installed copies check the website's update feed (`/api/updates`, in the shape of the GitHub Releases API; `RYFT_UPDATE_API_URL` overrides it) for a newer release shortly after launch and every 6 hours (Settings → General, or Ryft → Check for Updates…). The macOS app downloads it in the background, verifies it (it must be signed by the same Developer ID team and carry Ryft's bundle identifier and the expected version, checked again right before it replaces the installed app) and offers Restart to Update. Other copies, such as Windows installs, `cargo run` builds, Linux builds or an app macOS runs from a read-only translocated copy, link to the release instead.
 

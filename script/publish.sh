@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Publishes the Cargo version of Ryft: starts the Release workflow for the
 # pushed commit and waits for it. The workflow builds the macOS app, the
-# Windows installer and the Linux tarball, uploads them to the website, which
-# serves the downloads and the update feed, and creates the GitHub release.
+# Windows installer and the Linux tarball; its jobs in the `release`
+# environment then sign and notarize the macOS app, upload the artifacts to
+# the website, which serves the downloads and the update feed, and create the
+# GitHub release. When that environment requires reviewers, approve its jobs
 # Usage: script/publish.sh [release notes file]
 set -euo pipefail
 
@@ -49,6 +51,7 @@ for attempt in $(seq 1 36); do
 done
 [ -n "$run_id" ] || fail "The $workflow run for $head didn't appear; see https://github.com/$repository/actions/workflows/$workflow"
 echo "Building and publishing in https://github.com/$repository/actions/runs/$run_id"
+echo "Approve the release environment there when GitHub asks for a review."
 
 gh run watch "$run_id" --repo "$repository" --exit-status ||
     fail "The release failed: https://github.com/$repository/actions/runs/$run_id"
