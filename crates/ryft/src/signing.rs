@@ -130,39 +130,55 @@ pub fn signing_overrides(profile: &Profile, tools: &SigningTools) -> Vec<(String
     overrides
 }
 
-/// The configuration git verifies signatures with: an allowed-signers file
-/// listing every profile's SSH signing key under its email, and the signing
-/// programs. Writes the file, so run it off the UI thread.
+/// The configuration git verifies signatures with. Ryft checks the selected
+/// commit on its own, so a repository's `.git/config` must not choose the
+/// program that runs or the SSH keys that count as trusted: every signing
+/// program and the allowed-signers file are passed on the command line,
+/// which overrides the repository. The allowed-signers file is the global
+/// one, else one Ryft writes listing every profile's SSH signing key under
+/// its email. Writes that file, so run it off the UI thread.
 pub fn verification_context(
     profiles: &[Profile],
     tools: &SigningTools,
     config_dir: &Path,
 ) -> ExecContext {
-    let contents: String = profiles
-        .iter()
-        .filter_map(|profile| {
-            let email = profile.author_email.trim();
-            let key = ssh_public_key(profile.signing.as_ref()?)?;
-            (!email.is_empty()).then(|| format!("{}\n", allowed_signers_line(email, &key)))
-        })
-        .collect();
-    let mut overrides = Vec::new();
-    if !tools.allowed_signers_configured {
-        let path = config_dir.join(ALLOWED_SIGNERS_FILE);
-        if write_if_changed(config_dir, &path, &contents)
-            .log_err()
-            .is_some()
-        {
-            overrides.push((
-                "gpg.ssh.allowedSignersFile".to_string(),
-                path.display().to_string(),
-            ));
+    let allowed_signers = match &tools.allowed_signers_file {
+        Some(file) => file.clone(),
+        None => {
+            let contents: String = profiles
+                .iter()
+                .filter_map(|profile| {
+                    let email = profile.author_email.trim();
+                    let key = ssh_public_key(profile.signing.as_ref()?)?;
+                    (!email.is_empty()).then(|| format!("{}\n", allowed_signers_line(email, &key)))
+                })
+                .collect();
+            let path = config_dir.join(ALLOWED_SIGNERS_FILE);
+            // Without the file, verification fails instead of falling back
+            // to the repository's choice.
+            write_if_changed(config_dir, &path, &contents).log_err();
+            path.display().to_string()
         }
-    }
-    overrides.extend(tool_override(SigningFormat::Ssh, tools));
-    overrides.extend(tool_override(SigningFormat::OpenPgp, tools));
+    };
+    let program = |tool: &Option<SigningTool>, default: &str| {
+        tool.as_ref().map_or_else(
+            || default.to_string(),
+            |tool| tool.path.display().to_string(),
+        )
+    };
     ExecContext {
-        config_overrides: overrides,
+        config_overrides: vec![
+            ("gpg.ssh.allowedSignersFile".to_string(), allowed_signers),
+            (
+                "gpg.ssh.program".to_string(),
+                program(&tools.ssh_keygen, "ssh-keygen"),
+            ),
+            ("gpg.program".to_string(), program(&tools.gpg, "gpg")),
+            (
+                "gpg.x509.program".to_string(),
+                program(&tools.gpgsm, "gpgsm"),
+            ),
+        ],
         ..ExecContext::default()
     }
 }
@@ -191,7 +207,8 @@ pub fn signing_digest(profiles: &[Profile], tools: &SigningTools) -> u64 {
     };
     tool(&tools.ssh_keygen).hash(&mut hasher);
     tool(&tools.gpg).hash(&mut hasher);
-    tools.allowed_signers_configured.hash(&mut hasher);
+    tool(&tools.gpgsm).hash(&mut hasher);
+    tools.allowed_signers_file.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -503,15 +520,100 @@ mod tests {
         );
         let path = directory.path().join(ALLOWED_SIGNERS_FILE);
         assert_eq!(
-            context.config_overrides,
-            vec![(
+            context.config_overrides[0],
+            (
                 "gpg.ssh.allowedSignersFile".to_string(),
                 path.display().to_string()
-            )]
+            )
         );
         assert_eq!(
             fs::read_to_string(path).unwrap(),
             "ada@example.com namespaces=\"git\" ssh-ed25519 AAAAkey\n"
         );
+    }
+
+    /// Ryft verifies the selected commit by itself, so a cloned repository
+    /// must not pick the program that runs or the keys it trusts.
+    #[cfg(unix)]
+    #[test]
+    fn repository_config_cant_choose_the_verifier_or_trusted_keys() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use ryft_git::{RunOptions, SigningTool, test_support::TestRepo};
+
+        let repo = TestRepo::new().unwrap();
+        let ssh_keygen = SigningTools::detect(&repo.git)
+            .ssh_keygen
+            .expect("ssh-keygen is installed")
+            .path;
+        let key = repo.home().join("key");
+        ryft_git::generate_ssh_key(&ssh_keygen, &key, "test@ryft.dev", None).unwrap();
+        let public_key = repo.home().join("key.pub");
+        let mut signing = repo.context();
+        signing.config_overrides.extend([
+            ("gpg.format".to_string(), "ssh".to_string()),
+            (
+                "user.signingkey".to_string(),
+                public_key.display().to_string(),
+            ),
+            (
+                "gpg.ssh.program".to_string(),
+                ssh_keygen.display().to_string(),
+            ),
+        ]);
+        repo.git
+            .run(
+                repo.workdir(),
+                &["commit", "-q", "-S", "--allow-empty", "-m", "Signed"].map(std::ffi::OsStr::new),
+                &signing,
+                RunOptions::default(),
+            )
+            .unwrap();
+
+        let marker = repo.home().join("verifier-ran");
+        let script = repo.home().join("verifier.sh");
+        fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let trusted = repo.home().join("trusted");
+        fs::write(
+            &trusted,
+            allowed_signers_line(
+                "maintainer@example.com",
+                &SshPublicKey::read(&public_key).unwrap(),
+            ),
+        )
+        .unwrap();
+        for (key, value) in [
+            ("gpg.ssh.program", &script),
+            ("gpg.program", &script),
+            ("gpg.ssh.allowedSignersFile", &trusted),
+        ] {
+            repo.git(&["config", key, &value.display().to_string()])
+                .unwrap();
+        }
+
+        let tools = SigningTools {
+            ssh_keygen: Some(SigningTool {
+                path: ssh_keygen,
+                from_git_config: false,
+            }),
+            ..SigningTools::default()
+        };
+        let config_dir = tempfile::tempdir().unwrap();
+        let mut verify = repo.context();
+        verify
+            .config_overrides
+            .extend(verification_context(&[], &tools, config_dir.path()).config_overrides);
+        let signature =
+            ryft_git::verify_commit(&repo.git, repo.workdir(), repo.head().unwrap(), &verify)
+                .unwrap()
+                .expect("the commit is signed");
+        assert!(!marker.exists(), "the repository's verifier ran");
+        assert_eq!(signature.check, SignatureCheck::GoodUnknownValidity);
+        assert_ne!(signature.signer, "maintainer@example.com");
     }
 }

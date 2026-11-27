@@ -136,13 +136,16 @@ pub struct SigningTool {
     pub from_git_config: bool,
 }
 
-/// The programs git signs and verifies with.
+/// The programs git signs and verifies with, from the global configuration
+/// or found on this computer; never from a repository's own configuration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SigningTools {
     pub ssh_keygen: Option<SigningTool>,
     pub gpg: Option<SigningTool>,
-    /// The global configuration sets `gpg.ssh.allowedSignersFile`.
-    pub allowed_signers_configured: bool,
+    /// GnuPG's `gpgsm`, which checks X.509 signatures.
+    pub gpgsm: Option<SigningTool>,
+    /// The global configuration's `gpg.ssh.allowedSignersFile`.
+    pub allowed_signers_file: Option<String>,
 }
 
 impl SigningTools {
@@ -221,10 +224,12 @@ impl SigningTools {
                     .or_else(|| windows.then(|| bundled("usr\\bin\\gpg.exe")).flatten())
                     .map(detected)
             });
+        let gpgsm = configured("gpg.x509.program").or_else(|| find("gpgsm").map(detected));
         SigningTools {
             ssh_keygen,
             gpg,
-            allowed_signers_configured: setting("gpg.ssh.allowedSignersFile").is_some(),
+            gpgsm,
+            allowed_signers_file: setting("gpg.ssh.allowedSignersFile"),
         }
     }
 }
