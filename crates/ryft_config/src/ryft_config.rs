@@ -207,6 +207,10 @@ pub struct AppState {
     /// The repositories each profile has open in tabs, by profile id,
     /// restored at launch and when switching to the profile.
     pub open_tabs: BTreeMap<String, OpenTabs>,
+    /// The Ryft version whose What's New the user has seen; when the
+    /// running version differs, What's New opens at launch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_seen_version: Option<String>,
 }
 
 /// One profile's tabs.
@@ -233,6 +237,7 @@ impl Default for AppState {
             window_placement: None,
             ryft_account: None,
             open_tabs: BTreeMap::new(),
+            last_seen_version: None,
         }
     }
 }

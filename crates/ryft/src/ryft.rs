@@ -32,6 +32,7 @@ pub mod signing_view;
 pub mod theme;
 pub mod ui;
 pub mod updater;
+pub mod whats_new;
 pub mod workspace;
 
 use std::{
@@ -74,6 +75,7 @@ gpui_kit::actions!(
         ToggleSidebar,
         Quit,
         About,
+        WhatsNew,
         CheckForUpdates,
         RestartToUpdate,
         ShowOnboarding,

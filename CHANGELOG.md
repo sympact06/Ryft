@@ -1,0 +1,69 @@
+# Changelog
+
+Ryft's changes in each release, written by script/changelog.sh from the commit history. Ryft shows them in What's New.
+
+## 0.1.6 - 2026-11-26
+
+### New
+
+- Add Ignore Whitespace, inline highlighting options and image diffs
+- Follow renames in file history and blame uncommitted lines
+- Compare two commits
+- Reword, squash, fixup or drop a commit from its menu
+- Drag a branch onto another to merge or rebase it
+- Add to .gitignore, Open in Terminal and external diff and merge tools
+- Review pull requests with line comments
+- Open repositories in tabs
+- Switch branches by double-clicking them in the graph
+- Pin the default branch at the top of the sidebar
+
+### Changed
+
+- Let repository tabs fill the bar and switch on press
+
+## 0.1.5 - 2026-11-24
+
+### Changed
+
+- Show the whole title-bar mark and drop its hover background
+- Redraw the Windows icon without the glass rim
+
+### Fixed
+
+- Make the title-bar buttons clickable on Windows
+
+## 0.1.4 - 2026-11-22
+
+### New
+
+- Open the Clone dialog's repository list at once and add Refresh
+
+## 0.1.3 - 2026-11-22
+
+### New
+
+- Return to the welcome screen from the title-bar mark and add a Settings button
+
+### Fixed
+
+- Stop git, gh and ssh from flashing console windows on Windows
+
+## 0.1.2 - 2026-11-17
+
+### Fixed
+
+- Renew expiring GitHub tokens instead of losing the sign-in after eight hours
+
+## 0.1.1 - 2026-11-17
+
+### New
+
+- Add a conflict editor
+- Add undo and redo for Git operations
+- Notarize macOS releases and publish to Homebrew and WinGet
+- Add submodule, worktree and Git LFS support
+
+### Changed
+
+- Serve releases and updates from the Ryft website
+- Require a Ryft account to use the app

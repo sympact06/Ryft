@@ -268,6 +268,13 @@ impl SettingsView {
                             .on_click(|_, _, cx| crate::about::open_about(cx)),
                     )
                     .child(
+                        Button::new("settings-whats-new")
+                            .ghost()
+                            .xsmall()
+                            .label("What's New")
+                            .on_click(|_, _, cx| crate::whats_new::open_whats_new(cx)),
+                    )
+                    .child(
                         div()
                             .px_1()
                             .text_xs()

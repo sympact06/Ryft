@@ -312,6 +312,7 @@ pub fn run_app(path: Option<PathBuf>) {
             crate::account::init(cx);
             crate::github::preload_repositories(cx);
             open_main_window(path, startup_warnings, cx).log_err();
+            crate::whats_new::show_after_update(cx);
             cx.activate(true);
         });
 }
@@ -521,6 +522,7 @@ fn init_actions(cx: &mut App) {
         }
     });
     cx.on_action(|_: &crate::About, cx| crate::about::open_about(cx));
+    cx.on_action(|_: &crate::WhatsNew, cx| crate::whats_new::open_whats_new(cx));
     cx.on_action(|_: &crate::CheckForUpdates, cx| crate::updater::check_now(cx));
     cx.on_action(|_: &crate::RestartToUpdate, cx| crate::updater::restart_to_update(cx));
     cx.on_action(|_: &crate::ShowOnboarding, cx| {
@@ -550,6 +552,7 @@ fn init_actions(cx: &mut App) {
     cx.set_menus(vec![
         Menu::new("Ryft").items([
             MenuItem::action("About Ryft", crate::About),
+            MenuItem::action("What's New in Ryft", crate::WhatsNew),
             MenuItem::action("Check for Updates…", crate::CheckForUpdates),
             MenuItem::separator(),
             MenuItem::action("Settings…", OpenSettings),

@@ -20,7 +20,8 @@
 //! RYFT_SCREENSHOT_SIGN_IN (set: the workspace opens on the Ryft sign-in
 //! screen; unset: a signed-in account is assumed),
 //! RYFT_SCREENSHOT_WINDOW=general|appearance|git|profiles|shortcuts (that
-//! Settings page) or `about` (the About window) instead of the workspace.
+//! Settings page), `about` (the About window) or `whats-new` (What's New
+//! as after an update, with the newest release) instead of the workspace.
 
 use std::{
     path::{Path, PathBuf},
@@ -38,6 +39,7 @@ use ryft::{
     github,
     settings_window::{SettingsPage, SettingsView},
     updater::{Updater, UpdaterConfig},
+    whats_new::WhatsNewView,
     workspace::{AppServices, Workspace, init, start_askpass},
 };
 use ryft_config::{ConfigStore, MemorySecretStore, RyftAccount};
@@ -191,6 +193,16 @@ fn main() {
                 let view = cx.new(|cx| AboutView::new(window, cx));
                 cx.new(|cx| Root::new(view, window, cx))
             })
+            .unwrap()
+            .into(),
+        (None, Some("whats-new")) => cx
+            .open_window(
+                size(px(520.), px(explicit_height.unwrap_or(600.))),
+                |window, cx| {
+                    let view = cx.new(|cx| WhatsNewView::new(1, window, cx));
+                    cx.new(|cx| Root::new(view, window, cx))
+                },
+            )
             .unwrap()
             .into(),
         _ => cx
