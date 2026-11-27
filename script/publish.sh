@@ -5,6 +5,9 @@
 # environment then sign and notarize the macOS app, upload the artifacts to
 # the website, which serves the downloads and the update feed, and create the
 # GitHub release. When that environment requires reviewers, approve its jobs
+# on the run's page while this script waits. The release notes are the
+# version's section of CHANGELOG.md, which Ryft also shows in What's New,
+# unless a notes file is given.
 # Usage: script/publish.sh [release notes file]
 set -euo pipefail
 
@@ -28,6 +31,10 @@ origin=$(git remote get-url origin 2>/dev/null) || fail "Point origin at https:/
 grep -qi 'sympact06/Ryft' <<<"$origin" || fail "Point origin at https://github.com/sympact06/Ryft first."
 
 [ -z "$(git status --porcelain)" ] || fail "Commit or stash your changes first."
+
+# Ryft shows these notes in What's New, so every release needs them.
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+script/changelog.sh notes "$version" >/dev/null || exit 1
 
 branch=$(git symbolic-ref -q --short HEAD) || fail "Check out a branch first; HEAD is detached."
 git fetch -q origin

@@ -17,7 +17,7 @@ on:
         type: boolean
         default: false
       notes:
-        description: Release notes in Markdown; leave empty to list the commits since the previous release
+        description: Release notes in Markdown; leave empty to use the version's notes in CHANGELOG.md
         required: false
         default: ''
 
@@ -267,7 +267,7 @@ jobs:
     outputs:
       notes: ${{ steps.notes.outputs.notes }}
     steps:
-      # The whole history, with the tags: the notes list the commits since the previous release.
+      # The whole history, with the tags.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -296,12 +296,7 @@ jobs:
           if [ -n "$NOTES" ]; then
             printf '%s\n' "$NOTES" >notes.md
           else
-            previous=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
-            if [ -n "$previous" ]; then
-              git log --no-merges --format='- %s' "$previous..HEAD" >notes.md
-            else
-              git log --no-merges --format='- %s' -20 >notes.md
-            fi
+            ./script/changelog.sh notes "$VERSION" >notes.md
           fi
           {
             echo 'notes<<END_OF_RELEASE_NOTES'

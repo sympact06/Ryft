@@ -66,7 +66,24 @@ The comment at the top of the file lists every option: clicks, key presses, typi
 
 ## Commits
 
-Write the summary in the imperative and in sentence case, such as "Add tags, reset and blame", and keep one topic per commit.
+Every commit subject can become a line in What's New and in the release notes on GitHub, because `script/changelog.sh` builds `CHANGELOG.md` from them. Write commits so that list reads well to someone who uses Ryft:
+
+- **Subject:** imperative, sentence case, no trailing period, about 72 characters at most, no `feat:`-style prefix. Describe what changes for the user, not the code: "Refuse Redo when files changed after Undo", not "Check the tracked state in undo.rs". Name features as the interface does (Settings → Profiles, Test Signing).
+- **One change per commit.** A feature, a fix and a refactor go in three commits, so each lands in the right section. Keep internal work (CI, tests, docs, refactors, release scripts) in commits of its own.
+- **Body:** `- ` bullets with the details a reviewer needs; What's New shows only the subject.
+- **Kind:** the first word of the subject decides the section: Remove, Drop or Delete is Removed; Fix, Stop, Prevent, Refuse, Avoid, Handle or Restore, or "instead of" in the subject, is Fixed; Change, Make, Move, Rename, Replace, Update or Improve is Changed; anything else is New. Subjects naming CI, workflows, tests, docs, the README or scripts are left out. When that guess is wrong, end the message with a `Changelog:` trailer, its own paragraph after a blank line:
+
+  ```text
+  Keep Undo from overwriting newer changes
+
+  - Redo checks the index and tracked files, not only HEAD
+
+  Changelog: fixed
+  ```
+
+  The values are `new`, `changed`, `fixed`, `removed` and `skip`. Use `skip` for anything a user wouldn't notice. Fixes and security fixes almost always need `Changelog: fixed`, since their subjects rarely start with Fix.
+- **Check:** `script/changelog.sh preview` prints the changes since the last release as they will appear. Read it before you push.
+- **Releases:** a `Release x.y.z` commit holds only the version in `Cargo.toml` and `Cargo.lock` and the new section of `CHANGELOG.md`, written by `script/changelog.sh` and then edited by hand where a line reads badly. Commit `CHANGELOG.md` only there, or to correct an already released section.
 
 ## Platforms
 
