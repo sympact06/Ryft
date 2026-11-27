@@ -67,7 +67,7 @@ The workflow needs these repository secrets:
 
 To only build, run the workflow without `publish`: `gh workflow run release-windows.yml`, then `gh run download` fetches the macOS zip, the setup with its checksum and `Ryft-<version>-linux-x86_64.tar.gz`. The Windows installer can't be built on a Mac, because gpui compiles its DirectX shaders with the Windows SDK's `fxc.exe`.
 
-Installed copies check the website's update feed (`/api/updates`, in the shape of the GitHub Releases API; `RYFT_UPDATE_API_URL` overrides it) for a newer release shortly after launch and every 6 hours (Settings → General, or Ryft → Check for Updates…). They download it in the background, verify it (the macOS app must be signed by the same Developer ID team, the Windows installer must match its checksum) and offer Restart to Update. Copies that can't replace themselves, such as `cargo run` builds, Linux builds or an app macOS runs from a read-only translocated copy, link to the release instead.
+Installed copies check the website's update feed (`/api/updates`, in the shape of the GitHub Releases API; `RYFT_UPDATE_API_URL` overrides it) for a newer release shortly after launch and every 6 hours (Settings → General, or Ryft → Check for Updates…). The macOS app downloads it in the background, verifies it (it must be signed by the same Developer ID team and carry Ryft's bundle identifier and the expected version, checked again right before it replaces the installed app) and offers Restart to Update. Other copies, such as Windows installs, `cargo run` builds, Linux builds or an app macOS runs from a read-only translocated copy, link to the release instead.
 
 ## Getting started
 

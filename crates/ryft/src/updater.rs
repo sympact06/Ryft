@@ -2,8 +2,7 @@
 //! background, and installs them when the user restarts.
 
 use std::{
-    fs,
-    io::{self, Read as _},
+    fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
@@ -17,7 +16,6 @@ use gpui_kit::component::{
 use gpui_kit::{App, AppContext as _, AsyncApp, Global, SharedString, Task};
 use ryft_github::{Endpoints, GitHubError, Release, RepoSlug};
 use semver::Version;
-use sha2::{Digest as _, Sha256};
 
 use crate::{ResultExt as _, workspace::AppServices};
 
@@ -28,6 +26,8 @@ pub const UPDATE_REPOSITORY: &str = "Ryft";
 /// `/repos/{owner}/{repo}/releases/latest` path. `RYFT_UPDATE_API_URL`
 /// overrides it at runtime.
 pub const UPDATE_API_URL: &str = "https://ryft.accesshlabs.com/api/updates";
+/// `CFBundleIdentifier` of Ryft's macOS app (`script/bundle-macos.sh`).
+const BUNDLE_IDENTIFIER: &str = "dev.ryft.Ryft";
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(10);
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
@@ -35,7 +35,6 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstallKind {
     MacBundle(PathBuf),
-    WindowsSetup,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -115,7 +114,6 @@ pub(crate) fn asset_names(version: &Version, os: &str, arch: &str) -> Vec<String
             format!("Ryft-{version}-macos-x86_64.zip"),
             format!("Ryft-{version}-macos-universal.zip"),
         ],
-        ("windows", _) => vec![format!("Ryft-{version}-windows-x86_64-setup.exe")],
         _ => Vec::new(),
     }
 }
@@ -169,13 +167,14 @@ fn install_kind() -> Option<InstallKind> {
         .log_err()?
         .canonicalize()
         .log_err()?;
-    if cfg!(target_os = "macos") {
-        bundle_path(&executable).map(InstallKind::MacBundle)
-    } else if cfg!(target_os = "windows")
-        // Inno Setup's uninstaller sits only next to installed copies.
-        && executable.parent()?.join("unins000.exe").exists()
-    {
-        Some(InstallKind::WindowsSetup)
+    install_kind_for(std::env::consts::OS, &executable)
+}
+
+/// Only macOS bundles install updates themselves. Other copies, including
+/// Windows installs, link to the release so the user installs it.
+fn install_kind_for(os: &str, executable: &Path) -> Option<InstallKind> {
+    if os == "macos" {
+        bundle_path(executable).map(InstallKind::MacBundle)
     } else {
         None
     }
@@ -211,55 +210,30 @@ fn verify_bundle(app: &Path, version: &Version, team: &str) -> Result<(), String
     if !signed {
         return Err("The downloaded update isn't signed by Ryft's developer.".into());
     }
+    let identifier = info_value(app, "CFBundleIdentifier")?;
+    let found = info_value(app, "CFBundleShortVersionString")?;
+    check_bundle_info(&identifier, &found, version)
+}
+
+/// Reads `key` from the bundle's `Info.plist`.
+fn info_value(app: &Path, key: &str) -> Result<String, String> {
     let output = Command::new("/usr/bin/plutil")
-        .args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-"])
+        .args(["-extract", key, "raw", "-o", "-"])
         .arg(app.join("Contents/Info.plist"))
         .output()
-        .map_err(|error| format!("Couldn't read the update's version: {error}"))?;
-    let found = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        .map_err(|error| format!("Couldn't read the update's {key}: {error}"))?;
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Checks that a bundle is Ryft, by bundle identifier, at `version`.
+fn check_bundle_info(identifier: &str, found: &str, version: &Version) -> Result<(), String> {
+    if identifier != BUNDLE_IDENTIFIER {
+        return Err(format!("The downloaded update is {identifier}, not Ryft."));
+    }
     if found != version.to_string() {
         return Err(format!(
             "The downloaded update is version {found}, expected {version}."
         ));
-    }
-    Ok(())
-}
-
-fn sha256_hex(path: &Path) -> io::Result<String> {
-    let mut file = fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    let mut hex = String::with_capacity(64);
-    for byte in hasher.finalize() {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    Ok(hex)
-}
-
-fn verify_checksum(file: &Path, checksum_text: &str) -> Result<(), String> {
-    let expected = checksum_text
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_lowercase();
-    if expected.len() != 64
-        || !expected
-            .chars()
-            .all(|character| character.is_ascii_hexdigit())
-    {
-        return Err("The release has no valid checksum for the installer.".into());
-    }
-    let actual = sha256_hex(file)
-        .map_err(|error| format!("Couldn't read the downloaded installer: {error}"))?;
-    if actual != expected {
-        return Err("The downloaded installer doesn't match its checksum.".into());
     }
     Ok(())
 }
@@ -322,35 +296,15 @@ fn prepare_mac_update(
     Ok(app)
 }
 
-/// Downloads the Windows installer into `directory` and checks it against
-/// the release's published SHA-256, reusing an earlier verified download.
-fn prepare_windows_update(
-    asset_url: &str,
-    checksum_url: &str,
-    directory: &Path,
-    file_name: &str,
-    on_progress: impl FnMut(f32),
-) -> Result<PathBuf, String> {
-    let checksum = ryft_github::download(checksum_url).map_err(|error| error.to_string())?;
-    let checksum = String::from_utf8_lossy(&checksum);
-    let installer = directory.join(file_name);
-    if installer.exists() && verify_checksum(&installer, &checksum).is_ok() {
-        return Ok(installer);
-    }
-    remove_dir_if_present(directory).map_err(prepare_error)?;
-    fs::create_dir_all(directory).map_err(prepare_error)?;
-    ryft_github::download_to_file(asset_url, &installer, fraction_reporter(on_progress))
-        .map_err(|error| error.to_string())?;
-    if let Err(message) = verify_checksum(&installer, &checksum) {
-        fs::remove_file(&installer).log_err();
-        return Err(message);
-    }
-    Ok(installer)
-}
-
 /// Replaces the bundle at `target` with `staged`. The copy lands next to the
-/// target first so that both renames stay on one volume and are atomic.
-fn swap_bundle(staged: &Path, target: &Path, version: &Version) -> Result<(), String> {
+/// target first so that both renames stay on one volume and are atomic, and
+/// `verify` checks that copy right before it replaces the installed app.
+fn swap_bundle(
+    staged: &Path,
+    target: &Path,
+    version: &Version,
+    verify: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
     let denied = || {
         format!(
             "macOS didn't allow Ryft to replace {}. Allow Ryft under System Settings → Privacy & Security → App Management, or download the update from the Ryft website.",
@@ -384,6 +338,10 @@ fn swap_bundle(staged: &Path, target: &Path, version: &Version) -> Result<(), St
     if !copied {
         remove_dir_if_present(&new).log_err();
         return Err(denied());
+    }
+    if let Err(message) = verify(&new) {
+        remove_dir_if_present(&new).log_err();
+        return Err(message);
     }
     if let Err(error) = fs::rename(target, &old) {
         remove_dir_if_present(&new).log_err();
@@ -498,15 +456,7 @@ struct CheckRequest {
 }
 
 enum Download {
-    MacBundle {
-        asset_url: String,
-        team: String,
-    },
-    WindowsSetup {
-        asset_url: String,
-        checksum_url: String,
-        file_name: String,
-    },
+    MacBundle { asset_url: String, team: String },
 }
 
 fn check(manual: bool, cx: &mut App) {
@@ -552,10 +502,10 @@ fn check(manual: bool, cx: &mut App) {
 async fn run_check(request: CheckRequest, cx: &mut AsyncApp) {
     let manual = request.manual;
     let endpoints = request.endpoints;
-    let bundle = match &request.install {
-        Some(InstallKind::MacBundle(bundle)) => Some(bundle.clone()),
-        Some(InstallKind::WindowsSetup) | None => None,
-    };
+    let bundle = request
+        .install
+        .as_ref()
+        .map(|InstallKind::MacBundle(bundle)| bundle.clone());
     let (release, team) = cx
         .background_spawn(async move {
             let slug = RepoSlug {
@@ -636,22 +586,8 @@ async fn run_check(request: CheckRequest, cx: &mut AsyncApp) {
                 }
             }
         };
-        match download {
-            Download::MacBundle { asset_url, team } => {
-                prepare_mac_update(&asset_url, &directory, &task_version, &team, on_progress)
-            }
-            Download::WindowsSetup {
-                asset_url,
-                checksum_url,
-                file_name,
-            } => prepare_windows_update(
-                &asset_url,
-                &checksum_url,
-                &directory,
-                &file_name,
-                on_progress,
-            ),
-        }
+        let Download::MacBundle { asset_url, team } = download;
+        prepare_mac_update(&asset_url, &directory, &task_version, &team, on_progress)
     });
     // Ends when the download task finishes and drops the sender.
     while let Ok(fraction) = receiver.recv().await {
@@ -699,24 +635,11 @@ fn choose_download(
     let asset = asset_names(version, std::env::consts::OS, std::env::consts::ARCH)
         .into_iter()
         .find_map(|name| release.assets.iter().find(|asset| asset.name == name))?;
-    match install? {
-        InstallKind::MacBundle(_) => Some(Download::MacBundle {
-            asset_url: asset.browser_download_url.clone(),
-            team: team?,
-        }),
-        InstallKind::WindowsSetup => {
-            let checksum_name = format!("{}.sha256", asset.name);
-            let checksum = release
-                .assets
-                .iter()
-                .find(|candidate| candidate.name == checksum_name)?;
-            Some(Download::WindowsSetup {
-                asset_url: asset.browser_download_url.clone(),
-                checksum_url: checksum.browser_download_url.clone(),
-                file_name: asset.name.clone(),
-            })
-        }
-    }
+    let InstallKind::MacBundle(_) = install?;
+    Some(Download::MacBundle {
+        asset_url: asset.browser_download_url.clone(),
+        team: team?,
+    })
 }
 
 fn set_status(status: UpdateStatus, cx: &mut App) {
@@ -766,39 +689,26 @@ pub fn restart_to_update(cx: &mut App) {
         },
         cx,
     );
-    match install {
-        InstallKind::MacBundle(target) => {
-            let install_task = cx.spawn(async move |cx| {
-                let swapped = cx
-                    .background_spawn(async move {
-                        swap_bundle(&staged, &target, &version)?;
-                        prune_staging(&staging_directory, |_| false);
-                        relaunch_after_exit(&target).log_err();
-                        Ok::<_, String>(())
-                    })
-                    .await;
-                cx.update(|cx| match swapped {
-                    Ok(()) => cx.quit(),
-                    Err(message) => fail(message, true, cx),
-                });
-            });
-            cx.global_mut::<Updater>().check_task = install_task;
-        }
-        // The installer closes any Ryft still running and relaunches it from
-        // its `[Run]` entry.
-        InstallKind::WindowsSetup => match Command::new(&staged)
-            .args([
-                "/VERYSILENT",
-                "/SUPPRESSMSGBOXES",
-                "/NORESTART",
-                "/RELAUNCH=1",
-            ])
-            .spawn()
-        {
-            Ok(_) => cx.quit(),
-            Err(error) => fail(format!("Couldn't start the installer: {error}"), true, cx),
-        },
-    }
+    let InstallKind::MacBundle(target) = install;
+    let install_task = cx.spawn(async move |cx| {
+        let swapped = cx
+            .background_spawn(async move {
+                let team = team_identifier(&target)
+                    .ok_or("Couldn't read the installed Ryft's signature.")?;
+                swap_bundle(&staged, &target, &version, |copy| {
+                    verify_bundle(copy, &version, &team)
+                })?;
+                prune_staging(&staging_directory, |_| false);
+                relaunch_after_exit(&target).log_err();
+                Ok::<_, String>(())
+            })
+            .await;
+        cx.update(|cx| match swapped {
+            Ok(()) => cx.quit(),
+            Err(message) => fail(message, true, cx),
+        });
+    });
+    cx.global_mut::<Updater>().check_task = install_task;
 }
 
 fn notify(notification: Notification, cx: &mut App) {
@@ -857,18 +767,49 @@ mod tests {
     };
     use ryft_github::test_support::{MockServer, reply};
     use semver::Version;
-    use sha2::{Digest as _, Sha256};
 
     use super::{
-        UpdateStatus, Updater, UpdaterConfig, asset_names, bundle_path, prepare_windows_update,
-        prune_staging, release_version, verify_checksum,
+        BUNDLE_IDENTIFIER, InstallKind, UpdateStatus, Updater, UpdaterConfig, asset_names,
+        bundle_path, check_bundle_info, install_kind_for, prune_staging, release_version,
     };
     use crate::{
         settings_window::{SettingsPage, SettingsView},
         workspace::tests::init_test_app,
     };
 
-    const INSTALLER: &str = "Ryft-9.9.0-windows-x86_64-setup.exe";
+    #[test]
+    fn only_mac_bundles_install_themselves() {
+        let bundle = Path::new("/Applications/Ryft.app/Contents/MacOS/ryft");
+        assert_eq!(
+            install_kind_for("macos", bundle),
+            Some(InstallKind::MacBundle(
+                Path::new("/Applications/Ryft.app").to_path_buf()
+            ))
+        );
+        // Windows copies link to the release instead of running an installer.
+        assert_eq!(
+            install_kind_for("windows", Path::new(r"C:\Program Files\Ryft\ryft.exe")),
+            None
+        );
+        assert_eq!(install_kind_for("linux", Path::new("/usr/bin/ryft")), None);
+    }
+
+    #[test]
+    fn bundle_info_must_match_the_running_app() {
+        let version = Version::new(9, 9, 0);
+        assert_eq!(
+            check_bundle_info(BUNDLE_IDENTIFIER, "9.9.0", &version),
+            Ok(())
+        );
+        assert_eq!(
+            check_bundle_info("com.example.Evil", "9.9.0", &version),
+            Err("The downloaded update is com.example.Evil, not Ryft.".to_string())
+        );
+        assert_eq!(
+            check_bundle_info(BUNDLE_IDENTIFIER, "9.8.0", &version),
+            Err("The downloaded update is version 9.8.0, expected 9.9.0.".to_string())
+        );
+    }
 
     #[test]
     fn release_versions_accept_an_optional_v() {
@@ -894,10 +835,7 @@ mod tests {
                 "Ryft-0.2.0-macos-universal.zip"
             ]
         );
-        assert_eq!(
-            asset_names(&version, "windows", "x86_64"),
-            vec!["Ryft-0.2.0-windows-x86_64-setup.exe"]
-        );
+        assert!(asset_names(&version, "windows", "x86_64").is_empty());
         assert!(asset_names(&version, "linux", "x86_64").is_empty());
     }
 
@@ -919,76 +857,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn checksums_must_match() {
-        let directory = tempfile::tempdir().unwrap();
-        let file = directory.path().join("setup.exe");
-        std::fs::write(&file, "abc").unwrap();
-        assert_eq!(
-            verify_checksum(
-                &file,
-                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  setup.exe"
-            ),
-            Ok(())
-        );
-        assert_eq!(
-            verify_checksum(&file, &"0".repeat(64)),
-            Err("The downloaded installer doesn't match its checksum.".to_string())
-        );
-        assert_eq!(
-            verify_checksum(&file, "oops"),
-            Err("The release has no valid checksum for the installer.".to_string())
-        );
-    }
-
-    fn installer_server(checksum: String) -> MockServer {
-        MockServer::start(move |request, _| match request.path.as_str() {
-            "/setup.exe" => reply(200, "installer bytes"),
-            "/setup.exe.sha256" => reply(200, &format!("{checksum}  {INSTALLER}")),
-            _ => reply(404, ""),
-        })
-        .unwrap()
-    }
-
-    #[test]
-    fn windows_installers_are_downloaded_and_verified() {
-        let directory = tempfile::tempdir().unwrap();
-        let staged = directory.path().join("9.9.0");
-        let checksum: String = Sha256::digest(b"installer bytes")
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let server = installer_server(checksum);
-        let mut progress = Vec::new();
-        let installer = prepare_windows_update(
-            &format!("{}/setup.exe", server.base()),
-            &format!("{}/setup.exe.sha256", server.base()),
-            &staged,
-            INSTALLER,
-            |fraction| progress.push(fraction),
-        )
-        .unwrap();
-        assert_eq!(installer, staged.join(INSTALLER));
-        assert_eq!(
-            std::fs::read_to_string(&installer).unwrap(),
-            "installer bytes"
-        );
-        assert_eq!(progress.last(), Some(&1.0));
-
-        let corrupt = installer_server("0".repeat(64));
-        assert_eq!(
-            prepare_windows_update(
-                &format!("{}/setup.exe", corrupt.base()),
-                &format!("{}/setup.exe.sha256", corrupt.base()),
-                &staged,
-                INSTALLER,
-                |_| {},
-            ),
-            Err("The downloaded installer doesn't match its checksum.".to_string())
-        );
-        assert!(!staged.join(INSTALLER).exists());
-    }
-
     #[cfg(target_os = "macos")]
     #[test]
     fn swapping_replaces_the_bundle_and_cleans_up() {
@@ -1004,6 +872,7 @@ mod tests {
             &staged.join("Ryft.app"),
             &target.join("Ryft.app"),
             &Version::new(9, 9, 0),
+            |_| Ok(()),
         )
         .unwrap();
 
@@ -1015,6 +884,29 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().starts_with(".Ryft-"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn swapping_keeps_the_bundle_when_the_copy_fails_verification() {
+        let directory = tempfile::tempdir().unwrap();
+        let staged = directory.path().join("staged/Ryft.app");
+        let target = directory.path().join("target/Ryft.app");
+        std::fs::create_dir_all(staged.join("Contents")).unwrap();
+        std::fs::create_dir_all(target.join("Contents")).unwrap();
+        std::fs::write(target.join("Contents/old.txt"), "old").unwrap();
+
+        assert_eq!(
+            super::swap_bundle(&staged, &target, &Version::new(9, 9, 0), |_| Err(
+                "rejected".to_string()
+            )),
+            Err("rejected".to_string())
+        );
+        assert!(target.join("Contents/old.txt").exists());
+        let leftovers = std::fs::read_dir(directory.path().join("target"))
+            .unwrap()
+            .count();
+        assert_eq!(leftovers, 1);
     }
 
     #[test]
