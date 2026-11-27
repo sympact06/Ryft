@@ -69,7 +69,7 @@ fn whitespace_only_changes_disappear_when_ignored() {
             ignore_whitespace,
         };
         match unstaged_file_patch(repo.workdir(), "a.txt", options).unwrap() {
-            FilePatch::Text(text) => text,
+            FilePatch::Text(bytes) => String::from_utf8(bytes).unwrap(),
             other => panic!("unexpected patch {other:?}"),
         }
     };
@@ -211,6 +211,7 @@ fn compare_lists_changes_between_two_commits() {
     else {
         panic!("expected a text patch");
     };
+    let patch = String::from_utf8(patch).unwrap();
     assert!(patch.contains("+two"), "{patch}");
 }
 
@@ -650,4 +651,35 @@ fn lfs_files_are_flagged_by_their_attributes() {
     assert!(is_lfs_path(repo.workdir(), "a.bin"));
     assert!(!is_lfs_path(repo.workdir(), "a.txt"));
     assert!(uses_lfs(repo.workdir()));
+}
+
+#[test]
+fn patches_of_non_utf8_file_names_are_refused() {
+    let repo = TestRepo::new().unwrap();
+    // Most file systems here reject such names, so the file only exists in
+    // the index.
+    let repository = git2::Repository::open(repo.workdir()).unwrap();
+    let mut index = repository.index().unwrap();
+    let entry = git2::IndexEntry {
+        ctime: git2::IndexTime::new(0, 0),
+        mtime: git2::IndexTime::new(0, 0),
+        dev: 0,
+        ino: 0,
+        mode: 0o100644,
+        uid: 0,
+        gid: 0,
+        file_size: 0,
+        id: git2::Oid::ZERO_SHA1,
+        flags: 0,
+        flags_extended: 0,
+        path: b"caf\xe9.txt".to_vec(),
+    };
+    index.add_frombuffer(&entry, b"one\n").unwrap();
+    index.write().unwrap();
+
+    let status = load_status(repo.workdir()).unwrap();
+    let path = &status.staged[0].path;
+    assert_eq!(path, "caf\u{fffd}.txt");
+    let error = staged_file_patch(repo.workdir(), path, PatchOptions::default()).unwrap_err();
+    assert!(error.to_string().contains("isn't valid UTF-8"), "{error}");
 }

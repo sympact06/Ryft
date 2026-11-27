@@ -40,7 +40,10 @@ fn image_kind(path: &str) -> Option<ImageKind> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FilePatch {
-    Text(String),
+    /// The patch's exact bytes, as Git wrote them. Decode them only for
+    /// display: partial staging rebuilds patches from these bytes, so they
+    /// keep non-UTF-8 content and carriage returns.
+    Text(Vec<u8>),
     TooLarge {
         bytes: usize,
     },
@@ -198,7 +201,18 @@ fn render_patch(
                 && delta.old_file().path_bytes() == Some(path.as_bytes()))
     });
     let Some(ix) = matching else {
-        return Ok(FilePatch::Text(String::new()));
+        // Status names files by their lossily decoded path, which can't name
+        // a file whose path isn't valid UTF-8. Say so instead of showing an
+        // empty diff; such a file can't be staged line by line.
+        let lossy_match = |bytes: Option<&[u8]>| bytes.map(lossy).as_deref() == Some(path);
+        if diff.deltas().any(|delta| {
+            lossy_match(delta.new_file().path_bytes()) || lossy_match(delta.old_file().path_bytes())
+        }) {
+            return Err(GitError::Invalid(format!(
+                "Ryft can't show the changes of “{path}” because its name isn't valid UTF-8."
+            )));
+        }
+        return Ok(FilePatch::Text(Vec::new()));
     };
     let patch = git2::Patch::from_diff(&diff, ix)?;
     // libgit2 only knows a file is binary once the patch has loaded it.
@@ -207,22 +221,21 @@ fn render_patch(
         .is_none_or(|patch| patch.delta().flags().is_binary());
     if binary && let Some(kind) = image_kind(path) {
         let Some(delta) = diff.get_delta(ix) else {
-            return Ok(FilePatch::Text(String::new()));
+            return Ok(FilePatch::Text(Vec::new()));
         };
         return image_patch(repository, &delta, kind, path, options, workdir_side);
     }
     let Some(mut patch) = patch else {
         let Some(delta) = diff.get_delta(ix) else {
-            return Ok(FilePatch::Text(String::new()));
+            return Ok(FilePatch::Text(Vec::new()));
         };
-        return Ok(FilePatch::Text(binary_header(&delta)));
+        return Ok(FilePatch::Text(binary_header(&delta).into_bytes()));
     };
     let size = patch.size(true, true, true);
     if !options.force && size > MAX_PATCH_BYTES {
         return Ok(FilePatch::TooLarge { bytes: size });
     }
-    let buffer = patch.to_buf()?;
-    Ok(FilePatch::Text(lossy(&buffer)))
+    Ok(FilePatch::Text(patch.to_buf()?.to_vec()))
 }
 
 fn image_patch(
@@ -248,7 +261,7 @@ fn image_patch(
         _ => Some(blob(delta.new_file().id())?),
     };
     if old.is_none() && new.is_none() {
-        return Ok(FilePatch::Text(binary_header(delta)));
+        return Ok(FilePatch::Text(binary_header(delta).into_bytes()));
     }
     let bytes = old.as_ref().map_or(0, Vec::len) + new.as_ref().map_or(0, Vec::len);
     if !options.force && bytes > MAX_PATCH_BYTES {
@@ -288,7 +301,8 @@ pub struct PatchLine {
     pub origin: char,
     pub old_line: Option<u32>,
     pub new_line: Option<u32>,
-    text: String,
+    /// The line's exact bytes after the origin, without the `\n`.
+    bytes: Vec<u8>,
     no_newline: bool,
 }
 
@@ -307,7 +321,8 @@ impl PatchHunk {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedPatch {
-    header: Vec<String>,
+    /// The exact bytes of the lines before the first hunk, without `\n`.
+    header: Vec<Vec<u8>>,
     pub hunks: Vec<PatchHunk>,
 }
 
@@ -316,14 +331,20 @@ fn hunk_start(range: &str) -> Option<u32> {
 }
 
 /// Parses a single-file patch as produced by the `*_file_patch` functions.
-pub fn parse_patch(patch: &str) -> ParsedPatch {
+/// Lines keep their exact bytes, so `partial_patch` writes back what Git
+/// wrote, including carriage returns and non-UTF-8 content.
+pub fn parse_patch(patch: &[u8]) -> ParsedPatch {
     let mut parsed = ParsedPatch {
         header: Vec::new(),
         hunks: Vec::new(),
     };
     let (mut old_line, mut new_line) = (0, 0);
-    for line in patch.lines() {
-        if let Some(rest) = line.strip_prefix("@@ -") {
+    for line in patch.split_inclusive(|&byte| byte == b'\n') {
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        if let Some(rest) = line.strip_prefix(b"@@ -") {
+            // Only the ASCII ranges are read; the function context after
+            // them may be in any encoding.
+            let rest = String::from_utf8_lossy(rest);
             let mut ranges = rest.split_whitespace();
             let old_start = ranges.next().and_then(hunk_start).unwrap_or(0);
             let new_start = ranges
@@ -340,18 +361,18 @@ pub fn parse_patch(patch: &str) -> ParsedPatch {
             continue;
         }
         let Some(hunk) = parsed.hunks.last_mut() else {
-            parsed.header.push(line.to_string());
+            parsed.header.push(line.to_vec());
             continue;
         };
-        let (origin, text) = match line.chars().next() {
-            Some(origin @ ('+' | '-' | ' ')) => (origin, &line[1..]),
-            Some('\\') => {
+        let (origin, bytes) = match line.split_first() {
+            Some((&origin @ (b'+' | b'-' | b' '), bytes)) => (char::from(origin), bytes),
+            Some((b'\\', _)) => {
                 if let Some(previous) = hunk.lines.last_mut() {
                     previous.no_newline = true;
                 }
                 continue;
             }
-            None => (' ', ""),
+            None => (' ', &[][..]),
             Some(_) => continue,
         };
         let (old, new) = match origin {
@@ -369,7 +390,7 @@ pub fn parse_patch(patch: &str) -> ParsedPatch {
             origin,
             old_line: old,
             new_line: new,
-            text: text.to_string(),
+            bytes: bytes.to_vec(),
             no_newline: false,
         });
     }
@@ -386,54 +407,53 @@ pub fn partial_patch(
     patch: &ParsedPatch,
     reverse: bool,
     selected: impl Fn(usize, &PatchLine) -> bool,
-) -> Option<String> {
+) -> Option<Vec<u8>> {
     let creates = patch
         .header
         .iter()
-        .any(|line| line.starts_with("new file mode"));
+        .any(|line| line.starts_with(b"new file mode"));
     let deletes = patch
         .header
         .iter()
-        .any(|line| line.starts_with("deleted file mode"));
+        .any(|line| line.starts_with(b"deleted file mode"));
     let mut every_change_selected = true;
-    let mut text = String::new();
+    let mut text = Vec::new();
     for line in &patch.header {
-        text.push_str(line);
-        text.push('\n');
+        text.extend_from_slice(line);
+        text.push(b'\n');
     }
     let mut any_change = false;
     for (hunk_index, hunk) in patch.hunks.iter().enumerate() {
-        let mut body = String::new();
+        let mut body = Vec::new();
         let mut hunk_changes = false;
         for line in &hunk.lines {
             let origin = if line.origin == ' ' {
-                Some(' ')
+                Some(b' ')
             } else if selected(hunk_index, line) {
                 hunk_changes = true;
-                Some(line.origin)
+                Some(if line.origin == '+' { b'+' } else { b'-' })
             } else {
                 every_change_selected = false;
                 match (line.origin, reverse) {
-                    ('-', false) | ('+', true) => Some(' '),
+                    ('-', false) | ('+', true) => Some(b' '),
                     _ => None,
                 }
             };
             if let Some(origin) = origin {
                 body.push(origin);
-                body.push_str(&line.text);
-                body.push('\n');
+                body.extend_from_slice(&line.bytes);
+                body.push(b'\n');
                 if line.no_newline {
-                    body.push_str("\\ No newline at end of file\n");
+                    body.extend_from_slice(b"\\ No newline at end of file\n");
                 }
             }
         }
         if hunk_changes {
             any_change = true;
-            text.push_str(&format!(
-                "@@ -{},0 +{},0 @@\n",
-                hunk.old_start, hunk.new_start
-            ));
-            text.push_str(&body);
+            text.extend_from_slice(
+                format!("@@ -{},0 +{},0 @@\n", hunk.old_start, hunk.new_start).as_bytes(),
+            );
+            text.extend_from_slice(&body);
         }
     }
     let partial_unsupported = (deletes || (creates && reverse)) && !every_change_selected;
@@ -481,7 +501,16 @@ mod tests {
         assert_eq!(arguments(ToolSource::Unstaged), expected(&[]));
     }
 
-    const PATCH: &str = "diff --git a/f.txt b/f.txt\nindex 1..2 100644\n--- a/f.txt\n+++ b/f.txt\n@@ -1,4 +1,4 @@\n one\n-two\n+TWO\n three\n four\n@@ -8,3 +8,4 @@\n eight\n nine\n+nine and a half\n ten\n";
+    const PATCH: &[u8] = b"diff --git a/f.txt b/f.txt\nindex 1..2 100644\n--- a/f.txt\n+++ b/f.txt\n@@ -1,4 +1,4 @@\n one\n-two\n+TWO\n three\n four\n@@ -8,3 +8,4 @@\n eight\n nine\n+nine and a half\n ten\n";
+
+    fn partial(
+        patch: &[u8],
+        reverse: bool,
+        selected: impl Fn(usize, &super::PatchLine) -> bool,
+    ) -> Option<String> {
+        partial_patch(&parse_patch(patch), reverse, selected)
+            .map(|bytes| String::from_utf8(bytes).unwrap())
+    }
 
     #[test]
     fn hunks_carry_line_numbers() {
@@ -498,29 +527,34 @@ mod tests {
 
     #[test]
     fn forward_partial_keeps_unselected_deletions_as_context() {
-        let parsed = parse_patch(PATCH);
-        let patch = partial_patch(&parsed, false, |_, line| line.origin == '+').unwrap();
+        let patch = partial(PATCH, false, |_, line| line.origin == '+').unwrap();
         assert!(patch.contains("@@ -1,0 +1,0 @@\n one\n two\n+TWO\n three\n four\n"));
         assert!(patch.contains("+nine and a half\n"));
-        assert!(partial_patch(&parsed, false, |_, _| false).is_none());
+        assert!(partial(PATCH, false, |_, _| false).is_none());
     }
 
     #[test]
     fn reverse_partial_keeps_unselected_additions_as_context() {
-        let parsed = parse_patch(PATCH);
-        let patch = partial_patch(&parsed, true, |hunk, _| hunk == 0).unwrap();
+        let patch = partial(PATCH, true, |hunk, _| hunk == 0).unwrap();
         assert!(patch.contains("-two\n+TWO\n"));
         assert!(!patch.contains("@@ -8"));
-        let only_deletion = partial_patch(&parsed, true, |_, line| line.origin == '-').unwrap();
+        let only_deletion = partial(PATCH, true, |_, line| line.origin == '-').unwrap();
         assert!(only_deletion.contains(" one\n-two\n TWO\n three\n"));
     }
 
     #[test]
+    fn partial_patches_keep_exact_line_bytes() {
+        let patch = b"diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,3 @@\n one\r\n-caf\xe9\r\n+CAF\xc9\r\n+end\n\\ No newline at end of file\n";
+        let partial = partial_patch(&parse_patch(patch), false, |_, _| true).unwrap();
+        let body = b"@@ -1,0 +1,0 @@\n one\r\n-caf\xe9\r\n+CAF\xc9\r\n+end\n\\ No newline at end of file\n";
+        assert!(partial.ends_with(body));
+    }
+
+    #[test]
     fn partial_removal_of_a_created_file_is_refused() {
-        let created = "diff --git a/n.txt b/n.txt\nnew file mode 100644\n--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1,2 @@\n+a\n+b\n";
-        let parsed = parse_patch(created);
-        assert!(partial_patch(&parsed, true, |_, line| line.new_line == Some(1)).is_none());
-        assert!(partial_patch(&parsed, true, |_, _| true).is_some());
-        assert!(partial_patch(&parsed, false, |_, line| line.new_line == Some(1)).is_some());
+        let created = b"diff --git a/n.txt b/n.txt\nnew file mode 100644\n--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1,2 @@\n+a\n+b\n";
+        assert!(partial(created, true, |_, line| line.new_line == Some(1)).is_none());
+        assert!(partial(created, true, |_, _| true).is_some());
+        assert!(partial(created, false, |_, line| line.new_line == Some(1)).is_some());
     }
 }

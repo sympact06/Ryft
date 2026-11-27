@@ -177,6 +177,9 @@ pub(crate) fn is_lfs(repository: &Repository, path: &str) -> bool {
     )
 }
 
+/// The new and old paths of `delta`, decoded lossily. A path that isn't
+/// valid UTF-8 can't round-trip through these strings, so the patch readers
+/// in `diff.rs` refuse it rather than stage parts of the wrong file.
 fn delta_paths(delta: &git2::DiffDelta<'_>) -> (String, Option<String>) {
     let new_path = delta.new_file().path_bytes().map(lossy);
     let old_path = delta.old_file().path_bytes().map(lossy);

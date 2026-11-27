@@ -246,7 +246,7 @@ pub enum Operation {
     /// Applies a partial patch of the index or working tree (hunks or lines)
     /// to the single file at `path`.
     ApplyPatch {
-        patch: String,
+        patch: Vec<u8>,
         kind: PatchKind,
         path: String,
     },
@@ -649,7 +649,7 @@ impl Operation {
                 arguments.push("-");
                 runner.run_with(
                     arguments.into_iter().map(OsString::from).collect(),
-                    Some(patch.clone().into_bytes()),
+                    Some(patch.clone()),
                     &[],
                 )?;
             }

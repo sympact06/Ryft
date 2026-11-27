@@ -361,7 +361,9 @@ impl DiffView {
                         "GitHub shows no diff for this file (binary or too large).".into(),
                     )
                 }
-                PullPatch::Text(text) => self.install(Loaded::Patch(FilePatch::Text(text)), cx),
+                PullPatch::Text(text) => {
+                    self.install(Loaded::Patch(FilePatch::Text(text.into_bytes())), cx)
+                }
             }
             cx.notify();
             return;
@@ -430,14 +432,16 @@ impl DiffView {
                 self.state.update(cx, |state, cx| state.set_files([], cx));
                 return;
             }
-            FilePatch::Text(text) if text.trim().is_empty() => {
+            FilePatch::Text(bytes) if bytes.trim_ascii().is_empty() => {
                 self.content = Content::Empty;
                 self.state.update(cx, |state, cx| state.set_files([], cx));
                 return;
             }
-            FilePatch::Text(text) => {
-                let parsed = DiffFile::parse(&text);
-                self.patch = Some(Rc::new(parse_patch(&text)));
+            FilePatch::Text(bytes) => {
+                // The decoded text is for display only; staging hunks and
+                // lines works on the exact bytes.
+                let parsed = DiffFile::parse(&String::from_utf8_lossy(&bytes));
+                self.patch = Some(Rc::new(parse_patch(&bytes)));
                 parsed
             }
         };
@@ -1186,9 +1190,10 @@ mod tests {
     };
 
     fn parse_one(patch: FilePatch) -> DiffFile {
-        let FilePatch::Text(text) = patch else {
+        let FilePatch::Text(bytes) = patch else {
             panic!("patch unexpectedly too large");
         };
+        let text = String::from_utf8_lossy(&bytes);
         let mut files = DiffFile::parse(&text).unwrap_or_else(|error| {
             panic!("DiffFile::parse rejected:\n{text}\n{error}");
         });

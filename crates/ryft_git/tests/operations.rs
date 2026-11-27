@@ -1635,3 +1635,101 @@ fn ignore_path_appends_each_pattern_once() {
             .any(|entry| entry.path == "debug.log")
     );
 }
+
+/// The exact bytes `path` has in the index.
+fn index_bytes(repo: &TestRepo, path: &str) -> Vec<u8> {
+    let repository = git2::Repository::open(repo.workdir()).unwrap();
+    let entry = repository
+        .index()
+        .unwrap()
+        .get_path(std::path::Path::new(path), 0)
+        .unwrap();
+    repository.find_blob(entry.id).unwrap().content().to_vec()
+}
+
+#[test]
+fn partial_staging_keeps_crlf_line_endings() {
+    let repo = TestRepo::new().unwrap();
+    repo.git(&["config", "core.autocrlf", "false"]).unwrap();
+    repo.write(
+        "f.txt",
+        "one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven\r\neight\r\n",
+    )
+    .unwrap();
+    repo.commit_all("CRLF").unwrap();
+    repo.write(
+        "f.txt",
+        "one\r\nTWO\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven\r\nEIGHT\r\n",
+    )
+    .unwrap();
+
+    let unstaged =
+        file_patch(&unstaged_file_patch(repo.workdir(), "f.txt", PatchOptions::default()).unwrap());
+    let second_line = partial_patch(&unstaged, false, |_, line| {
+        line.old_line == Some(2) || line.new_line == Some(2)
+    })
+    .unwrap();
+    run(
+        &repo,
+        Operation::ApplyPatch {
+            patch: second_line,
+            kind: PatchKind::Stage,
+            path: "f.txt".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        index_bytes(&repo, "f.txt"),
+        b"one\r\nTWO\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven\r\neight\r\n"
+    );
+}
+
+#[test]
+fn partial_staging_and_discarding_keep_non_utf8_bytes() {
+    let repo = TestRepo::new().unwrap();
+    let path = repo.workdir().join("latin1.txt");
+    std::fs::write(&path, b"caf\xe9\nmiddle\nr\xe9sum\xe9").unwrap();
+    repo.commit_all("Latin-1").unwrap();
+    std::fs::write(&path, b"CAF\xc9\nmiddle\nR\xc9SUM\xc9").unwrap();
+
+    // Stage the first line only; the last line has no newline at the end.
+    let unstaged = file_patch(
+        &unstaged_file_patch(repo.workdir(), "latin1.txt", PatchOptions::default()).unwrap(),
+    );
+    let first_line = partial_patch(&unstaged, false, |_, line| {
+        line.old_line == Some(1) || line.new_line == Some(1)
+    })
+    .unwrap();
+    run(
+        &repo,
+        Operation::ApplyPatch {
+            patch: first_line,
+            kind: PatchKind::Stage,
+            path: "latin1.txt".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        index_bytes(&repo, "latin1.txt"),
+        b"CAF\xc9\nmiddle\nr\xe9sum\xe9"
+    );
+
+    // Discard the remaining working tree change to the last line.
+    let unstaged = file_patch(
+        &unstaged_file_patch(repo.workdir(), "latin1.txt", PatchOptions::default()).unwrap(),
+    );
+    let last_line = partial_patch(&unstaged, true, |_, _| true).unwrap();
+    run(
+        &repo,
+        Operation::ApplyPatch {
+            patch: last_line,
+            kind: PatchKind::Discard,
+            path: "latin1.txt".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"CAF\xc9\nmiddle\nr\xe9sum\xe9"
+    );
+}
