@@ -36,6 +36,8 @@ use crate::{
     github::GitHubRepository,
     github_view, keyed_id,
     repository::{Repository, RowContent, Selection, short_sha},
+    signing::signature_badge,
+    signing_view,
     theme::{LANE_COLORS, lane_color},
 };
 
@@ -620,6 +622,16 @@ impl GraphView {
                                             this.child(github_view::render_commit_checks(
                                                 summary.oid,
                                                 checks,
+                                                cx,
+                                            ))
+                                        })
+                                        .when(summary.signed, |this| {
+                                            this.child(signing_view::render_signature_icon(
+                                                summary.oid,
+                                                &signature_badge(
+                                                    repository.signature(summary.oid),
+                                                    github.verification(summary.oid),
+                                                ),
                                                 cx,
                                             ))
                                         }),

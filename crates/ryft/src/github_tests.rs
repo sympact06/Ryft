@@ -739,3 +739,156 @@ async fn clone_dialog_keeps_repositories_and_refreshes_on_request(cx: &mut TestA
     assert!(shows_repository(handle, "acme/gadgets", cx));
     assert_eq!(repository_list_requests(&server), 3);
 }
+
+/// Commits the working tree signed with a new SSH key in the repository's
+/// HOME, as git would for a profile that signs.
+fn commit_signed(repo: &TestRepo, message: &str) -> ryft_git::Oid {
+    let ssh_keygen = ryft_git::SigningTools::detect(&repo.git)
+        .ssh_keygen
+        .expect("ssh-keygen is installed")
+        .path;
+    let private_key = repo.home().join("signing_key");
+    ryft_git::generate_ssh_key(&ssh_keygen, &private_key, "test@ryft.dev", None).unwrap();
+    repo.git(&["add", "-A"]).unwrap();
+    let mut context = repo.context();
+    context.config_overrides.extend([
+        ("gpg.format".to_string(), "ssh".to_string()),
+        (
+            "user.signingkey".to_string(),
+            format!("{}.pub", private_key.display()),
+        ),
+        (
+            "gpg.ssh.program".to_string(),
+            ssh_keygen.display().to_string(),
+        ),
+    ]);
+    repo.git
+        .run(
+            repo.workdir(),
+            &["commit", "-q", "-S", "-m", message].map(std::ffi::OsStr::new),
+            &context,
+            ryft_git::RunOptions::default(),
+        )
+        .unwrap();
+    repo.head().unwrap()
+}
+
+#[gpui_kit::test]
+async fn signed_commits_show_githubs_verdict(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let config_dir = tempfile::tempdir().unwrap();
+    cx.update(|cx| init_test_app(config_dir.path(), cx));
+    let repo = TestRepo::new().unwrap();
+    repo.write("a.txt", "one\n").unwrap();
+    let head = commit_signed(&repo, "Add widgets").to_string();
+    repo.git(&["remote", "add", "origin", REMOTE_URL]).unwrap();
+    let route_head = head.clone();
+    let verdict_path = format!("/repos/acme/widgets/commits/{head}");
+    let server = MockServer::start(move |request, _| {
+        if request.method == "GET" && request.path == verdict_path {
+            reply(
+                200,
+                r#"{"commit":{"verification":{"verified":true,"reason":"valid"}}}"#,
+            )
+        } else {
+            repository_api(request, &route_head)
+        }
+    })
+    .unwrap();
+    cx.update(|cx| sign_in_as_octo(&server, cx));
+
+    let (handle, _workspace) = open_workspace(&repo, cx);
+    cx.wait_for(handle, TIMEOUT, move |window, _| {
+        window
+            .try_find(keyed_id("commit-signature-icon", head.clone()))
+            .is_some()
+            && gpui_kit::base::test_support::texts(window)
+                .iter()
+                .any(|snapshot| snapshot.text() == "Verified")
+    })
+    .await;
+}
+
+const PUBLIC_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRyftTestKey test@ryft.dev";
+
+/// Opens Settings → Profiles for a profile signed in as octo that signs with
+/// an SSH key GitHub answers `/user/ssh_signing_keys` for with `list_status`.
+async fn open_signing_settings(
+    list_status: u16,
+    cx: &mut TestAppContext,
+) -> (AnyWindowHandle, MockServer, tempfile::TempDir) {
+    cx.executor().allow_parking();
+    let config_dir = tempfile::tempdir().unwrap();
+    cx.update(|cx| init_test_app(config_dir.path(), cx));
+    let public_key = config_dir.path().join("signing.pub");
+    std::fs::write(&public_key, format!("{PUBLIC_KEY}\n")).unwrap();
+    let server = MockServer::start(move |request, _| {
+        match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/user/ssh_signing_keys?per_page=100") if list_status == 200 => {
+                reply(200, "[]")
+            }
+            ("GET", "/user/ssh_signing_keys?per_page=100") => {
+                reply(list_status, r#"{"message":"Not Found"}"#)
+            }
+            ("POST", "/user/ssh_signing_keys") => reply(
+                201,
+                &format!(r#"{{"id":1,"key":"{PUBLIC_KEY}","title":"test@ryft.dev (Ryft)"}}"#),
+            ),
+            ("GET", "/user/emails") => reply(200, "[]"),
+            _ => reply(404, r#"{"message":"Not Found"}"#),
+        }
+    })
+    .unwrap();
+    cx.update(|cx| {
+        sign_in_as_octo(&server, cx);
+        AppServices::update_profiles(cx, |profiles, _| {
+            for profile in &mut profiles.profiles {
+                profile.signing = Some(ryft_config::SigningConfig {
+                    format: ryft_config::SigningFormat::Ssh,
+                    key: public_key.display().to_string(),
+                    sign_commits: true,
+                    sign_tags: true,
+                });
+            }
+        });
+    });
+    let (handle, _) = cx.update(|cx| {
+        gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                crate::settings_window::SettingsView::new(
+                    crate::settings_window::SettingsPage::Profiles,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .unwrap()
+    });
+    (handle, server, config_dir)
+}
+
+#[gpui_kit::test]
+async fn signing_keys_are_added_to_github(cx: &mut TestAppContext) {
+    let (handle, server, _config_dir) = open_signing_settings(200, cx).await;
+    crate::settings_window::ui_tests::click_scrolled_into_view(cx, handle, "signing-add-to-github")
+        .await;
+    cx.wait_for(handle, TIMEOUT, |window, _| {
+        gpui_kit::base::test_support::texts(window)
+            .iter()
+            .any(|snapshot| snapshot.text() == "Added to octo")
+    })
+    .await;
+    let post = requested(&server, "POST", "/user/ssh_signing_keys").unwrap();
+    let body: serde_json::Value = serde_json::from_str(&post.body).unwrap();
+    assert_eq!(body["key"], PUBLIC_KEY);
+    assert_eq!(body["title"], "test@ryft.dev (Ryft)");
+}
+
+#[gpui_kit::test]
+async fn a_sign_in_without_the_key_scope_asks_to_sign_in_again(cx: &mut TestAppContext) {
+    let (handle, _server, _config_dir) = open_signing_settings(404, cx).await;
+    cx.wait_for(handle, TIMEOUT, |window, _| {
+        window.try_find("signing-sign-in-again").is_some()
+    })
+    .await;
+}

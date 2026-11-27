@@ -1,10 +1,10 @@
 use std::sync::{Arc, Mutex};
 
 use ryft_github::{
-    DevicePoll, GitHubClient, GitHubError, MergeMethod, NewPullRequest, NewReview,
-    NewReviewComment, Release, ReleaseAsset, RepoSlug, ReviewEvent, ReviewSide, TokenGrant,
-    download_to_file, latest_release, poll_device_code, refresh_access_token, request_device_code,
-    review_summary,
+    CommitVerification, DevicePoll, GitHubClient, GitHubError, MergeMethod, NewPullRequest,
+    NewReview, NewReviewComment, Release, ReleaseAsset, RepoSlug, ReviewEvent, ReviewSide,
+    SshSigningKey, TokenGrant, download_to_file, latest_release, poll_device_code,
+    refresh_access_token, request_device_code, review_summary,
     test_support::{MockServer, Reply, reply},
 };
 
@@ -468,6 +468,115 @@ fn pull_requests_merge_close_reviews_and_issues() {
     assert_eq!(issues.len(), 1);
     assert_eq!(issues[0].labels[0].name, "bug");
     assert_eq!(issues[0].comments, 2);
+}
+
+#[test]
+fn ssh_signing_keys_are_listed_and_added() {
+    let server = MockServer::start(|request, _| match request.method.as_str() {
+        "POST" => reply(
+            201,
+            r#"{"id":7,"key":"ssh-ed25519 AAAAnew","title":"laptop (Ryft)","created_at":"2026-01-01T00:00:00Z"}"#,
+        ),
+        _ => reply(
+            200,
+            r#"[{"id":3,"key":"ssh-ed25519 AAAAold","title":"old","created_at":"2025-01-01T00:00:00Z"}]"#,
+        ),
+    })
+    .unwrap();
+    let client = GitHubClient::new(server.endpoints(), "token".into());
+    let keys = client.ssh_signing_keys().unwrap();
+    assert_eq!(
+        keys,
+        [SshSigningKey {
+            id: 3,
+            key: "ssh-ed25519 AAAAold".into(),
+            title: "old".into(),
+        }]
+    );
+    let added = client
+        .add_ssh_signing_key("laptop (Ryft)", "ssh-ed25519 AAAAnew")
+        .unwrap();
+    assert_eq!(added.id, 7);
+    let post = server
+        .requests()
+        .into_iter()
+        .find(|request| request.method == "POST")
+        .unwrap();
+    assert_eq!(post.path, "/user/ssh_signing_keys");
+    let body: serde_json::Value = serde_json::from_str(&post.body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"title": "laptop (Ryft)", "key": "ssh-ed25519 AAAAnew"})
+    );
+}
+
+#[test]
+fn signing_key_endpoints_report_a_missing_scope() {
+    let server = MockServer::start(|_, _| reply(404, r#"{"message":"Not Found"}"#)).unwrap();
+    let client = GitHubClient::new(server.endpoints(), "token".into());
+    assert!(matches!(
+        client.ssh_signing_keys(),
+        Err(GitHubError::MissingScope("write:ssh_signing_key"))
+    ));
+    assert!(matches!(
+        client.gpg_keys(),
+        Err(GitHubError::MissingScope("write:gpg_key"))
+    ));
+    assert_eq!(client.emails().unwrap(), None);
+}
+
+#[test]
+fn commit_verifications_are_decoded() {
+    let server = MockServer::start(|request, _| match request.path.as_str() {
+        "/repos/octo/app/commits/abc" => reply(
+            200,
+            r#"{"sha":"abc","commit":{"message":"m","verification":{"verified":true,"reason":"valid","signature":"-----BEGIN SSH SIGNATURE-----","payload":"tree"}}}"#,
+        ),
+        "/repos/octo/app/commits?sha=abc&per_page=100" => reply(
+            200,
+            r#"[{"sha":"abc","commit":{"verification":{"verified":true,"reason":"valid"}}},{"sha":"def","commit":{"verification":{"verified":false,"reason":"unsigned","signature":null}}}]"#,
+        ),
+        _ => reply(422, r#"{"message":"No commit found for SHA: missing"}"#),
+    })
+    .unwrap();
+    let client = GitHubClient::new(server.endpoints(), "token".into());
+    assert_eq!(
+        client.commit_verification(&slug(), "abc").unwrap(),
+        Some(CommitVerification {
+            verified: true,
+            reason: "valid".into(),
+        })
+    );
+    assert_eq!(
+        client.commit_verification(&slug(), "missing").unwrap(),
+        None
+    );
+    let verifications = client.commit_verifications(&slug(), "abc").unwrap();
+    assert_eq!(
+        verifications,
+        [
+            (
+                "abc".to_string(),
+                CommitVerification {
+                    verified: true,
+                    reason: "valid".into(),
+                }
+            ),
+            (
+                "def".to_string(),
+                CommitVerification {
+                    verified: false,
+                    reason: "unsigned".into(),
+                }
+            ),
+        ]
+    );
+    assert!(
+        client
+            .commit_verifications(&slug(), "missing")
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// Reads real data with `RYFT_GITHUB_TOKEN` (for example from `gh auth token`);

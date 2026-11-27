@@ -429,6 +429,18 @@ pub fn classify(output: &str) -> CommandErrorKind {
     if contains_any(&["index.lock", ".lock': file exists"]) {
         CommandErrorKind::Locked
     } else if contains_any(&[
+        "gpg failed to sign the data",
+        "failed to write commit object",
+        "unable to sign the tag",
+        "user.signingKey needs to be set",
+        "ssh-keygen -Y sign is needed",
+        "incorrect passphrase supplied",
+        "No private key found for public key",
+        "Couldn't find key in agent",
+        "invalid value for 'gpg.format'",
+    ]) {
+        CommandErrorKind::Signing
+    } else if contains_any(&[
         "Authentication failed",
         "Permission denied (publickey",
         "could not read Username",
@@ -524,6 +536,22 @@ mod tests {
                 "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository."
             ),
             CommandErrorKind::Authentication
+        );
+        assert_eq!(
+            classify("error: gpg failed to sign the data\nfatal: failed to write commit object"),
+            CommandErrorKind::Signing
+        );
+        assert_eq!(
+            classify(
+                "Load key \"/home/a/.ssh/id_ed25519\": incorrect passphrase supplied to decrypt private key\nfatal: failed to write commit object"
+            ),
+            CommandErrorKind::Signing
+        );
+        assert_eq!(
+            classify(
+                "error: invalid value for 'gpg.format': ''\nfatal: bad config variable 'gpg.format' in file '/home/a/.gitconfig' at line 6"
+            ),
+            CommandErrorKind::Signing
         );
         assert_eq!(
             classify(" ! [rejected]        main -> main (fetch first)"),

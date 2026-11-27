@@ -11,6 +11,7 @@ use smallvec::SmallVec;
 use crate::{
     GitError,
     operations::{RebaseAction, RebaseEntry},
+    signing::{SignatureFormat, signature_format},
     status::{ChangedFile, changed_files, lossy},
 };
 
@@ -29,6 +30,8 @@ pub struct CommitSummary {
     pub author_email: String,
     pub author_time: i64,
     pub author_offset_minutes: i32,
+    /// The commit carries a `gpgsig` or `gpgsig-sha256` header.
+    pub signed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +43,8 @@ pub struct CommitDetails {
     pub committer: Signature,
     pub parents: Vec<Oid>,
     pub files: Vec<ChangedFile>,
+    /// `None` when the commit isn't signed.
+    pub signature_format: Option<SignatureFormat>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,6 +124,8 @@ fn summarize(commit: &git2::Commit<'_>) -> CommitSummary {
         author_email: lossy(author.email_bytes()),
         author_time: when.seconds(),
         author_offset_minutes: when.offset_minutes(),
+        signed: commit.header_field_bytes("gpgsig").is_ok()
+            || commit.header_field_bytes("gpgsig-sha256").is_ok(),
     }
 }
 
@@ -532,6 +539,7 @@ pub fn load_commit_details(workdir: &Path, oid: Oid) -> Result<CommitDetails, Gi
         committer: Signature::from_git(&commit.committer()),
         parents: commit.parent_ids().collect(),
         files: changed_files(&diff)?,
+        signature_format: signature_format(&repository, oid),
     })
 }
 

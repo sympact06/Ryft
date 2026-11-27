@@ -205,11 +205,12 @@ pub enum Operation {
     RemoveRemote {
         name: String,
     },
-    /// Annotated when `message` is set.
+    /// Annotated when `message` is set; `sign` signs an annotated tag.
     CreateTag {
         name: String,
         target: String,
         message: Option<String>,
+        sign: bool,
     },
     DeleteTag {
         name: String,
@@ -561,9 +562,11 @@ impl Operation {
                 name,
                 target,
                 message,
+                sign,
             } => match message {
                 Some(message) => {
-                    let arguments = ["tag", "-a", "-F", "-", name, target]
+                    let kind = if *sign { "-s" } else { "-a" };
+                    let arguments = ["tag", kind, "-F", "-", name, target]
                         .iter()
                         .map(OsString::from)
                         .collect();

@@ -4,6 +4,7 @@ mod diff;
 mod history;
 mod operations;
 mod refs;
+mod signing;
 mod status;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -41,6 +42,13 @@ pub use refs::{
     BranchInfo, HeadState, RefKind, RefLabel, RemoteBranchInfo, RemoteInfo, RepoSnapshot,
     SequenceState, StashInfo, SubmoduleInfo, SubmoduleState, TagInfo, UpstreamInfo, WorktreeInfo,
     load_snapshot,
+};
+pub use signing::{
+    CommitSignature, ConfiguredSigning, GpgSecretKey, InvalidGpgFormat, SignatureCheck,
+    SignatureFormat, SigningTool, SigningTools, SshPublicKey, allowed_signers_line,
+    configured_signing, export_gpg_public_key, generate_gpg_key, generate_ssh_key,
+    invalid_gpg_formats, invalid_gpg_formats_in, list_gpg_secret_keys, parse_gpg_secret_keys,
+    parse_key_created, remove_invalid_gpg_format, signature_format, test_signing, verify_commit,
 };
 pub use status::{ChangeKind, ChangedFile, StatusEntry, WorkingTreeStatus, load_status};
 pub use undo::{PendingUndo, UndoEntry, prepare_undo, sequence_finished};
@@ -111,6 +119,9 @@ pub enum CommandErrorKind {
     Conflict,
     NotFullyMerged,
     NothingToCommit,
+    /// Signing a commit or tag failed: a missing key, a wrong passphrase or
+    /// a signing program that couldn't run.
+    Signing,
     Network,
     Other,
 }

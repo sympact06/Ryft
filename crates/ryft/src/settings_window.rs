@@ -2,13 +2,12 @@ use std::{cell::Cell, collections::HashMap, path::PathBuf, rc::Rc};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _, StyledExt as _, TitleBar,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar,
     WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
     kbd::Kbd,
-    select::{Select, SelectEvent, SelectState},
     spinner::Spinner,
     switch::Switch,
     v_flex,
@@ -20,14 +19,15 @@ use gpui_kit::{
     TestSupportExt as _, WeakEntity, Window, WindowBounds, WindowOptions, div,
     prelude::FluentBuilder as _, px, size,
 };
-use ryft_config::{
-    DiffInlineHighlight, DiffLayout, HttpsAccount, Profile, SecretKey, SigningConfig, SigningFormat,
-};
+use ryft_config::{DiffInlineHighlight, DiffLayout, HttpsAccount, Profile, SecretKey};
 
 use crate::{
     ResultExt as _, brand,
     dialogs::{self, Confirmation, dialog_buttons, focus_once},
-    github, keyed_id, profile, shortcuts,
+    github, keyed_id,
+    profile::{self, find_profile, update_profile},
+    shortcuts,
+    signing_view::SigningSetup,
     theme::{LANE_COLORS, lane_color},
     ui,
     updater::{self, UpdateStatus, Updater},
@@ -812,7 +812,8 @@ impl Render for SettingsView {
                                             ),
                                     )
                                     .child(content),
-                            ),
+                            )
+                            .test_support(),
                     ),
             )
     }
@@ -823,19 +824,18 @@ enum ProfileField {
     Name,
     AuthorName,
     AuthorEmail,
-    SigningKey,
 }
-
-const SIGNING_OPTIONS: [&str; 3] = ["None", "OpenPGP", "SSH"];
 
 struct ProfileForm {
     profile_id: String,
     name: Entity<InputState>,
     author_name: Entity<InputState>,
     author_email: Entity<InputState>,
-    signing_key: Entity<InputState>,
-    signing_format: Entity<SelectState<Vec<SharedString>>>,
+    /// The author email the form last showed, to tell edits made elsewhere
+    /// (such as the signing setup's "Use …") from typing.
+    loaded_email: String,
     email_error: Option<SharedString>,
+    signing: Entity<SigningSetup>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -847,27 +847,6 @@ pub struct ProfilesEditor {
     loaded_github: Option<String>,
     detected_keys: Vec<PathBuf>,
     _subscriptions: Vec<Subscription>,
-}
-
-fn find_profile(id: &str, cx: &App) -> Option<Profile> {
-    AppServices::global(cx).profiles.find(id).cloned()
-}
-
-/// Applies `change` to the profile and persists it only when something changed.
-fn update_profile(id: &str, cx: &mut App, change: impl FnOnce(&mut Profile)) {
-    let Some(mut profile) = find_profile(id, cx) else {
-        return;
-    };
-    let before = profile.clone();
-    change(&mut profile);
-    if profile == before {
-        return;
-    }
-    AppServices::update_profiles(cx, |profiles, _| {
-        if let Some(stored) = profiles.find_mut(&profile.id) {
-            *stored = profile;
-        }
-    });
 }
 
 fn secret_key(profile_id: &str, account: &HttpsAccount) -> SecretKey {
@@ -906,6 +885,13 @@ impl ProfilesEditor {
                     let login = profile.github.as_ref().map(|account| account.login.clone());
                     if login != this.loaded_github {
                         this.select(profile.id, window, cx);
+                    } else if let Some(form) = &mut this.form
+                        && profile.author_email != form.loaded_email
+                    {
+                        form.loaded_email = profile.author_email.clone();
+                        form.author_email.update(cx, |input, cx| {
+                            input.set_value(profile.author_email, window, cx)
+                        });
                     }
                 }),
             ],
@@ -934,30 +920,11 @@ impl ProfilesEditor {
         let name = input(&profile.name, "Profile name");
         let author_name = input(&profile.author_name, "Full name");
         let author_email = input(&profile.author_email, "name@example.com");
-        let signing_key = input(
-            profile
-                .signing
-                .as_ref()
-                .map_or("", |signing| signing.key.as_str()),
-            "Key ID or path to a public key",
-        );
-        let signing_index = match profile.signing.as_ref().map(|signing| signing.format) {
-            None => 0,
-            Some(SigningFormat::OpenPgp) => 1,
-            Some(SigningFormat::Ssh) => 2,
-        };
-        let options: Vec<SharedString> = SIGNING_OPTIONS
-            .iter()
-            .map(|&option| option.into())
-            .collect();
-        let signing_format =
-            cx.new(|cx| SelectState::new(options, Some(IndexPath::new(signing_index)), window, cx));
         let mut subscriptions = Vec::new();
         for (input, field) in [
             (&name, ProfileField::Name),
             (&author_name, ProfileField::AuthorName),
             (&author_email, ProfileField::AuthorEmail),
-            (&signing_key, ProfileField::SigningKey),
         ] {
             subscriptions.push(cx.subscribe_in(
                 input,
@@ -970,23 +937,15 @@ impl ProfilesEditor {
                 },
             ));
         }
-        subscriptions.push(cx.subscribe_in(
-            &signing_format,
-            window,
-            |this, _, event: &SelectEvent<Vec<SharedString>>, _, cx| {
-                if let SelectEvent::Confirm(Some(value)) = event {
-                    this.set_signing_format(value.clone(), cx);
-                }
-            },
-        ));
+        let signing = cx.new(|cx| SigningSetup::new(id.clone(), window, cx));
         self.form = Some(ProfileForm {
             profile_id: id,
             name,
             author_name,
             author_email,
-            signing_key,
-            signing_format,
+            loaded_email: profile.author_email.clone(),
             email_error: None,
+            signing,
             _subscriptions: subscriptions,
         });
         self.loaded_github = profile.github.as_ref().map(|account| account.login.clone());
@@ -1018,37 +977,7 @@ impl ProfilesEditor {
                 form.email_error = None;
                 update_profile(&id, cx, |profile| profile.author_email = value);
             }
-            ProfileField::SigningKey => update_profile(&id, cx, |profile| {
-                if let Some(signing) = &mut profile.signing {
-                    signing.key = value;
-                }
-            }),
         }
-        cx.notify();
-    }
-
-    fn set_signing_format(&mut self, value: SharedString, cx: &mut Context<Self>) {
-        let Some(form) = &self.form else {
-            return;
-        };
-        let format = match value.as_ref() {
-            "OpenPGP" => Some(SigningFormat::OpenPgp),
-            "SSH" => Some(SigningFormat::Ssh),
-            _ => None,
-        };
-        let key = form.signing_key.read(cx).value().trim().to_string();
-        let id = form.profile_id.clone();
-        update_profile(&id, cx, |profile| {
-            let sign_commits = profile
-                .signing
-                .as_ref()
-                .is_none_or(|signing| signing.sign_commits);
-            profile.signing = format.map(|format| SigningConfig {
-                format,
-                key,
-                sign_commits,
-            });
-        });
         cx.notify();
     }
 
@@ -1273,7 +1202,6 @@ impl ProfilesEditor {
             )
             .into(),
         };
-        let signing = profile.signing.clone();
         let color_id = id.clone();
         let identity = ui::card(
             "profile-identity",
@@ -1401,53 +1329,11 @@ impl ProfilesEditor {
                 ))
             })
             .into_any_element();
-        let keys = ui::card(
-            "profile-keys",
-            Some("SSH & signing"),
-            vec![
-                ssh_row,
-                ui::setting_row(
-                    "Commit signing",
-                    None,
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            div().w(px(120.)).child(
-                                Select::new(&form.signing_format)
-                                    .id("profile-signing-format")
-                                    .small(),
-                            ),
-                        )
-                        .child(
-                            div().w(px(220.)).child(
-                                Input::new(&form.signing_key)
-                                    .id("profile-signing-key")
-                                    .small()
-                                    .disabled(signing.is_none()),
-                            ),
-                        ),
-                    cx,
-                ),
-                ui::setting_row(
-                    "Sign commits",
-                    None,
-                    {
-                        let id = id.clone();
-                        Switch::new("profile-sign-commits")
-                            .checked(signing.as_ref().is_some_and(|signing| signing.sign_commits))
-                            .disabled(signing.is_none())
-                            .on_change(move |checked: &bool, _, cx| {
-                                let checked = *checked;
-                                update_profile(&id, cx, |profile| {
-                                    if let Some(signing) = &mut profile.signing {
-                                        signing.sign_commits = checked;
-                                    }
-                                })
-                            })
-                    },
-                    cx,
-                ),
-            ],
+        let keys = ui::card("profile-keys", Some("SSH"), vec![ssh_row]);
+        let signing = ui::card(
+            "profile-signing",
+            Some("Commit signing"),
+            vec![form.signing.clone().into_any_element()],
         );
         let cloning = ui::card(
             "profile-cloning",
@@ -1495,6 +1381,7 @@ impl ProfilesEditor {
             .child(identity)
             .child(github)
             .child(keys)
+            .child(signing)
             .child(accounts)
             .child(cloning)
             .child(
@@ -1945,14 +1832,15 @@ mod tests {
 }
 
 #[cfg(test)]
-mod ui_tests {
+pub(crate) mod ui_tests {
     use std::time::Duration;
 
     use gpui_kit::{
-        AnyWindowHandle, AppContext as _, ElementId, TestAppContext, WindowOptions,
+        AnyWindowHandle, AppContext as _, ElementId, ScrollDelta, TestAppContext, WindowOptions,
+        point, px,
         test::{TestAppContextExt as _, TestWindowExt as _},
     };
-    use ryft_config::{Appearance, PullMode};
+    use ryft_config::{Appearance, PullMode, SigningFormat};
 
     use super::{SettingsPage, SettingsView, SettingsWindow, open_settings};
     use crate::{
@@ -1973,6 +1861,40 @@ mod ui_tests {
             window.try_find(target.clone()).is_some()
         })
         .await;
+        cx.update_window(handle, |_, window, cx| window.click(id, cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// Scrolls the settings page until `id` is on screen, then clicks it.
+    pub(crate) async fn click_scrolled_into_view(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        id: impl Into<ElementId>,
+    ) {
+        let id = id.into();
+        let target = id.clone();
+        cx.wait_for(handle, TIMEOUT, move |window, _| {
+            window.try_find(target.clone()).is_some()
+        })
+        .await;
+        for _ in 0..50 {
+            let visible = cx
+                .update_window(handle, |_, window, _| window.find(id.clone()).visible())
+                .unwrap();
+            if visible {
+                break;
+            }
+            cx.update_window(handle, |_, window, cx| {
+                window.scroll(
+                    "settings-content",
+                    ScrollDelta::Pixels(point(px(0.), px(-120.))),
+                    cx,
+                )
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
         cx.update_window(handle, |_, window, cx| window.click(id, cx))
             .unwrap();
         cx.run_until_parked();
@@ -2013,6 +1935,19 @@ mod ui_tests {
             window.try_find("profile-name").is_some()
         })
         .await;
+        let signing_format = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                AppServices::global(cx)
+                    .active_profile()
+                    .signing
+                    .as_ref()
+                    .map(|signing| signing.format)
+            })
+        };
+        click_scrolled_into_view(cx, handle, keyed_id("signing-format", "ssh")).await;
+        assert_eq!(signing_format(cx), Some(SigningFormat::Ssh));
+        click_scrolled_into_view(cx, handle, keyed_id("signing-format", "off")).await;
+        assert_eq!(signing_format(cx), None);
 
         cx.update(|cx| open_settings(SettingsPage::Shortcuts, cx));
         assert_eq!(

@@ -17,16 +17,18 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, ParentElement as _, PathPromptOptions, SharedString,
-    Styled as _, Task, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    App, AppContext as _, Context, Entity, InteractiveElement as _, ParentElement as _,
+    PathPromptOptions, SharedString, Styled as _, Task, WeakEntity, Window, div,
+    prelude::FluentBuilder as _, px,
 };
+use ryft_config::SigningFormat;
 use ryft_git::{
     Operation, RepoSnapshot, SequenceKind, SwitchTarget, branch_name_is_valid, tag_name_is_valid,
 };
 
 use crate::{
     ResultExt as _,
-    git_helpers::{PromptKind, PromptReply, PromptRequest},
+    git_helpers::{PromptKind, PromptReply, PromptRequest, matching_key},
     github, keyed_id,
     repository::Repository,
     workspace::{AppServices, Workspace},
@@ -366,6 +368,16 @@ pub fn open_create_tag(
     let push = cx.new(|_| false);
     let focused = Rc::new(Cell::new(false));
     let start = Rc::new(start);
+    let signing = AppServices::global(cx)
+        .active_profile()
+        .signing
+        .clone()
+        .filter(|signing| signing.has_key() && signing.sign_tags);
+    let sign = signing.is_some();
+    let signing_note = match signing.map(|signing| signing.format) {
+        Some(SigningFormat::OpenPgp) => "Annotated tags are signed with your OpenPGP key",
+        _ => "Annotated tags are signed with your SSH key",
+    };
     window.open_dialog(cx, move |dialog, window, cx| {
         focus_once(&focused, &name, window, cx);
         let existing = tag_names(&repository, cx);
@@ -395,6 +407,15 @@ pub fn open_create_tag(
                             .child(format!("Points at {}", start.label)),
                     )
                     .child(Textarea::new(&message))
+                    .when(sign, |this| {
+                        this.child(
+                            div()
+                                .id("tag-signing-note")
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(signing_note),
+                        )
+                    })
                     .when_some(push_remote.clone(), |this, remote| {
                         this.child(
                             Checkbox::new("tag-push")
@@ -422,6 +443,7 @@ pub fn open_create_tag(
                     name: name.clone(),
                     target: ok_start.reference.clone(),
                     message: (!message.is_empty()).then_some(message),
+                    sign,
                 };
                 let push_to = ok_remote.clone().filter(|_| *ok_push.read(cx));
                 repository.update(cx, |repository, cx| match push_to {
@@ -979,8 +1001,9 @@ pub fn confirm_stash_and_switch(
 /// Writes the active profile's identity, signing and SSH key into the
 /// repository's `.git/config` after listing the exact entries.
 pub fn confirm_apply_identity(repository: Entity<Repository>, window: &mut Window, cx: &mut App) {
-    let profile = AppServices::global(cx).active_profile().clone();
-    let pairs = crate::profile::repository_config(&profile);
+    let services = AppServices::global(cx);
+    let profile = services.active_profile().clone();
+    let pairs = crate::profile::repository_config(&profile, &services.signing_tools);
     let listing = pairs
         .iter()
         .map(|(key, value)| format!("{key} = {value}"))
@@ -1310,14 +1333,26 @@ pub fn open_prompt(request: PromptRequest, window: &mut Window, cx: &mut App) {
         reply,
     } = request;
     let responder = PromptResponder(Rc::new(RefCell::new(Some(reply))));
-    let masked = matches!(kind, PromptKind::Password { .. } | PromptKind::Passphrase);
+    let masked = matches!(
+        kind,
+        PromptKind::Password { .. } | PromptKind::Passphrase { .. }
+    );
     let input = cx.new(|cx| InputState::new(window, cx).masked(masked));
     let save_token = cx.new(|_| true);
+    let remember_passphrase = cx.new(|_| true);
     let focused = Rc::new(Cell::new(false));
     let (title, input_label, ok_label): (SharedString, Option<&'static str>, &'static str) =
         match &kind {
             PromptKind::HostKeyConfirm => ("Unknown host".into(), None, "Trust Host"),
-            PromptKind::Passphrase => ("Unlock SSH key".into(), Some("Passphrase"), "Unlock"),
+            PromptKind::Passphrase { .. } => (
+                if prompt.trim_start().starts_with("Enter passphrase for \"") {
+                    "Unlock signing key".into()
+                } else {
+                    "Unlock SSH key".into()
+                },
+                Some("Passphrase"),
+                "Unlock",
+            ),
             PromptKind::Username { url } => (
                 format!("Sign in to {url}").into(),
                 Some("Username"),
@@ -1332,6 +1367,14 @@ pub fn open_prompt(request: PromptRequest, window: &mut Window, cx: &mut App) {
         };
     let is_password = matches!(kind, PromptKind::Password { .. });
     let is_host_key = kind == PromptKind::HostKeyConfirm;
+    let can_remember = match &kind {
+        PromptKind::Passphrase { key } => matching_key(
+            key.as_deref(),
+            session.rememberable_keys.iter().map(String::as_str),
+        )
+        .is_some(),
+        _ => false,
+    };
     let profile_name = session.profile_name.clone();
     window.open_dialog(cx, move |dialog, window, cx| {
         if input_label.is_some() {
@@ -1339,6 +1382,9 @@ pub fn open_prompt(request: PromptRequest, window: &mut Window, cx: &mut App) {
         }
         let checked = *save_token.read(cx);
         let toggle = save_token.clone();
+        let remember_checked = *remember_passphrase.read(cx);
+        let remember_toggle = remember_passphrase.clone();
+        let ok_remember = remember_passphrase.clone();
         let ok_responder = responder.clone();
         let cancel_responder = responder.clone();
         let close_responder = responder.clone();
@@ -1383,6 +1429,20 @@ pub fn open_prompt(request: PromptRequest, window: &mut Window, cx: &mut App) {
                                     });
                                 }),
                         )
+                    })
+                    .when(can_remember, |this| {
+                        this.child(
+                            Checkbox::new("prompt-remember-passphrase")
+                                .label("Remember passphrase in the system keychain")
+                                .checked(remember_checked)
+                                .on_change(move |checked: &bool, _, cx| {
+                                    let checked = *checked;
+                                    remember_toggle.update(cx, |value, cx| {
+                                        *value = checked;
+                                        cx.notify();
+                                    });
+                                }),
+                        )
                     }),
             )
             .footer(dialog_buttons(ok_label))
@@ -1395,13 +1455,14 @@ pub fn open_prompt(request: PromptRequest, window: &mut Window, cx: &mut App) {
                 ok_responder.send(PromptReply {
                     answer: Some(answer),
                     save_token: is_password && *ok_save.read(cx),
+                    remember_passphrase: can_remember && *ok_remember.read(cx),
                 });
                 true
             })
             .on_cancel(move |_, _, _| {
                 cancel_responder.send(PromptReply {
                     answer: is_host_key.then(|| "no".to_string()),
-                    save_token: false,
+                    ..PromptReply::default()
                 });
                 true
             })

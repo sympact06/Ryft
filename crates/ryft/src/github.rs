@@ -28,10 +28,10 @@ use ryft_config::{
 };
 use ryft_git::{ChangeKind, ChangedFile, Oid};
 use ryft_github::{
-    CheckState, CommitChecks, DeviceCode, DevicePoll, Endpoints, GitHubClient, GitHubError, Issue,
-    Job, MergeMethod, NewPullRequest, NewReview, NewReviewComment, PullRequest, PullRequestFile,
-    PullRequestStatus, RepoSlug, ReviewEvent, SIGN_IN_SCOPES, TokenGrant, WorkflowRun,
-    poll_device_code, refresh_access_token, request_device_code,
+    CheckState, CommitChecks, CommitVerification, DeviceCode, DevicePoll, Endpoints, GitHubClient,
+    GitHubError, Issue, Job, MergeMethod, NewPullRequest, NewReview, NewReviewComment, PullRequest,
+    PullRequestFile, PullRequestStatus, RepoSlug, ReviewEvent, SIGN_IN_SCOPES, TokenGrant,
+    WorkflowRun, poll_device_code, refresh_access_token, request_device_code,
 };
 use serde::{Deserialize, Serialize};
 
@@ -48,7 +48,7 @@ pub const HOST: &str = "github.com";
 const POLL_TICK: Duration = Duration::from_secs(10);
 /// Without running workflows, refresh every `IDLE_TICKS` poll ticks.
 const IDLE_TICKS: u32 = 6;
-const TOKEN_SCOPES_URL: &str = "https://github.com/settings/tokens/new?scopes=repo,workflow,read:org,user:email&description=Ryft";
+const TOKEN_SCOPES_URL: &str = "https://github.com/settings/tokens/new?scopes=repo,workflow,read:org,user:email,write:ssh_signing_key,write:gpg_key&description=Ryft";
 
 type Shared<T> = Arc<Mutex<T>>;
 
@@ -139,6 +139,8 @@ pub struct GitHubServices {
     ssh_hosts: Shared<HashMap<String, Option<String>>>,
     /// Counts sign-ins, so views reload after the same account signs in again.
     sign_ins: u64,
+    /// Counts signing keys added to GitHub, so signature verdicts reload.
+    signing_key_additions: u64,
     repository_directory: PathBuf,
     /// By GitHub login.
     repository_lists: HashMap<String, Entity<RepositoryList>>,
@@ -165,6 +167,7 @@ impl GitHubServices {
             avatars,
             ssh_hosts: Arc::default(),
             sign_ins: 0,
+            signing_key_additions: 0,
             repository_directory: cache_directory.join("repositories"),
             repository_lists: HashMap::new(),
         }
@@ -173,6 +176,16 @@ impl GitHubServices {
     pub fn avatar(&self, login: &str) -> Option<&PathBuf> {
         self.avatars.get(login)
     }
+
+    pub fn sign_ins(&self) -> u64 {
+        self.sign_ins
+    }
+}
+
+/// Records that a signing key was added to GitHub: its verdicts on commits
+/// signed with that key may change.
+pub fn note_signing_key_added(cx: &mut App) {
+    cx.global_mut::<AppServices>().github.signing_key_additions += 1;
 }
 
 fn keychain_error(error: ConfigError) -> GitHubError {
@@ -931,7 +944,7 @@ pub fn open_token_sign_in(profile_id: String, window: &mut Window, cx: &mut App)
                         div()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child("Create a token with the repo, workflow, read:org and user:email scopes, then paste it here."),
+                            .child("Create a token with the repo, workflow, read:org, user:email, write:ssh_signing_key and write:gpg_key scopes, then paste it here."),
                     )
                     .child(
                         h_flex().child(
@@ -1060,6 +1073,15 @@ pub struct GitHubRepository {
     review_drafts: HashMap<u64, Vec<NewReviewComment>>,
     runs: Vec<WorkflowRun>,
     checks: Arc<HashMap<Oid, CommitChecks>>,
+    /// GitHub's verdicts on commit signatures; `None` when GitHub doesn't
+    /// have the commit.
+    verifications: HashMap<Oid, Option<CommitVerification>>,
+    pending_verification: Option<Oid>,
+    selected_verification_task: Task<()>,
+    /// The upstream head whose history's verdicts were last requested.
+    branch_verification_head: Option<Oid>,
+    branch_verification_task: Task<()>,
+    signing_key_additions: u64,
     default_branch: Option<String>,
     loading: bool,
     loaded: bool,
@@ -1117,6 +1139,12 @@ impl GitHubRepository {
             review_drafts: HashMap::new(),
             runs: Vec::new(),
             checks: Arc::default(),
+            verifications: HashMap::new(),
+            pending_verification: None,
+            selected_verification_task: Task::ready(()),
+            branch_verification_head: None,
+            branch_verification_task: Task::ready(()),
+            signing_key_additions: 0,
             default_branch: None,
             loading: false,
             loaded: false,
@@ -1396,6 +1424,12 @@ impl GitHubRepository {
         self.checks.get(&oid)
     }
 
+    /// GitHub's verdict on `oid`'s signature: `Some(None)` when GitHub
+    /// doesn't have the commit, `None` before it was asked.
+    pub fn verification(&self, oid: Oid) -> Option<&Option<CommitVerification>> {
+        self.verifications.get(&oid)
+    }
+
     pub fn jobs(&self, run_id: u64) -> Option<&JobsState> {
         self.jobs.get(&run_id)
     }
@@ -1427,7 +1461,9 @@ impl GitHubRepository {
     }
 
     fn sync(&mut self, cx: &mut Context<Self>) {
-        let sign_ins = AppServices::global(cx).github.sign_ins;
+        let services = AppServices::global(cx);
+        let sign_ins = services.github.sign_ins;
+        let signing_key_additions = services.github.signing_key_additions;
         let account_key = Credentials::active(cx).map(|credentials| {
             (
                 credentials.profile_id.clone(),
@@ -1464,6 +1500,8 @@ impl GitHubRepository {
             self.pulls.clear();
             self.runs.clear();
             self.checks = Arc::default();
+            self.verifications.clear();
+            self.branch_verification_head = None;
             self.jobs.clear();
             self.log = None;
             self.loaded = false;
@@ -1478,8 +1516,18 @@ impl GitHubRepository {
             self.refresh(cx);
         } else if snapshot.refs_fingerprint != self.refs_fingerprint && self.loaded {
             self.refs_fingerprint = snapshot.refs_fingerprint;
+            // Commits GitHub didn't have may have been pushed since.
+            self.verifications
+                .retain(|_, verification| verification.is_some());
             self.refresh(cx);
         }
+        if signing_key_additions != self.signing_key_additions {
+            self.signing_key_additions = signing_key_additions;
+            self.verifications.clear();
+            self.branch_verification_head = None;
+            self.load_branch_verifications(cx);
+        }
+        self.load_selected_verification(cx);
         if let Some(Selection::WorkflowRun(run_id)) = selection
             && !self.jobs.contains_key(&run_id)
         {
@@ -1520,6 +1568,8 @@ impl GitHubRepository {
                     this.pulls.clear();
                     this.runs.clear();
                     this.checks = Arc::default();
+                    this.verifications.clear();
+                    this.branch_verification_head = None;
                     this.loaded = false;
                     this.changed(cx);
                 }
@@ -1597,7 +1647,103 @@ impl GitHubRepository {
             })
             .log_err();
         });
+        self.load_branch_verifications(cx);
+        self.load_selected_verification(cx);
         cx.notify();
+    }
+
+    /// Asks GitHub for its verdict on the selected commit's signature, once.
+    fn load_selected_verification(&mut self, cx: &mut Context<Self>) {
+        let repository = self.repository.read(cx);
+        let Some(Selection::Commit(oid)) = repository.selection() else {
+            return;
+        };
+        let signed = repository
+            .details()
+            .details
+            .as_ref()
+            .is_some_and(|details| details.oid == oid && details.signature_format.is_some());
+        if signed
+            && !self.verifications.contains_key(&oid)
+            && self.pending_verification != Some(oid)
+        {
+            self.load_verification(oid, cx);
+        }
+    }
+
+    fn load_verification(&mut self, oid: Oid, cx: &mut Context<Self>) {
+        let (Some(remote), Some(credentials)) = (self.remote.clone(), Credentials::active(cx))
+        else {
+            return;
+        };
+        self.pending_verification = Some(oid);
+        let sha = oid.to_string();
+        let task = cx.background_spawn(async move {
+            credentials
+                .client()?
+                .commit_verification(&remote.slug, &sha)
+        });
+        self.selected_verification_task = cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(verification) => {
+                        this.verifications.insert(oid, verification);
+                    }
+                    Err(GitHubError::Unauthorized) => this.sign_in_rejected = true,
+                    Err(error) => tracing::warn!("signature verdict of {oid}: {error}"),
+                }
+                this.pending_verification = None;
+                this.changed(cx);
+            })
+            .log_err();
+        });
+    }
+
+    /// Asks GitHub for its verdicts on the newest commits of the checked-out
+    /// branch's upstream, in one request, so graph rows can show them.
+    fn load_branch_verifications(&mut self, cx: &mut Context<Self>) {
+        let (Some(remote), Some(credentials)) = (self.remote.clone(), Credentials::active(cx))
+        else {
+            return;
+        };
+        let Some(head) = self
+            .repository
+            .read(cx)
+            .snapshot()
+            .and_then(|snapshot| snapshot.head_upstream())
+            .filter(|upstream| upstream.remote == remote.name)
+            .map(|upstream| upstream.oid)
+        else {
+            return;
+        };
+        if self.verifications.contains_key(&head) || self.branch_verification_head == Some(head) {
+            return;
+        }
+        self.branch_verification_head = Some(head);
+        let sha = head.to_string();
+        let task = cx.background_spawn(async move {
+            credentials
+                .client()?
+                .commit_verifications(&remote.slug, &sha)
+        });
+        self.branch_verification_task = cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| match result {
+                Ok(verifications) => {
+                    for (sha, verification) in verifications {
+                        if let Ok(oid) = Oid::from_str(&sha) {
+                            this.verifications.insert(oid, Some(verification));
+                        }
+                    }
+                    // Not on GitHub: don't ask again until the upstream moves.
+                    this.verifications.entry(head).or_insert(None);
+                    this.changed(cx);
+                }
+                Err(error) => tracing::warn!("signature verdicts of {head}: {error}"),
+            })
+            .log_err();
+        });
     }
 
     /// Keeps the jobs of the selected run current while it runs.

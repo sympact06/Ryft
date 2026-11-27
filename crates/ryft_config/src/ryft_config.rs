@@ -78,14 +78,28 @@ pub fn new_profile_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SigningConfig {
     pub format: SigningFormat,
+    /// A key path, literal SSH key or OpenPGP key id; empty until one is chosen.
     pub key: String,
     pub sign_commits: bool,
+    /// Sign annotated tags created in Ryft.
+    #[serde(default = "default_true")]
+    pub sign_tags: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+impl SigningConfig {
+    pub fn has_key(&self) -> bool {
+        !self.key.trim().is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SigningFormat {
     OpenPgp,
@@ -535,6 +549,7 @@ mod tests {
                 format: SigningFormat::Ssh,
                 key: "/home/ada/.ssh/id_ed25519.pub".to_string(),
                 sign_commits: true,
+                sign_tags: false,
             }),
             https_accounts: vec![HttpsAccount {
                 host: "github.com".to_string(),
@@ -645,6 +660,21 @@ mod tests {
         assert_eq!(state.window_placement, None);
         assert!(state.open_repositories.is_empty());
         assert_eq!(state.active_repository, None);
+    }
+
+    #[test]
+    fn profiles_without_sign_tags_sign_tags() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at(directory.path().to_path_buf());
+        fs::write(
+            directory.path().join(PROFILES_FILE),
+            "version = 1\n\n[[profiles]]\nid = \"personal\"\n\n[profiles.signing]\nformat = \"ssh\"\nkey = \"~/.ssh/id_ed25519.pub\"\nsign_commits = true\n",
+        )
+        .unwrap();
+        let profiles = store.load_profiles().unwrap().value;
+        let signing = profiles.profiles[0].signing.as_ref().unwrap();
+        assert!(signing.sign_tags);
+        assert!(signing.has_key());
     }
 
     #[test]

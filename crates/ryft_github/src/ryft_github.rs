@@ -18,8 +18,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use ureq::{Agent, Body, http::Response};
 
 /// Scopes requested at sign-in: repositories (clone, push, pull requests),
-/// workflows (Actions re-runs), organizations and the account's email.
-pub const SIGN_IN_SCOPES: &str = "repo workflow read:org user:email";
+/// workflows (Actions re-runs), organizations, the account's email and its
+/// SSH and GPG signing keys.
+pub const SIGN_IN_SCOPES: &str =
+    "repo workflow read:org user:email write:ssh_signing_key write:gpg_key";
 pub const GITHUB_HOST: &str = "github.com";
 const API_VERSION: &str = "2022-11-28";
 /// Pages `get_pages_concurrently` requests at the same time.
@@ -60,6 +62,18 @@ pub enum GitHubError {
     Decode(String),
     #[error("Couldn't save the download: {0}")]
     Io(String),
+    #[error("This GitHub sign-in lacks the {0} permission. Sign in to GitHub again to grant it.")]
+    MissingScope(&'static str),
+}
+
+/// GitHub hides endpoints a token lacks the scope for behind 403 or 404.
+fn require_scope(error: GitHubError, scope: &'static str) -> GitHubError {
+    match error {
+        GitHubError::Api {
+            status: 403 | 404, ..
+        } => GitHubError::MissingScope(scope),
+        error => error,
+    }
 }
 
 impl From<ureq::Error> for GitHubError {
@@ -388,11 +402,60 @@ struct JobsPage {
     jobs: Vec<Job>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Email {
+    pub email: String,
+    pub primary: bool,
+    pub verified: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct SshSigningKey {
+    pub id: u64,
+    pub key: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct GpgKey {
+    pub id: u64,
+    pub key_id: String,
+    #[serde(default)]
+    pub emails: Vec<GpgKeyEmail>,
+    #[serde(default)]
+    pub subkeys: Vec<GpgSubkey>,
+    pub can_sign: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct GpgKeyEmail {
+    pub email: String,
+    pub verified: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct GpgSubkey {
+    pub key_id: String,
+}
+
+/// GitHub's verdict on a commit's signature.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct CommitVerification {
+    pub verified: bool,
+    /// `valid`, `unsigned`, `unknown_key`, `unverified_email`, `bad_email`, …
+    pub reason: String,
+}
+
 #[derive(Deserialize)]
-struct Email {
-    email: String,
-    primary: bool,
-    verified: bool,
+struct CommitResponse {
+    #[serde(default)]
+    sha: String,
+    commit: CommitData,
+}
+
+#[derive(Deserialize)]
+struct CommitData {
+    verification: CommitVerification,
 }
 
 #[derive(Deserialize)]
@@ -994,19 +1057,101 @@ impl GitHubClient {
         read_json(self.get("/user")?)
     }
 
-    /// The primary verified email, or `None` when the token can't read emails.
-    pub fn primary_email(&self) -> Result<Option<String>, GitHubError> {
-        let emails: Vec<Email> = match self.get("/user/emails") {
-            Ok(response) => read_json(response)?,
+    /// The account's emails, or `None` when the token can't read them.
+    pub fn emails(&self) -> Result<Option<Vec<Email>>, GitHubError> {
+        match self.get("/user/emails") {
+            Ok(response) => read_json(response).map(Some),
             Err(GitHubError::Api {
                 status: 403 | 404, ..
-            }) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        Ok(emails
-            .into_iter()
-            .find(|email| email.primary && email.verified)
-            .map(|email| email.email))
+            }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The primary verified email, or `None` when the token can't read emails.
+    pub fn primary_email(&self) -> Result<Option<String>, GitHubError> {
+        Ok(self.emails()?.and_then(|emails| {
+            emails
+                .into_iter()
+                .find(|email| email.primary && email.verified)
+                .map(|email| email.email)
+        }))
+    }
+
+    pub fn ssh_signing_keys(&self) -> Result<Vec<SshSigningKey>, GitHubError> {
+        self.get_pages("/user/ssh_signing_keys?per_page=100", 10)
+            .map_err(|error| require_scope(error, "write:ssh_signing_key"))
+    }
+
+    pub fn add_ssh_signing_key(
+        &self,
+        title: &str,
+        key: &str,
+    ) -> Result<SshSigningKey, GitHubError> {
+        self.post(
+            "/user/ssh_signing_keys",
+            Some(serde_json::json!({ "title": title, "key": key })),
+        )
+        .and_then(read_json)
+        .map_err(|error| require_scope(error, "write:ssh_signing_key"))
+    }
+
+    pub fn gpg_keys(&self) -> Result<Vec<GpgKey>, GitHubError> {
+        self.get_pages("/user/gpg_keys?per_page=100", 10)
+            .map_err(|error| require_scope(error, "write:gpg_key"))
+    }
+
+    pub fn add_gpg_key(&self, name: &str, armored_public_key: &str) -> Result<GpgKey, GitHubError> {
+        self.post(
+            "/user/gpg_keys",
+            Some(serde_json::json!({ "name": name, "armored_public_key": armored_public_key })),
+        )
+        .and_then(read_json)
+        .map_err(|error| require_scope(error, "write:gpg_key"))
+    }
+
+    /// GitHub's verdict on `sha`'s signature, or `None` when GitHub doesn't
+    /// have the commit.
+    pub fn commit_verification(
+        &self,
+        slug: &RepoSlug,
+        sha: &str,
+    ) -> Result<Option<CommitVerification>, GitHubError> {
+        match self.get(&format!("/repos/{slug}/commits/{sha}")) {
+            Ok(response) => {
+                let commit: CommitResponse = read_json(response)?;
+                Ok(Some(commit.commit.verification))
+            }
+            Err(GitHubError::Api {
+                status: 404 | 422, ..
+            }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The verdicts on the newest 100 commits reachable from `head_sha`, in
+    /// one request. Empty when GitHub doesn't have the commit.
+    pub fn commit_verifications(
+        &self,
+        slug: &RepoSlug,
+        head_sha: &str,
+    ) -> Result<Vec<(String, CommitVerification)>, GitHubError> {
+        match self.get(&format!(
+            "/repos/{slug}/commits?sha={head_sha}&per_page=100"
+        )) {
+            Ok(response) => {
+                let commits: Vec<CommitResponse> = read_json(response)?;
+                Ok(commits
+                    .into_iter()
+                    .map(|commit| (commit.sha, commit.commit.verification))
+                    .collect())
+            }
+            Err(GitHubError::Api {
+                status: 404 | 409 | 422,
+                ..
+            }) => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
     }
 
     /// Repositories the user owns, collaborates on or reaches through an

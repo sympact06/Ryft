@@ -45,10 +45,19 @@ Settings and About are single-instance windows. Shared building blocks (icon til
 - **Token precedence.** When the profile has a token for a host, git runs with `credential.https://<host>.helper=` set to empty, which clears every earlier helper for that host, so another identity's keychain entry can't win. The token is answered through the askpass session and never appears on the command line or in the environment.
 - **Keychain access** goes through `CachedSecretStore`, so each item is read at most once per launch.
 
+## Commit signing
+
+- A profile's `SigningConfig` (format, key, sign commits, sign tags) becomes `-c` overrides on every command (`signing::signing_overrides`): `user.signingkey` (with `~` expanded), `gpg.format`, `commit.gpgsign`, and `tag.gpgSign=false`, because Ryft passes `-s` for annotated tags itself. Without a key nothing is overridden and git follows its own configuration.
+- A `gpg.format` that isn't `openpgp`, `x509` or `ssh` in the global or XDG configuration (other Git apps leave an empty one behind) makes git refuse to sign, and no `-c` can override it because git rejects the file's value first. The signing setup finds such values (`ryft_git::invalid_gpg_formats`) and removes them on request with `git config --file … --fixed-value --unset-all`.
+- `SigningTools::detect` finds `ssh-keygen` and `gpg` next to git (Git for Windows' bundled copies, Gpg4win, MacGPG2, the login-shell PATH). Ryft passes `gpg.ssh.program` or `gpg.program` only when git's configuration doesn't name the program.
+- Verification runs `git show --format=%G?…` with an `allowed_signers` file in the configuration directory listing every profile's SSH signing key under its email. GitHub's verdict comes from `/repos/{slug}/commits/{sha}` for the selected commit and from one `/commits?sha=` request for the upstream branch's newest 100 commits. A bad local signature always wins; otherwise GitHub's verdict beats Git's.
+- SSH key passphrases the user asks to remember live in the keychain under the host `ssh-passphrase` and the private key's path. The askpass session answers each key's prompt with it once; a second prompt for the same key opens the dialog, and a wrong-passphrase failure deletes the stored one. OpenPGP passphrases stay with gpg-agent's pinentry.
+- Key generation runs `ssh-keygen` with the passphrase answered through askpass (never on the command line), or `gpg --quick-generate-key` with the passphrase on stdin. Test Signing signs a throwaway commit with `git commit-tree -S` in a temporary bare repository and verifies it.
+
 ## GitHub
 
 - `ryft_github` is a blocking `ureq` client (rustls) run on GPUI's background executor.
-- Sign-in uses the OAuth device flow of Ryft's GitHub OAuth app (a public client id, no secret), with the GitHub CLI token or a pasted token as alternatives. The requested scopes are `repo workflow read:org user:email`.
+- Sign-in uses the OAuth device flow of Ryft's GitHub OAuth app (a public client id, no secret), with the GitHub CLI token or a pasted token as alternatives. The requested scopes are `repo workflow read:org user:email write:ssh_signing_key write:gpg_key`; sign-ins from before the signing-key scopes are asked to sign in again before Ryft adds a key.
 - The token is stored in the keychain as the profile's `github.com/<login>` HTTPS account, so the same token answers git's HTTPS prompts for github.com. Sign Out removes both.
 - GitHub issues expiring tokens to new OAuth apps: the access token lasts eight hours, with a refresh token for six months. Ryft keeps the refresh token next to the access token (`github.com#refresh`) and renews both ten minutes before expiry, one renewal at a time because GitHub rotates the refresh token on use. Device-flow tokens renew without the client secret.
 - An account signed in through the GitHub CLI stores no token: git and the API read `gh auth token --user <login>` on every use, because `gh` replaces and refreshes its own tokens.

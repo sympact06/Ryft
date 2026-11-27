@@ -1085,6 +1085,7 @@ fn tags_are_created_pushed_and_deleted() {
             name: "v1.0".into(),
             target: head.clone(),
             message: Some("First release\n\nWith notes".into()),
+            sign: false,
         },
     )
     .unwrap();
@@ -1094,6 +1095,7 @@ fn tags_are_created_pushed_and_deleted() {
             name: "light".into(),
             target: "HEAD".into(),
             message: None,
+            sign: false,
         },
     )
     .unwrap();

@@ -11,8 +11,9 @@ use ryft::git_helpers::{
 };
 use ryft_git::{
     CommandErrorKind, GitError, Oid, Operation, OperationOutcome, RebaseAction, RebaseEntry,
-    RunOptions, SequenceKind, SequenceState, edit_entries, load_edit_range, load_snapshot,
-    test_support::TestRepo,
+    RunOptions, SequenceKind, SequenceState, SignatureCheck, SigningTools, SshPublicKey,
+    allowed_signers_line, edit_entries, generate_ssh_key, load_edit_range, load_snapshot,
+    test_support::TestRepo, verify_commit,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -79,6 +80,7 @@ fn session(tokens: Vec<(String, String, String)>) -> SessionContext {
         accounts: vec![("example.com".into(), "bob".into())],
         tokens,
         interactive: true,
+        ..SessionContext::default()
     }
 }
 
@@ -111,6 +113,7 @@ fn interactive_prompt_is_answered_and_saved() {
             .send(PromptReply {
                 answer: Some("typed".into()),
                 save_token: true,
+                ..PromptReply::default()
             })
             .unwrap();
         request.kind
@@ -157,6 +160,90 @@ fn unknown_session_fails_without_hanging() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("could not read Password"), "{stderr}");
+}
+
+/// A non-interactive session that knows only the passphrase of `key`.
+fn passphrase_session(key: &Path) -> SessionContext {
+    SessionContext {
+        profile_id: "work".into(),
+        passphrases: vec![(key.display().to_string(), "s3cret".into())],
+        interactive: false,
+        ..SessionContext::default()
+    }
+}
+
+#[test]
+fn remembered_passphrases_protect_new_keys_and_unlock_them_for_signing() {
+    let repo = TestRepo::new().unwrap();
+    repo.commit_all("Base").unwrap();
+    let ssh_keygen = SigningTools::detect(&repo.git)
+        .ssh_keygen
+        .expect("ssh-keygen is installed")
+        .path;
+    let (server, _prompts) = AskpassServer::start(askpass_program()).unwrap();
+    let private_key = repo.home().join("protected");
+    let generation = server.register(passphrase_session(&private_key));
+    // ssh-keygen asks twice ("Enter same passphrase again"); both come from
+    // the session.
+    generate_ssh_key(
+        &ssh_keygen,
+        &private_key,
+        "test@ryft.dev",
+        Some(&server.env(&generation)),
+    )
+    .unwrap();
+    let unlocked = Command::new(&ssh_keygen)
+        .args(["-y", "-P", "s3cret", "-f"])
+        .arg(&private_key)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(unlocked.status.success(), "{unlocked:?}");
+    let unprotected = Command::new(&ssh_keygen)
+        .args(["-y", "-P", "", "-f"])
+        .arg(&private_key)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!unprotected.status.success(), "the key has no passphrase");
+
+    let public_key = repo.home().join("protected.pub");
+    let allowed_signers = repo.home().join("allowed_signers");
+    std::fs::write(
+        &allowed_signers,
+        allowed_signers_line("test@ryft.dev", &SshPublicKey::read(&public_key).unwrap()),
+    )
+    .unwrap();
+    let signing = server.register(passphrase_session(&private_key));
+    let mut context = repo.context();
+    context.config_overrides.extend([
+        ("gpg.format".into(), "ssh".into()),
+        ("user.signingkey".into(), public_key.display().to_string()),
+        ("gpg.ssh.program".into(), ssh_keygen.display().to_string()),
+        ("commit.gpgsign".into(), "true".into()),
+    ]);
+    context.env.extend(server.env(&signing));
+    repo.git
+        .run(
+            repo.workdir(),
+            &["commit", "-q", "--allow-empty", "-m", "Signed"].map(std::ffi::OsStr::new),
+            &context,
+            RunOptions::default(),
+        )
+        .unwrap();
+    let mut verify = repo.context();
+    verify.config_overrides.push((
+        "gpg.ssh.allowedSignersFile".into(),
+        allowed_signers.display().to_string(),
+    ));
+    let signature = verify_commit(&repo.git, repo.workdir(), repo.head().unwrap(), &verify)
+        .unwrap()
+        .expect("the commit is signed");
+    assert_eq!(signature.check, SignatureCheck::Good);
+    assert_eq!(
+        signing.take_answered_saved_passphrases(),
+        vec![private_key.display().to_string()]
+    );
 }
 
 fn rebase(repo: &TestRepo, operation: Operation) -> Result<OperationOutcome, GitError> {

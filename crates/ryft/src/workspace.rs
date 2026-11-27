@@ -46,7 +46,7 @@ use ryft_config::{
 };
 use ryft_git::{
     CommandErrorKind, GitCli, GitError, HeadState, Oid, Operation, Progress, PullStrategy,
-    RepoLocation, ResetMode, RunOptions, SequenceState, SwitchTarget,
+    RepoLocation, ResetMode, RunOptions, SequenceState, SigningTools, SwitchTarget,
 };
 
 use crate::{
@@ -59,7 +59,7 @@ use crate::{
     dialogs::{self, BranchChoice, BranchPicker, BranchStart},
     diff_view::DiffView,
     file_view::FileView,
-    git_helpers::{AskpassServer, PendingToken, PromptRequest},
+    git_helpers::{AskpassServer, PendingPassphrase, PendingToken, PromptRequest},
     github::{self, GitHubEvent, GitHubRepository, GitHubServices},
     github_view::{self, LogView},
     graph_view::{FocusGraph, GraphView, GraphViewEvent, relative_date},
@@ -75,6 +75,7 @@ use crate::{
     settings_window::{SettingsPage, open_settings, switch_profile},
     sidebar::Sidebar,
     sign_in::{SignIn, SignInEvent},
+    signing,
     theme::{self, lane_color},
     ui,
 };
@@ -99,6 +100,8 @@ pub struct AppServices {
     pub git_error: Option<String>,
     /// The Git LFS version, when `git lfs` is installed.
     pub git_lfs: Option<String>,
+    /// The signing programs, detected with git.
+    pub signing_tools: SigningTools,
     pub main_window: Option<AnyWindowHandle>,
     pub workspace: Option<WeakEntity<Workspace>>,
     pub askpass: Option<AskpassServer>,
@@ -172,6 +175,7 @@ impl AppServices {
             git: None,
             git_error: None,
             git_lfs: None,
+            signing_tools: SigningTools::default(),
             main_window: None,
             workspace: None,
             askpass: None,
@@ -202,9 +206,11 @@ pub fn start_askpass(cx: &mut App) {
     .detach();
 }
 
-/// Dropping the request without a window answers the prompt with "no answer".
+/// Opens the prompt in the active window (Test Signing runs from Settings),
+/// else the main window. Dropping the request without a window answers the
+/// prompt with "no answer".
 fn show_prompt(request: PromptRequest, cx: &mut App) {
-    let Some(window) = AppServices::global(cx).main_window else {
+    let Some(window) = cx.active_window().or(AppServices::global(cx).main_window) else {
         return;
     };
     window
@@ -212,6 +218,22 @@ fn show_prompt(request: PromptRequest, cx: &mut App) {
             dialogs::open_prompt(request, window, cx)
         })
         .log_err();
+}
+
+/// Remembers passphrases the user asked to keep in the keychain.
+pub fn save_pending_passphrases(passphrases: Vec<PendingPassphrase>, cx: &mut App) {
+    let secrets = AppServices::global(cx).secrets.clone();
+    cx.background_spawn(async move {
+        for pending in passphrases {
+            secrets
+                .set(
+                    &signing::passphrase_key(&pending.profile_id, &pending.key_path),
+                    &pending.passphrase,
+                )
+                .log_err();
+        }
+    })
+    .detach();
 }
 
 /// Stores tokens entered during a successful operation and records the HTTPS
@@ -339,7 +361,8 @@ fn detect_git(cx: &mut App) {
         let result = GitCli::detect(explicit.as_deref(), path_env)
             .map(|git| {
                 let lfs = git.lfs_version();
-                (git, lfs)
+                let signing_tools = SigningTools::detect(&git);
+                (git, lfs, signing_tools)
             })
             .map_err(|error| error.to_string());
         if sender.send_blocking(result).is_err() {
@@ -353,11 +376,12 @@ fn detect_git(cx: &mut App) {
         cx.update(|cx| {
             let services = cx.global_mut::<AppServices>();
             match result {
-                Ok((git, lfs)) => {
+                Ok((git, lfs, signing_tools)) => {
                     tracing::info!("using git at {}", git.program().display());
                     services.git = Some(git);
                     services.git_error = None;
                     services.git_lfs = lfs;
+                    services.signing_tools = signing_tools;
                 }
                 Err(error) => {
                     tracing::error!("{error}");
@@ -2085,6 +2109,7 @@ impl Workspace {
         let tokens = github::GitHubTokens::for_app(cx);
         let signed_in_login = github::signed_in_login(&profile, &url);
         let askpass = services.askpass.clone();
+        let signing_tools = services.signing_tools.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let label: SharedString = format!("Cloning {name}").into();
         self.cloning = Some(CloneState {
@@ -2094,9 +2119,15 @@ impl Workspace {
         });
         let (progress_sender, progress_receiver) = smol::channel::unbounded::<Progress>();
         let task = cx.background_spawn(async move {
-            let (context, session) =
-                profile::exec_context(&profile, Some(&url), &tokens, askpass.as_ref(), true)
-                    .map_err(|error| GitError::Invalid(error.to_string()))?;
+            let (context, session) = profile::exec_context(
+                &profile,
+                Some(&url),
+                &tokens,
+                &signing_tools,
+                askpass.as_ref(),
+                true,
+            )
+            .map_err(|error| GitError::Invalid(error.to_string()))?;
             let mut on_progress = move |progress: Progress| {
                 if progress_sender.try_send(progress).is_err() {
                     tracing::trace!("progress receiver closed");
@@ -2113,11 +2144,24 @@ impl Workspace {
                     on_progress: Some(&mut on_progress),
                     cancel: Some(cancel),
                 },
-            )?;
-            let pending_tokens = session
-                .map(|session| session.take_pending_tokens())
+            )
+            .inspect_err(|error| {
+                signing::forget_rejected_passphrases(
+                    error,
+                    session.as_ref(),
+                    &profile.id,
+                    tokens.secrets(),
+                )
+            })?;
+            let (pending_tokens, pending_passphrases) = session
+                .map(|session| {
+                    (
+                        session.take_pending_tokens(),
+                        session.take_pending_passphrases(),
+                    )
+                })
                 .unwrap_or_default();
-            Ok::<_, GitError>((destination, pending_tokens))
+            Ok::<_, GitError>((destination, pending_tokens, pending_passphrases))
         });
         self._clone_task = cx.spawn_in(window, async move |this, cx| {
             while let Ok(progress) = progress_receiver.recv().await {
@@ -2136,9 +2180,12 @@ impl Workspace {
                 this.cloning = None;
                 cx.notify();
                 match result {
-                    Ok((destination, pending_tokens)) => {
+                    Ok((destination, pending_tokens, pending_passphrases)) => {
                         if !pending_tokens.is_empty() {
                             save_pending_tokens(pending_tokens, cx);
+                        }
+                        if !pending_passphrases.is_empty() {
+                            save_pending_passphrases(pending_passphrases, cx);
                         }
                         this.open_path(destination, window, cx);
                     }
@@ -3440,6 +3487,25 @@ pub fn failure_message(error: &OperationError, profile_name: &str) -> String {
         Some(CommandErrorKind::Locked) => "Another Git process is using this repository (index.lock exists). Retry when it finishes.".to_string(),
         Some(CommandErrorKind::NothingToCommit) => "Nothing to commit.".to_string(),
         Some(CommandErrorKind::Cancelled) => "Cancelled.".to_string(),
+        Some(CommandErrorKind::Signing) => {
+            let details = error.details.to_lowercase();
+            let mentions = |needles: &[&str]| needles.iter().any(|needle| details.contains(needle));
+            let hint = if mentions(&["'gpg.format'"]) {
+                "Your Git configuration has a gpg.format Git doesn't accept. Remove it in Settings → Profiles → Commit signing."
+            } else if mentions(&["inappropriate ioctl for device", "pinentry"]) {
+                "GnuPG couldn't ask for your passphrase. Install a graphical pinentry (pinentry-mac on macOS, Gpg4win on Windows) and set it as pinentry-program in gpg-agent.conf."
+            } else if mentions(&["incorrect passphrase", "bad passphrase"]) {
+                "The passphrase was wrong; Ryft asks for it again next time."
+            } else if mentions(&["no secret key", "no private key found", "no such file"]) {
+                "The signing key wasn't found. Choose another key in Settings → Profiles."
+            } else {
+                "Check the signing key in Settings → Profiles, or use Test Signing there."
+            };
+            format!(
+                "Couldn't sign with profile “{profile_name}”: {}. {hint}",
+                error.summary.trim_end_matches('.')
+            )
+        }
         _ => error.summary.clone(),
     }
 }
@@ -3491,6 +3557,17 @@ fn push_failure(label: SharedString, error: &OperationError, window: &mut Window
                     notification.dismiss(window, cx);
                 }))
         });
+    } else if error.kind == Some(CommandErrorKind::Signing) {
+        notification = notification.action(|_, _, cx| {
+            Button::new("notification-signing-settings")
+                .small()
+                .outline()
+                .label("Signing Settings")
+                .on_click(cx.listener(|notification, _, window, cx| {
+                    window.dispatch_action(Box::new(crate::ManageProfiles), cx);
+                    notification.dismiss(window, cx);
+                }))
+        });
     } else if error.github_login.is_some() {
         notification = notification.action(|_, _, cx| {
             Button::new("notification-sign-in")
@@ -3519,7 +3596,12 @@ fn push_failure(label: SharedString, error: &OperationError, window: &mut Window
     window.push_notification(notification, cx);
 }
 
-fn show_details(title: SharedString, details: SharedString, window: &mut Window, cx: &mut App) {
+pub(crate) fn show_details(
+    title: SharedString,
+    details: SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) {
     window.open_dialog(cx, move |dialog, _, cx| {
         dialog
             .title(title.clone())
@@ -4064,7 +4146,13 @@ pub(crate) mod tests {
                 verified_at: chrono::Utc::now().timestamp(),
             });
         });
-        cx.global_mut::<AppServices>().git = GitCli::detect(None, None).ok();
+        let git = GitCli::detect(None, None).ok();
+        let services = cx.global_mut::<AppServices>();
+        services.signing_tools = git
+            .as_ref()
+            .map(ryft_git::SigningTools::detect)
+            .unwrap_or_default();
+        services.git = git;
         AppServices::update_profiles(cx, |profiles, _| {
             for profile in &mut profiles.profiles {
                 profile.author_name = PROFILE_NAME.into();

@@ -1,10 +1,11 @@
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 
-use gpui_kit::{AppContext as _, Context, EventEmitter, SharedString, Task};
+use gpui_kit::{AppContext as _, Context, EventEmitter, SharedString, Subscription, Task};
 use notify::Watcher as _;
 use ryft_git::{
     CommandErrorKind, CommitDetails, CommitSummary, CompareDetails, GitError, IgnoreChecker, Oid,
@@ -16,10 +17,11 @@ use ryft_graph::{GraphBuilder, GraphRow};
 
 use crate::{
     ResultExt as _,
-    git_helpers::PendingToken,
+    git_helpers::{PendingPassphrase, PendingToken},
     github::{self, GitHubTokens},
     profile,
-    workspace::{AppServices, failure_message, save_pending_tokens},
+    signing::{self, SignatureState},
+    workspace::{AppServices, failure_message, save_pending_passphrases, save_pending_tokens},
 };
 
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -236,6 +238,13 @@ pub struct Repository {
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
     pending_sequence: Option<PendingUndo>,
+    /// Git's checks of commit signatures, kept until something they depend
+    /// on changes.
+    signatures: HashMap<Oid, SignatureState>,
+    /// `signing::signing_digest` of the state `signatures` were checked in.
+    signatures_digest: u64,
+    signature_task: Task<()>,
+    _subscriptions: Vec<Subscription>,
 }
 
 type AfterOperation = Box<dyn FnOnce(&mut Repository, bool, &mut Context<Repository>)>;
@@ -296,6 +305,7 @@ struct OperationResult {
     outcome: OperationOutcome,
     head: Option<Oid>,
     pending_tokens: Vec<PendingToken>,
+    pending_passphrases: Vec<PendingPassphrase>,
     undo_entry: Option<UndoEntry>,
 }
 
@@ -337,6 +347,11 @@ fn load_batches(
 
 impl Repository {
     pub fn new(location: RepoLocation, watch: bool, cx: &mut Context<Self>) -> Self {
+        let signatures_digest = cx.try_global::<AppServices>().map_or(0, |services| {
+            signing::signing_digest(&services.profiles.profiles, &services.signing_tools)
+        });
+        let subscriptions =
+            vec![cx.observe_global::<AppServices>(|this, cx| this.signing_changed(cx))];
         let mut repository = Self {
             location,
             snapshot: None,
@@ -362,6 +377,10 @@ impl Repository {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             pending_sequence: None,
+            signatures: HashMap::new(),
+            signatures_digest,
+            signature_task: Task::ready(()),
+            _subscriptions: subscriptions,
         };
         if watch {
             repository.watcher = repository.start_watcher(cx).log_err();
@@ -454,6 +473,79 @@ impl Repository {
 
     pub fn details(&self) -> &DetailsState {
         &self.details
+    }
+
+    /// Git's check of `oid`'s signature, once one was started.
+    pub fn signature(&self, oid: Oid) -> Option<&SignatureState> {
+        self.signatures.get(&oid)
+    }
+
+    /// Checks the selected commit's signature again after profiles, their
+    /// keys or the signing programs changed.
+    fn signing_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(services) = cx.try_global::<AppServices>() else {
+            return;
+        };
+        let digest = signing::signing_digest(&services.profiles.profiles, &services.signing_tools);
+        if digest == self.signatures_digest {
+            return;
+        }
+        self.signatures_digest = digest;
+        self.signatures.clear();
+        if let Some(oid) = self.signed_selection() {
+            self.verify_signature(oid, cx);
+        }
+        cx.notify();
+    }
+
+    /// The selected commit, when its loaded details show it is signed.
+    fn signed_selection(&self) -> Option<Oid> {
+        let Some(Selection::Commit(oid)) = self.selection else {
+            return None;
+        };
+        self.details
+            .details
+            .as_ref()
+            .is_some_and(|details| details.oid == oid && details.signature_format.is_some())
+            .then_some(oid)
+    }
+
+    fn verify_signature(&mut self, oid: Oid, cx: &mut Context<Self>) {
+        // Starting a check drops the previous one, which then never finishes.
+        self.signatures
+            .retain(|_, state| !matches!(state, SignatureState::Checking));
+        let Some(services) = cx.try_global::<AppServices>() else {
+            return;
+        };
+        let Some(git) = services.git.clone() else {
+            self.signatures.insert(
+                oid,
+                SignatureState::Failed("Git isn't available yet.".into()),
+            );
+            cx.notify();
+            return;
+        };
+        self.signatures.insert(oid, SignatureState::Checking);
+        let profiles = services.profiles.profiles.clone();
+        let tools = services.signing_tools.clone();
+        let config_dir = services.config.directory().to_path_buf();
+        let workdir = self.location.workdir.clone();
+        let task = cx.background_spawn(async move {
+            let context = signing::verification_context(&profiles, &tools, &config_dir);
+            ryft_git::verify_commit(&git, &workdir, oid, &context)
+        });
+        self.signature_task = cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                let state = match result {
+                    Ok(signature) => SignatureState::Checked(signature.map(Arc::new)),
+                    Err(error) => SignatureState::Failed(error.to_string().into()),
+                };
+                this.signatures.insert(oid, state);
+                cx.notify();
+            })
+            .log_err();
+        });
     }
 
     pub fn compare(&self) -> &CompareState {
@@ -765,7 +857,15 @@ impl Repository {
                 }
                 this.details.loading = false;
                 match result {
-                    Ok(details) => this.details.details = Some(Arc::new(details)),
+                    Ok(details) => {
+                        let verify = details.signature_format.is_some()
+                            && this.selection == Some(Selection::Commit(oid))
+                            && !this.signatures.contains_key(&oid);
+                        this.details.details = Some(Arc::new(details));
+                        if verify {
+                            this.verify_signature(oid, cx);
+                        }
+                    }
                     Err(error) => this.details.error = Some(error.to_string().into()),
                 }
                 cx.notify();
@@ -904,6 +1004,7 @@ impl Repository {
         let profile = services.active_profile().clone();
         let tokens = GitHubTokens::for_app(cx);
         let askpass = services.askpass.clone();
+        let signing_tools = services.signing_tools.clone();
         let remote_url = remote.as_ref().and_then(|remote| {
             self.snapshot
                 .as_ref()
@@ -934,6 +1035,7 @@ impl Repository {
                     &profile,
                     remote_url.as_deref(),
                     &tokens,
+                    &signing_tools,
                     askpass.as_ref(),
                     interactive,
                 )
@@ -960,6 +1062,14 @@ impl Repository {
                         cancel: Some(cancel),
                     },
                 );
+                if let Err(error) = &outcome {
+                    signing::forget_rejected_passphrases(
+                        error,
+                        session.as_ref(),
+                        &profile.id,
+                        tokens.secrets(),
+                    );
+                }
                 // Ryft's plan files must outlive a stopped rebase (Continue needs the
                 // reword messages) and go away once no rebase is in progress.
                 let ends_rebase = matches!(
@@ -994,13 +1104,19 @@ impl Repository {
                     Operation::Commit { .. } => ryft_git::head_oid(&location.workdir)?,
                     _ => None,
                 };
-                let pending_tokens = session
-                    .map(|session| session.take_pending_tokens())
+                let (pending_tokens, pending_passphrases) = session
+                    .map(|session| {
+                        (
+                            session.take_pending_tokens(),
+                            session.take_pending_passphrases(),
+                        )
+                    })
                     .unwrap_or_default();
                 Ok::<_, GitError>(OperationResult {
                     outcome,
                     head,
                     pending_tokens,
+                    pending_passphrases,
                     undo_entry,
                 })
             })();
@@ -1072,10 +1188,14 @@ impl Repository {
                 outcome: OperationOutcome::Done,
                 head,
                 pending_tokens,
+                pending_passphrases,
                 undo_entry,
             }) => {
                 if !pending_tokens.is_empty() {
                     save_pending_tokens(pending_tokens, cx);
+                }
+                if !pending_passphrases.is_empty() {
+                    save_pending_passphrases(pending_passphrases, cx);
                 }
                 let action = self.record_undo(&operation, undo_entry);
                 if !interactive {

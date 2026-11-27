@@ -22,14 +22,26 @@ pub struct SessionContext {
     pub remote_url: Option<String>,
     pub accounts: Vec<(String, String)>,
     pub tokens: Vec<(String, String, String)>,
+    /// `(private key path, passphrase)` remembered in the keychain.
+    pub passphrases: Vec<(String, String)>,
+    /// Private key paths whose passphrase the user may ask Ryft to remember.
+    pub rememberable_keys: Vec<String>,
     pub interactive: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromptKind {
-    Username { url: String },
-    Password { username: String, host: String },
-    Passphrase,
+    Username {
+        url: String,
+    },
+    Password {
+        username: String,
+        host: String,
+    },
+    /// `key` is the key file the prompt names, when it names one.
+    Passphrase {
+        key: Option<String>,
+    },
     HostKeyConfirm,
     Other,
 }
@@ -45,6 +57,7 @@ pub struct PromptRequest {
 pub struct PromptReply {
     pub answer: Option<String>,
     pub save_token: bool,
+    pub remember_passphrase: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,9 +68,22 @@ pub struct PendingToken {
     pub token: String,
 }
 
+/// A passphrase the user asked Ryft to remember, saved once the operation
+/// succeeds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingPassphrase {
+    pub profile_id: String,
+    pub key_path: String,
+    pub passphrase: String,
+}
+
 struct Session {
     context: SessionContext,
     pending_tokens: Vec<PendingToken>,
+    pending_passphrases: Vec<PendingPassphrase>,
+    /// Keys answered with a remembered passphrase. A second prompt for one
+    /// of them means the remembered passphrase was wrong.
+    answered_saved: Vec<String>,
 }
 
 type Sessions = Arc<Mutex<HashMap<String, Session>>>;
@@ -99,6 +125,21 @@ impl AskpassSessionHandle {
         lock(&self.sessions)
             .get_mut(&self.id)
             .map(|session| std::mem::take(&mut session.pending_tokens))
+            .unwrap_or_default()
+    }
+
+    pub fn take_pending_passphrases(&self) -> Vec<PendingPassphrase> {
+        lock(&self.sessions)
+            .get_mut(&self.id)
+            .map(|session| std::mem::take(&mut session.pending_passphrases))
+            .unwrap_or_default()
+    }
+
+    /// The keys answered with a remembered passphrase so far.
+    pub fn take_answered_saved_passphrases(&self) -> Vec<String> {
+        lock(&self.sessions)
+            .get_mut(&self.id)
+            .map(|session| std::mem::take(&mut session.answered_saved))
             .unwrap_or_default()
     }
 }
@@ -162,6 +203,8 @@ impl AskpassServer {
             Session {
                 context,
                 pending_tokens: Vec::new(),
+                pending_passphrases: Vec::new(),
+                answered_saved: Vec::new(),
             },
         );
         AskpassSessionHandle {
@@ -207,16 +250,22 @@ fn answer_prompt(
     sender: &smol::channel::Sender<PromptRequest>,
 ) -> Option<String> {
     let context = lock(sessions).get(&request.session)?.context.clone();
+    let kind = classify_prompt(&request.prompt);
+    if let PromptKind::Passphrase { key } = &kind
+        && let Some(passphrase) = remembered_passphrase(&request.session, key.as_deref(), sessions)
+    {
+        return Some(passphrase);
+    }
     if let Some(answer) = auto_answer(&request.prompt, &context) {
         return Some(answer);
     }
     if !context.interactive {
         return None;
     }
-    let kind = classify_prompt(&request.prompt);
     let (reply_sender, reply_receiver) = mpsc::sync_channel(1);
     let visible = SessionContext {
         tokens: Vec::new(),
+        passphrases: Vec::new(),
         ..context.clone()
     };
     sender
@@ -239,7 +288,101 @@ fn answer_prompt(
             token: answer.clone(),
         });
     }
+    if let (Some(answer), true, PromptKind::Passphrase { key }) =
+        (&reply.answer, reply.remember_passphrase, &kind)
+        && let Some(key_path) = matching_key(
+            key.as_deref(),
+            context.rememberable_keys.iter().map(String::as_str),
+        )
+        && let Some(session) = lock(sessions).get_mut(&request.session)
+    {
+        // A retyped passphrase replaces the one entered before it.
+        session
+            .pending_passphrases
+            .retain(|pending| pending.key_path != key_path);
+        session.pending_passphrases.push(PendingPassphrase {
+            profile_id: context.profile_id.clone(),
+            key_path: key_path.to_string(),
+            passphrase: answer.clone(),
+        });
+    }
     reply.answer
+}
+
+/// The remembered passphrase of the key a prompt asks for. A key that asks
+/// again after its remembered passphrase was given gets the dialog instead,
+/// so the user can type the right one.
+fn remembered_passphrase(
+    session_id: &str,
+    key: Option<&str>,
+    sessions: &Sessions,
+) -> Option<String> {
+    let mut sessions = lock(sessions);
+    let session = sessions.get_mut(session_id)?;
+    let (path, passphrase) = {
+        let path = matching_key(
+            key,
+            session
+                .context
+                .passphrases
+                .iter()
+                .map(|(path, _)| path.as_str()),
+        )?;
+        session
+            .context
+            .passphrases
+            .iter()
+            .find(|(candidate, _)| candidate == path)?
+            .clone()
+    };
+    let answered = session.answered_saved.contains(&path);
+    if answered && key.is_some() {
+        return None;
+    }
+    if !answered {
+        session.answered_saved.push(path);
+    }
+    Some(passphrase)
+}
+
+/// The candidate key a passphrase prompt is for: the one with the same file
+/// name (git's msys ssh and Windows spell the same path differently), or,
+/// when the prompt names no key, the only candidate.
+pub fn matching_key<'a>(
+    prompt_key: Option<&str>,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let file_name = |path: &str| -> Option<String> {
+        path.trim()
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+    };
+    let mut candidates = candidates.into_iter();
+    match prompt_key {
+        Some(key) => {
+            let name = file_name(key)?;
+            candidates.find(|candidate| file_name(candidate).as_deref() == Some(name.as_str()))
+        }
+        None => {
+            let only = candidates.next()?;
+            candidates.next().is_none().then_some(only)
+        }
+    }
+}
+
+/// The key file a passphrase prompt names: ssh's `Enter passphrase for key
+/// '<path>':` or ssh-keygen's `Enter passphrase for "<path>"`.
+fn prompt_key_path(prompt: &str) -> Option<String> {
+    let prompt = prompt.trim();
+    let (rest, quote) = if let Some(rest) = prompt.strip_prefix("Enter passphrase for key '") {
+        (rest, '\'')
+    } else {
+        (prompt.strip_prefix("Enter passphrase for \"")?, '"')
+    };
+    let (path, _) = rest.rsplit_once(quote)?;
+    (!path.is_empty()).then(|| path.to_string())
 }
 
 fn url_host(url: &str) -> &str {
@@ -276,7 +419,9 @@ pub fn classify_prompt(prompt: &str) -> PromptKind {
     }
     let lower = trimmed.to_lowercase();
     if lower.contains("passphrase") {
-        PromptKind::Passphrase
+        PromptKind::Passphrase {
+            key: prompt_key_path(trimmed),
+        }
     } else if lower.contains("(yes/no") {
         PromptKind::HostKeyConfirm
     } else {
@@ -429,6 +574,7 @@ mod tests {
             accounts: vec![("github.com".into(), "ada".into())],
             tokens: vec![("github.com".into(), "ada".into(), "secret-token".into())],
             interactive: true,
+            ..SessionContext::default()
         }
     }
 
@@ -449,7 +595,27 @@ mod tests {
         );
         assert_eq!(
             classify_prompt("Enter passphrase for key '/Users/ada/.ssh/id_ed25519': "),
-            PromptKind::Passphrase
+            PromptKind::Passphrase {
+                key: Some("/Users/ada/.ssh/id_ed25519".into())
+            }
+        );
+        assert_eq!(
+            classify_prompt(
+                "Enter passphrase for \"/Users/ada/.ssh/signing\" (empty for no passphrase): "
+            ),
+            PromptKind::Passphrase {
+                key: Some("/Users/ada/.ssh/signing".into())
+            }
+        );
+        assert_eq!(
+            classify_prompt("Enter passphrase for \"C:\\Users\\ada\\.ssh\\signing\": "),
+            PromptKind::Passphrase {
+                key: Some("C:\\Users\\ada\\.ssh\\signing".into())
+            }
+        );
+        assert_eq!(
+            classify_prompt("Enter same passphrase again: "),
+            PromptKind::Passphrase { key: None }
         );
         let host_key = "The authenticity of host 'github.com (140.82.121.4)' can't be established.\nED25519 key fingerprint is SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU.\nThis key is not known by any other names.\nAre you sure you want to continue connecting (yes/no/[fingerprint])? ";
         assert_eq!(classify_prompt(host_key), PromptKind::HostKeyConfirm);
@@ -483,5 +649,28 @@ mod tests {
             auto_answer("Enter passphrase for key 'x': ", &session),
             None
         );
+    }
+
+    #[test]
+    fn passphrase_prompts_match_keys_by_file_name() {
+        let keys = [
+            "C:\\Users\\ada\\.ssh\\id_ed25519",
+            "/Users/ada/.ssh/signing",
+        ];
+        assert_eq!(
+            matching_key(Some("/c/Users/ada/.ssh/id_ed25519"), keys),
+            Some("C:\\Users\\ada\\.ssh\\id_ed25519")
+        );
+        assert_eq!(
+            matching_key(Some("/tmp/signing"), keys),
+            Some("/Users/ada/.ssh/signing")
+        );
+        assert_eq!(matching_key(Some("/Users/ada/.ssh/other"), keys), None);
+        assert_eq!(matching_key(None, keys), None);
+        assert_eq!(
+            matching_key(None, ["/Users/ada/.ssh/signing"]),
+            Some("/Users/ada/.ssh/signing")
+        );
+        assert_eq!(matching_key(None, []), None);
     }
 }

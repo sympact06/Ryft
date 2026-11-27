@@ -1,16 +1,21 @@
+use std::path::{Path, PathBuf};
+
+use gpui_kit::App;
 use ryft_config::{ConfigError, Profile, SecretKey};
-use ryft_git::{ExecContext, Identity, RepoSnapshot};
+use ryft_git::{ExecContext, Identity, RepoSnapshot, SigningTools};
 
 use crate::{
     git_helpers::{AskpassServer, AskpassSessionHandle, SessionContext},
     github::{self, GitHubTokens},
+    signing,
+    workspace::AppServices,
 };
 
 pub fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-pub fn ssh_command(key_path: &std::path::Path) -> String {
+pub fn ssh_command(key_path: &Path) -> String {
     format!(
         "ssh -i {} -o IdentitiesOnly=yes",
         shell_quote(&key_path.display().to_string())
@@ -30,6 +35,7 @@ pub fn exec_context(
     profile: &Profile,
     remote_url: Option<&str>,
     tokens: &GitHubTokens,
+    tools: &SigningTools,
     askpass: Option<&AskpassServer>,
     interactive: bool,
 ) -> Result<(ExecContext, Option<AskpassSessionHandle>), ConfigError> {
@@ -37,21 +43,9 @@ pub fn exec_context(
         identity: profile_identity(profile),
         ..ExecContext::default()
     };
-    if let Some(signing) = profile
-        .signing
-        .as_ref()
-        .filter(|signing| signing.sign_commits)
-    {
-        context
-            .config_overrides
-            .push(("user.signingkey".into(), signing.key.clone()));
-        context
-            .config_overrides
-            .push(("gpg.format".into(), signing.format.git_value().into()));
-        context
-            .config_overrides
-            .push(("commit.gpgsign".into(), "true".into()));
-    }
+    context
+        .config_overrides
+        .extend(signing::signing_overrides(profile, tools));
     if let Some(key_path) = &profile.ssh_key_path {
         context
             .env
@@ -94,6 +88,29 @@ pub fn exec_context(
             Err(error) => tracing::warn!("couldn't read the token for {}: {error}", account.host),
         }
     }
+    // The profile's SSH keys, whose passphrases the keychain may remember.
+    let mut rememberable_keys: Vec<String> = Vec::new();
+    let signing_key = profile
+        .signing
+        .as_ref()
+        .and_then(signing::ssh_private_key_path);
+    for path in profile.ssh_key_path.iter().cloned().chain(signing_key) {
+        let path = path.display().to_string();
+        if !rememberable_keys.contains(&path) {
+            rememberable_keys.push(path);
+        }
+    }
+    let mut passphrases = Vec::new();
+    for path in &rememberable_keys {
+        match tokens
+            .secrets()
+            .get(&signing::passphrase_key(&profile.id, path))
+        {
+            Ok(Some(passphrase)) => passphrases.push((path.clone(), passphrase)),
+            Ok(None) => {}
+            Err(error) => tracing::warn!("couldn't read the passphrase of {path}: {error}"),
+        }
+    }
     let session = askpass.map(|server| {
         let handle = server.register(SessionContext {
             profile_id: profile.id.clone(),
@@ -105,6 +122,8 @@ pub fn exec_context(
                 .map(|account| (account.host.clone(), account.username.clone()))
                 .collect(),
             tokens: answers,
+            passphrases,
+            rememberable_keys,
             interactive,
         });
         context.env.extend(server.env(&handle));
@@ -115,7 +134,7 @@ pub fn exec_context(
 
 /// The `.git/config` entries "Apply to Repository" writes so that commits made
 /// outside Ryft use the profile's identity, signing and SSH key.
-pub fn repository_config(profile: &Profile) -> Vec<(String, String)> {
+pub fn repository_config(profile: &Profile, tools: &SigningTools) -> Vec<(String, String)> {
     let mut pairs = vec![
         (
             "user.name".to_string(),
@@ -126,19 +145,14 @@ pub fn repository_config(profile: &Profile) -> Vec<(String, String)> {
             profile.author_email.trim().to_string(),
         ),
     ];
-    if let Some(signing) = &profile.signing {
-        pairs.push(("user.signingkey".into(), signing.key.clone()));
-        pairs.push(("gpg.format".into(), signing.format.git_value().into()));
-        pairs.push((
-            "commit.gpgsign".into(),
-            if signing.sign_commits {
-                "true"
-            } else {
-                "false"
-            }
-            .into(),
-        ));
-    }
+    // The entries Ryft signs with (none without a key), except
+    // `tag.gpgSign`: outside Ryft the repository keeps the user's own tag
+    // signing.
+    pairs.extend(
+        signing::signing_overrides(profile, tools)
+            .into_iter()
+            .filter(|(key, _)| key != "tag.gpgSign"),
+    );
     if let Some(key_path) = &profile.ssh_key_path {
         pairs.push(("core.sshCommand".into(), ssh_command(key_path)));
     }
@@ -156,12 +170,12 @@ pub fn identity_mismatch(snapshot: &RepoSnapshot, profile: &Profile) -> bool {
 
 /// Private keys in `ssh_directory` that have a matching `.pub` file, with the
 /// conventional names first.
-pub fn detect_ssh_keys(ssh_directory: &std::path::Path) -> Vec<std::path::PathBuf> {
+pub fn detect_ssh_keys(ssh_directory: &Path) -> Vec<PathBuf> {
     const PREFERRED: [&str; 3] = ["id_ed25519", "id_ecdsa", "id_rsa"];
     let Ok(entries) = std::fs::read_dir(ssh_directory) else {
         return Vec::new();
     };
-    let mut keys: Vec<std::path::PathBuf> = entries
+    let mut keys: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| {
             let public = entry.path();
@@ -188,10 +202,31 @@ pub fn detect_ssh_keys(ssh_directory: &std::path::Path) -> Vec<std::path::PathBu
 }
 
 /// `detect_ssh_keys` on `~/.ssh`.
-pub fn detect_home_ssh_keys() -> Vec<std::path::PathBuf> {
-    std::env::var_os("HOME")
-        .map(|home| detect_ssh_keys(&std::path::Path::new(&home).join(".ssh")))
+pub fn detect_home_ssh_keys() -> Vec<PathBuf> {
+    std::env::home_dir()
+        .map(|home| detect_ssh_keys(&home.join(".ssh")))
         .unwrap_or_default()
+}
+
+pub fn find_profile(id: &str, cx: &App) -> Option<Profile> {
+    AppServices::global(cx).profiles.find(id).cloned()
+}
+
+/// Applies `change` to the profile and persists it only when something changed.
+pub fn update_profile(id: &str, cx: &mut App, change: impl FnOnce(&mut Profile)) {
+    let Some(mut profile) = find_profile(id, cx) else {
+        return;
+    };
+    let before = profile.clone();
+    change(&mut profile);
+    if profile == before {
+        return;
+    }
+    AppServices::update_profiles(cx, |profiles, _| {
+        if let Some(stored) = profiles.find_mut(&profile.id) {
+            *stored = profile;
+        }
+    });
 }
 
 #[cfg(test)]
@@ -199,12 +234,92 @@ mod tests {
     use std::{path::PathBuf, sync::Arc};
 
     use ryft_config::{HttpsAccount, MemorySecretStore, SecretStore, SigningConfig, SigningFormat};
+    use ryft_git::SigningTool;
     use ryft_github::Endpoints;
 
     use super::*;
 
     fn tokens(secrets: Arc<MemorySecretStore>) -> GitHubTokens {
         GitHubTokens::new(secrets, Endpoints::default(), None)
+    }
+
+    fn context_of(profile: &Profile, tools: &SigningTools) -> ExecContext {
+        exec_context(profile, None, &tokens(Arc::default()), tools, None, true)
+            .unwrap()
+            .0
+    }
+
+    fn signing_profile(key: &str, sign_commits: bool) -> Profile {
+        Profile {
+            signing: Some(SigningConfig {
+                format: SigningFormat::Ssh,
+                key: key.into(),
+                sign_commits,
+                sign_tags: true,
+            }),
+            ..Profile::default()
+        }
+    }
+
+    #[test]
+    fn signing_overrides_follow_the_profile() {
+        let tools = SigningTools::default();
+        let off = context_of(&signing_profile("/k/id_ed25519.pub", false), &tools);
+        assert_eq!(
+            off.config_overrides,
+            vec![
+                ("user.signingkey".into(), "/k/id_ed25519.pub".into()),
+                ("gpg.format".into(), "ssh".into()),
+                ("commit.gpgsign".into(), "false".into()),
+                ("tag.gpgSign".into(), "false".into()),
+            ]
+        );
+        let without_key = context_of(&signing_profile("  ", true), &tools);
+        assert!(without_key.config_overrides.is_empty());
+        let home = std::env::home_dir().unwrap();
+        let expanded = context_of(&signing_profile("~/.ssh/id_ed25519.pub", true), &tools);
+        assert_eq!(
+            expanded.config_overrides[0],
+            (
+                "user.signingkey".to_string(),
+                home.join(".ssh/id_ed25519.pub").display().to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn signing_programs_are_passed_only_when_git_wouldnt_find_them() {
+        let profile = signing_profile("/k/id_ed25519.pub", true);
+        let detected = SigningTools {
+            ssh_keygen: Some(SigningTool {
+                path: PathBuf::from("/opt/ssh/ssh-keygen"),
+                from_git_config: false,
+            }),
+            ..SigningTools::default()
+        };
+        assert!(
+            context_of(&profile, &detected)
+                .config_overrides
+                .contains(&("gpg.ssh.program".into(), "/opt/ssh/ssh-keygen".into()))
+        );
+        let configured = SigningTools {
+            ssh_keygen: Some(SigningTool {
+                path: PathBuf::from("/opt/ssh/ssh-keygen"),
+                from_git_config: true,
+            }),
+            ..SigningTools::default()
+        };
+        assert!(
+            !context_of(&profile, &configured)
+                .config_overrides
+                .iter()
+                .any(|(key, _)| key == "gpg.ssh.program")
+        );
+        assert!(
+            !repository_config(&profile, &detected)
+                .iter()
+                .any(|(key, _)| key == "tag.gpgSign")
+        );
     }
 
     #[test]
@@ -218,11 +333,19 @@ mod tests {
                 format: SigningFormat::Ssh,
                 key: "/Users/ada/.ssh/work.pub".into(),
                 sign_commits: true,
+                sign_tags: true,
             }),
             ..Profile::default()
         };
-        let (context, _) =
-            exec_context(&profile, None, &tokens(Arc::default()), None, true).unwrap();
+        let (context, _) = exec_context(
+            &profile,
+            None,
+            &tokens(Arc::default()),
+            &SigningTools::default(),
+            None,
+            true,
+        )
+        .unwrap();
         assert_eq!(
             context.identity,
             Some(Identity {
@@ -252,8 +375,15 @@ mod tests {
     #[test]
     fn empty_identity_is_not_forced() {
         let profile = Profile::default();
-        let (context, session) =
-            exec_context(&profile, None, &tokens(Arc::default()), None, true).unwrap();
+        let (context, session) = exec_context(
+            &profile,
+            None,
+            &tokens(Arc::default()),
+            &SigningTools::default(),
+            None,
+            true,
+        )
+        .unwrap();
         assert!(context.identity.is_none());
         assert!(context.config_overrides.is_empty());
         assert!(session.is_none());
@@ -270,8 +400,15 @@ mod tests {
             ..Profile::default()
         };
         let secrets = Arc::new(MemorySecretStore::default());
-        let (context, _) =
-            exec_context(&profile, None, &tokens(secrets.clone()), None, true).unwrap();
+        let (context, _) = exec_context(
+            &profile,
+            None,
+            &tokens(secrets.clone()),
+            &SigningTools::default(),
+            None,
+            true,
+        )
+        .unwrap();
         assert_eq!(
             context.config_overrides,
             vec![(
@@ -291,8 +428,15 @@ mod tests {
             )
             .unwrap();
         let (server, _prompts) = AskpassServer::start(PathBuf::from("/usr/bin/false")).unwrap();
-        let (context, session) =
-            exec_context(&profile, None, &tokens(secrets), Some(&server), true).unwrap();
+        let (context, session) = exec_context(
+            &profile,
+            None,
+            &tokens(secrets),
+            &SigningTools::default(),
+            Some(&server),
+            true,
+        )
+        .unwrap();
         assert!(
             context
                 .config_overrides

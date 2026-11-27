@@ -35,7 +35,7 @@ use crate::{
     graph_view::{self, render_ref_pills},
     keyed_id, profile,
     repository::{FileSource, OpenFile, Repository, RepositoryEvent, Selection, short_sha},
-    ui,
+    signing_view, ui,
     workspace::{AppServices, color_dot},
 };
 
@@ -244,6 +244,16 @@ impl DetailPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let repository = self.repository.read(cx);
+        let signature_row = signing_view::render_signature_row(
+            &details,
+            match source {
+                FileSource::Commit(_) => repository.signature(details.oid),
+                _ => None,
+            },
+            self.github.read(cx).verification(details.oid),
+            &AppServices::global(cx).active_profile().author_email,
+            cx,
+        );
         let labels = repository
             .snapshot()
             .and_then(|snapshot| snapshot.labels_by_oid.get(&details.oid))
@@ -336,6 +346,7 @@ impl DetailPanel {
                         )),
                 )
             })
+            .children(signature_row)
             .child(
                 h_flex()
                     .gap_2()

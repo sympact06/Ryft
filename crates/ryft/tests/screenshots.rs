@@ -5,7 +5,8 @@
 //! RYFT_SCREENSHOT_DIR=/tmp/ryft-shots RYFT_SCREENSHOT_REPO=/path/to/repository \
 //!     cargo test -p ryft --test screenshots
 //!
-//! Optional: RYFT_SCREENSHOT_NAME, RYFT_SCREENSHOT_HEIGHT (logical px),
+//! Optional: RYFT_SCREENSHOT_NAME, RYFT_SCREENSHOT_HEIGHT (logical px, also
+//! for Settings windows),
 //! RYFT_SCREENSHOT_CLICKS (space-separated plain or `name:key` element ids),
 //! RYFT_SCREENSHOT_KEYS (space-separated keys pressed after the clicks),
 //! RYFT_SCREENSHOT_TYPE (text typed after the keys),
@@ -99,10 +100,10 @@ fn main() {
     let repository = std::env::var_os("RYFT_SCREENSHOT_REPO").map(PathBuf::from);
     let repository_dir = repository.clone();
     let name = std::env::var("RYFT_SCREENSHOT_NAME").unwrap_or_else(|_| "workspace".into());
-    let height = std::env::var("RYFT_SCREENSHOT_HEIGHT")
+    let explicit_height = std::env::var("RYFT_SCREENSHOT_HEIGHT")
         .ok()
-        .and_then(|height| height.parse::<f32>().ok())
-        .unwrap_or(900.);
+        .and_then(|height| height.parse::<f32>().ok());
+    let height = explicit_height.unwrap_or(900.);
     let clone_directory = std::env::var_os("RYFT_SCREENSHOT_CLONE_DIR").map(PathBuf::from);
     let platform = gpui_kit::platform::current_platform(true);
     let mut cx = HeadlessAppContext::with_platform(
@@ -140,7 +141,13 @@ fn main() {
         cx.global_mut::<AppServices>().helper_program =
             Some(PathBuf::from(env!("CARGO_BIN_EXE_ryft")));
         start_askpass(cx);
-        cx.global_mut::<AppServices>().git = GitCli::detect(None, None).ok();
+        let git = GitCli::detect(None, None).ok();
+        let services = cx.global_mut::<AppServices>();
+        services.signing_tools = git
+            .as_ref()
+            .map(ryft_git::SigningTools::detect)
+            .unwrap_or_default();
+        services.git = git;
         if let Some(directory) = clone_directory {
             AppServices::update_profiles(cx, |profiles, _| {
                 for profile in &mut profiles.profiles {
@@ -170,10 +177,13 @@ fn main() {
     };
     let handle: AnyWindowHandle = match (settings_page, window.as_deref()) {
         (Some(page), _) => cx
-            .open_window(size(px(900.), px(640.)), |window, cx| {
-                let view = cx.new(|cx| SettingsView::new(page, window, cx));
-                cx.new(|cx| Root::new(view, window, cx))
-            })
+            .open_window(
+                size(px(900.), px(explicit_height.unwrap_or(640.))),
+                |window, cx| {
+                    let view = cx.new(|cx| SettingsView::new(page, window, cx));
+                    cx.new(|cx| Root::new(view, window, cx))
+                },
+            )
             .unwrap()
             .into(),
         (None, Some("about")) => cx

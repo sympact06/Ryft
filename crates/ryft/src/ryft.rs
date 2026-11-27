@@ -27,6 +27,8 @@ pub mod settings_window;
 pub mod shortcuts;
 pub mod sidebar;
 pub mod sign_in;
+pub mod signing;
+pub mod signing_view;
 pub mod theme;
 pub mod ui;
 pub mod updater;

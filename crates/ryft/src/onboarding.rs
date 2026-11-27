@@ -20,10 +20,11 @@ use gpui_kit::{
     Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
 };
-use ryft_config::{Appearance, Profile, SigningConfig, SigningFormat};
+use ryft_config::{Appearance, Profile};
 
 use crate::{
     ResultExt as _, brand, dialogs, github, graph_view, keyed_id, profile,
+    signing_view::SigningSetup,
     theme::{LANE_COLORS, lane_color},
     ui,
     workspace::{AppServices, choose_git_executable, workdir_label},
@@ -148,22 +149,6 @@ enum SshChoice {
     Key(PathBuf),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SigningChoice {
-    Off,
-    Ssh,
-    OpenPgp,
-}
-
-impl SigningChoice {
-    fn placeholder(self) -> &'static str {
-        match self {
-            SigningChoice::OpenPgp => "Key ID, e.g. 3AA5C34371567BD2",
-            SigningChoice::Off | SigningChoice::Ssh => "~/.ssh/id_ed25519.pub",
-        }
-    }
-}
-
 pub struct Onboarding {
     focus_handle: FocusHandle,
     step: usize,
@@ -179,8 +164,7 @@ pub struct Onboarding {
     color: u8,
     ssh_choice: SshChoice,
     detected_keys: Vec<PathBuf>,
-    signing: SigningChoice,
-    signing_key: Entity<InputState>,
+    signing: Entity<SigningSetup>,
     default_branch: Entity<InputState>,
     branch_error: Option<SharedString>,
     finish_task: Task<()>,
@@ -208,11 +192,6 @@ impl Onboarding {
         let services = AppServices::global(cx);
         let profile = services.active_profile().clone();
         let branch = services.settings.default_branch_name.clone();
-        let signing = match profile.signing.as_ref().map(|signing| signing.format) {
-            None => SigningChoice::Off,
-            Some(SigningFormat::Ssh) => SigningChoice::Ssh,
-            Some(SigningFormat::OpenPgp) => SigningChoice::OpenPgp,
-        };
         let mut input = |value: &str, placeholder: &'static str| {
             let value = value.to_string();
             cx.new(|cx| {
@@ -224,16 +203,9 @@ impl Onboarding {
         let profile_name = input(&profile.name, "Personal");
         let author_name = input(&profile.author_name, "Ada Lovelace");
         let author_email = input(&profile.author_email, "ada@example.com");
-        let signing_key = input(
-            profile
-                .signing
-                .as_ref()
-                .map_or("", |signing| signing.key.as_str()),
-            signing.placeholder(),
-        );
         let default_branch = input(&branch, "main");
         let mut subscriptions = vec![cx.observe_global::<AppServices>(|_, cx| cx.notify())];
-        for input in [&profile_name, &author_name, &author_email, &signing_key] {
+        for input in [&profile_name, &author_name, &author_email] {
             subscriptions.push(cx.subscribe_in(
                 input,
                 window,
@@ -271,8 +243,7 @@ impl Onboarding {
                 .clone()
                 .map_or(SshChoice::Agent, SshChoice::Key),
             detected_keys: profile::detect_home_ssh_keys(),
-            signing,
-            signing_key,
+            signing: cx.new(|cx| SigningSetup::new(profile.id.clone(), window, cx)),
             default_branch,
             branch_error: None,
             finish_task: Task::ready(()),
@@ -294,9 +265,6 @@ impl Onboarding {
                 !trimmed(&self.profile_name, cx).is_empty()
                     && !trimmed(&self.author_name, cx).is_empty()
                     && trimmed(&self.author_email, cx).contains('@')
-            }
-            Step::Keys => {
-                self.signing == SigningChoice::Off || !trimmed(&self.signing_key, cx).is_empty()
             }
             _ => true,
         }
@@ -320,20 +288,6 @@ impl Onboarding {
                     SshChoice::Agent => None,
                     SshChoice::Key(path) => Some(path.clone()),
                 };
-                let format = match self.signing {
-                    SigningChoice::Off => None,
-                    SigningChoice::Ssh => Some(SigningFormat::Ssh),
-                    SigningChoice::OpenPgp => Some(SigningFormat::OpenPgp),
-                };
-                let sign_commits = profile
-                    .signing
-                    .as_ref()
-                    .is_none_or(|signing| signing.sign_commits);
-                profile.signing = format.map(|format| SigningConfig {
-                    format,
-                    key: trimmed(&self.signing_key, cx),
-                    sign_commits,
-                });
             }
             _ => return,
         }
@@ -367,6 +321,14 @@ impl Onboarding {
         }
         self.generation += 1;
         if self.current() == Step::Identity {
+            // The signing setup can change the email ("Use …") after this
+            // step saved it.
+            if let Some(email) = self.profile(cx).map(|profile| profile.author_email.clone())
+                && email != trimmed(&self.author_email, cx)
+            {
+                self.author_email
+                    .update(cx, |input, cx| input.set_value(email, window, cx));
+            }
             let input = if trimmed(&self.author_name, cx).is_empty() {
                 &self.author_name
             } else {
@@ -406,24 +368,6 @@ impl Onboarding {
                     .log_err();
             });
         }
-        cx.notify();
-    }
-
-    fn set_signing(&mut self, choice: SigningChoice, window: &mut Window, cx: &mut Context<Self>) {
-        self.signing = choice;
-        let key_is_empty = trimmed(&self.signing_key, cx).is_empty();
-        let prefill = match &self.ssh_choice {
-            SshChoice::Key(path) => Some(path.clone()),
-            SshChoice::Agent => self.detected_keys.first().cloned(),
-        }
-        .filter(|_| choice == SigningChoice::Ssh && key_is_empty)
-        .map(|path| format!("{}.pub", path.display()));
-        self.signing_key.update(cx, |input, cx| {
-            input.set_placeholder(choice.placeholder(), window, cx);
-            if let Some(prefill) = prefill {
-                input.set_value(prefill, window, cx);
-            }
-        });
         cx.notify();
     }
 
@@ -935,27 +879,10 @@ impl Onboarding {
                     .on_click(cx.listener(|this, _, _, cx| this.choose_ssh_key(cx))),
             ),
         );
-        let onboarding = cx.entity().downgrade();
         let signing = v_flex()
             .gap_2()
             .child(label("Commit signing"))
-            .child(h_flex().child(ui::segmented(
-                "signing-format",
-                &[
-                    (SigningChoice::Off, "off", "Off"),
-                    (SigningChoice::Ssh, "ssh", "SSH"),
-                    (SigningChoice::OpenPgp, "openpgp", "OpenPGP"),
-                ],
-                self.signing,
-                move |choice, window, cx| {
-                    onboarding
-                        .update(cx, |this, cx| this.set_signing(choice, window, cx))
-                        .log_err();
-                },
-            )))
-            .when(self.signing != SigningChoice::Off, |this| {
-                this.child(Input::new(&self.signing_key).id("onboarding-signing-key"))
-            });
+            .child(self.signing.clone());
         vec![ssh.into_any_element(), signing.into_any_element()]
     }
 
@@ -1444,11 +1371,11 @@ mod tests {
         AnyWindowHandle, AppContext as _, ElementId, TestAppContext,
         test::{TestAppContextExt as _, TestWindowExt as _},
     };
-    use ryft_config::Appearance;
+    use ryft_config::{Appearance, SigningFormat};
     use ryft_git::test_support::TestRepo;
 
     use crate::{
-        keyed_id, profile,
+        keyed_id,
         workspace::{
             AppServices,
             tests::{init_test_app, open_workspace},
@@ -1525,12 +1452,15 @@ mod tests {
         advance(cx, handle, "keys").await;
 
         click(cx, handle, keyed_id("signing-format", "ssh"));
-        if profile::detect_home_ssh_keys().is_empty() {
-            cx.wait_for(handle, TIMEOUT, |window, _| {
-                window.find("onboarding-continue").disabled() == Some(true)
-            })
-            .await;
-        }
+        cx.wait_for(handle, TIMEOUT, |_, cx| {
+            AppServices::global(cx)
+                .active_profile()
+                .signing
+                .as_ref()
+                .map(|signing| signing.format)
+                == Some(SigningFormat::Ssh)
+        })
+        .await;
         click(cx, handle, keyed_id("signing-format", "off"));
         cx.wait_for(handle, TIMEOUT, |window, _| {
             window.find("onboarding-continue").disabled() != Some(true)
