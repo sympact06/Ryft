@@ -90,6 +90,19 @@ impl GitError {
             _ => None,
         }
     }
+
+    /// The error's kind in telemetry: the command's kind, or the kind of an
+    /// error that happened without running a command. Never its text.
+    pub fn telemetry_kind(&self) -> &'static str {
+        match self {
+            GitError::Command(error) => error.kind.name(),
+            GitError::Libgit2(_) => "libgit2",
+            GitError::Io(_) => "io",
+            GitError::GitNotFound | GitError::UnsupportedGitVersion { .. } => "git_not_found",
+            GitError::BareRepository | GitError::NotARepository(_) => "not_a_repository",
+            GitError::Invalid(_) => "invalid",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,6 +139,26 @@ pub enum CommandErrorKind {
     Signing,
     Network,
     Other,
+}
+
+impl CommandErrorKind {
+    /// The snake_case name telemetry reports.
+    pub fn name(self) -> &'static str {
+        match self {
+            CommandErrorKind::Cancelled => "cancelled",
+            CommandErrorKind::Locked => "locked",
+            CommandErrorKind::Authentication => "authentication",
+            CommandErrorKind::Rejected => "rejected",
+            CommandErrorKind::Diverged => "diverged",
+            CommandErrorKind::WouldOverwrite => "would_overwrite",
+            CommandErrorKind::Conflict => "conflict",
+            CommandErrorKind::NotFullyMerged => "not_fully_merged",
+            CommandErrorKind::NothingToCommit => "nothing_to_commit",
+            CommandErrorKind::Signing => "signing",
+            CommandErrorKind::Network => "network",
+            CommandErrorKind::Other => "other",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

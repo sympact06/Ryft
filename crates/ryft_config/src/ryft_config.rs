@@ -211,6 +211,13 @@ pub struct AppState {
     /// running version differs, What's New opens at launch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_seen_version: Option<String>,
+    /// The random id telemetry batches carry; unrelated to any account or
+    /// hardware, removed when telemetry is turned off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub telemetry_id: Option<String>,
+    /// Whether the user has seen that Ryft shares usage data; nothing is
+    /// sent before that.
+    pub telemetry_notice_seen: bool,
 }
 
 /// One profile's tabs.
@@ -238,6 +245,8 @@ impl Default for AppState {
             ryft_account: None,
             open_tabs: BTreeMap::new(),
             last_seen_version: None,
+            telemetry_id: None,
+            telemetry_notice_seen: false,
         }
     }
 }
@@ -320,6 +329,8 @@ pub struct Settings {
     /// The app (macOS) or program Open in Terminal starts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal_app: Option<String>,
+    /// Share anonymous usage data with the Ryft website.
+    pub telemetry: bool,
 }
 
 impl Default for Settings {
@@ -340,6 +351,7 @@ impl Default for Settings {
             check_for_updates: true,
             git_executable: None,
             terminal_app: None,
+            telemetry: true,
         }
     }
 }
@@ -592,12 +604,14 @@ mod tests {
             pull_mode: PullMode::Rebase,
             auto_fetch_minutes: 5,
             git_executable: Some(PathBuf::from("/usr/bin/git")),
+            telemetry: false,
             ..Settings::default()
         };
         store.save_settings(&settings).unwrap();
         let text = fs::read_to_string(directory.path().join(SETTINGS_FILE)).unwrap();
         assert!(text.contains("appearance = \"system\""));
         assert!(text.contains("pull_mode = \"rebase\""));
+        assert!(text.contains("telemetry = false"));
         let loaded = store.load_settings().unwrap();
         assert_eq!(loaded.value, settings);
         assert!(loaded.warning.is_none());
@@ -632,6 +646,8 @@ mod tests {
             active_profile_id: Some("personal".to_string()),
             sidebar_width: Some(280.0),
             onboarding_completed: true,
+            telemetry_id: Some("5e3f2a1b-8c7d-4e6f-9a0b-1c2d3e4f5a6b".to_string()),
+            telemetry_notice_seen: true,
             window_placement: Some(WindowPlacement {
                 x: 40.0,
                 y: 60.0,

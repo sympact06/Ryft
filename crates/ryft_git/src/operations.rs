@@ -274,6 +274,64 @@ pub enum Operation {
     Redo(UndoEntry),
 }
 
+impl Operation {
+    /// The operation's name in telemetry. Exhaustive on purpose: a new
+    /// operation doesn't compile until it has a name, which also goes in the
+    /// website's catalog.
+    pub fn telemetry_kind(&self) -> &'static str {
+        match self {
+            Operation::Stage(_) => "stage",
+            Operation::StageAll => "stage_all",
+            Operation::Unstage(_) => "unstage",
+            Operation::UnstageAll => "unstage_all",
+            Operation::Discard { .. } => "discard",
+            Operation::Commit { .. } => "commit",
+            Operation::CreateBranch { .. } => "create_branch",
+            Operation::Switch(_) => "switch",
+            Operation::StashAndSwitch(_) => "stash_and_switch",
+            Operation::RenameBranch { .. } => "rename_branch",
+            Operation::DeleteBranch { .. } => "delete_branch",
+            Operation::DeleteRemoteBranch { .. } => "delete_remote_branch",
+            Operation::Fetch => "fetch",
+            Operation::FetchPullRequest { .. } => "fetch_pull_request",
+            Operation::Pull(_) => "pull",
+            Operation::Push { .. } => "push",
+            Operation::Merge { .. } => "merge",
+            Operation::Rebase { .. } => "rebase",
+            Operation::InteractiveRebase { .. } => "interactive_rebase",
+            Operation::CherryPick { .. } => "cherry_pick",
+            Operation::Revert { .. } => "revert",
+            Operation::StashPush { .. } => "stash_push",
+            Operation::StashApply(_) => "stash_apply",
+            Operation::StashPop(_) => "stash_pop",
+            Operation::StashDrop { .. } => "stash_drop",
+            Operation::Continue(..) => "continue",
+            Operation::Abort(_) => "abort",
+            Operation::Skip => "skip",
+            Operation::MarkResolved(_) => "mark_resolved",
+            Operation::TakeSide { .. } => "take_side",
+            Operation::SetLocalConfig(_) => "set_local_config",
+            Operation::AddRemote { .. } => "add_remote",
+            Operation::SetRemoteUrl { .. } => "set_remote_url",
+            Operation::RemoveRemote { .. } => "remove_remote",
+            Operation::CreateTag { .. } => "create_tag",
+            Operation::DeleteTag { .. } => "delete_tag",
+            Operation::PushTag { .. } => "push_tag",
+            Operation::DeleteRemoteTag { .. } => "delete_remote_tag",
+            Operation::Reset { .. } => "reset",
+            Operation::ApplyPatch { .. } => "apply_patch",
+            Operation::SubmoduleUpdate { .. } => "submodule_update",
+            Operation::AddWorktree { .. } => "add_worktree",
+            Operation::RemoveWorktree { .. } => "remove_worktree",
+            Operation::PruneWorktrees => "prune_worktrees",
+            Operation::LfsPull => "lfs_pull",
+            Operation::IgnorePath { .. } => "ignore_path",
+            Operation::Undo(_) => "undo",
+            Operation::Redo(_) => "redo",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResetMode {
     Soft,

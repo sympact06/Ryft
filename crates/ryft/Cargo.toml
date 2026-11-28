@@ -21,6 +21,7 @@ ryft_config.workspace = true
 ryft_git.workspace = true
 ryft_github.workspace = true
 ryft_graph.workspace = true
+ryft_telemetry.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true

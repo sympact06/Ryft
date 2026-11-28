@@ -1,0 +1,434 @@
+{
+  "schema": 1,
+  "batch_id": "0b6a3c8e-5f7d-4e21-8c3b-9d2e7f4a1b60",
+  "install_id": "5e3f2a1b-8c7d-4e6f-9a0b-1c2d3e4f5a6b",
+  "sent_at": "2026-11-28T21:08:12.123Z",
+  "sessions": [
+    {
+      "session_id": "7d0e3e4a-3c55-4c1e-9a43-2f8f1b6f9c10",
+      "context": {
+        "app_version": "0.1.7",
+        "os": "macos",
+        "os_version": "26.1",
+        "arch": "aarch64",
+        "install_kind": "mac_bundle",
+        "locale": "nl-NL",
+        "git_version": "2.47"
+      },
+      "events": [
+        {
+          "seq": 1,
+          "at": "2026-11-28T20:58:12.123Z",
+          "name": "app_started",
+          "props": {
+            "launch": "after_update",
+            "startup_ms": 640,
+            "restored_tabs": "2-5",
+            "previous_version": "0.1.6"
+          }
+        },
+        {
+          "seq": 2,
+          "at": "2026-11-28T20:58:13.123Z",
+          "name": "app_started",
+          "props": {
+            "launch": "first_run",
+            "startup_ms": 812,
+            "restored_tabs": "0"
+          }
+        },
+        {
+          "seq": 3,
+          "at": "2026-11-28T20:58:14.123Z",
+          "name": "heartbeat",
+          "props": {
+            "foreground_s": 540
+          }
+        },
+        {
+          "seq": 4,
+          "at": "2026-11-28T20:58:15.123Z",
+          "name": "session_ended",
+          "props": {
+            "duration_s": 3720,
+            "foreground_s": 2280,
+            "repositories_shown": 3,
+            "commits_selected": 41,
+            "diffs_opened": 27,
+            "diff_load_p50_ms": 12,
+            "diff_load_p95_ms": 88,
+            "languages": {
+              "rust": 19,
+              "toml": 3
+            }
+          }
+        },
+        {
+          "seq": 5,
+          "at": "2026-11-28T20:58:16.123Z",
+          "name": "unclean_exit",
+          "props": {}
+        },
+        {
+          "seq": 6,
+          "at": "2026-11-28T20:58:17.123Z",
+          "name": "panic",
+          "props": {
+            "location": "ryft/src/workspace.rs:1204",
+            "thread": "main"
+          }
+        },
+        {
+          "seq": 7,
+          "at": "2026-11-28T20:58:18.123Z",
+          "name": "error_logged",
+          "props": {
+            "location": "ryft/src/repository.rs:388",
+            "count": 2
+          }
+        },
+        {
+          "seq": 8,
+          "at": "2026-11-28T20:58:19.123Z",
+          "name": "error_shown",
+          "props": {
+            "area": "open_repository",
+            "error_kind": "not_a_repository"
+          }
+        },
+        {
+          "seq": 9,
+          "at": "2026-11-28T20:58:20.123Z",
+          "name": "error_shown",
+          "props": {
+            "area": "config"
+          }
+        },
+        {
+          "seq": 10,
+          "at": "2026-11-28T20:58:21.123Z",
+          "name": "onboarding_step",
+          "props": {
+            "step": "workflow",
+            "action": "shown"
+          }
+        },
+        {
+          "seq": 11,
+          "at": "2026-11-28T20:58:22.123Z",
+          "name": "onboarding_finished",
+          "props": {
+            "duration_s": 95
+          }
+        },
+        {
+          "seq": 12,
+          "at": "2026-11-28T20:58:23.123Z",
+          "name": "settings_snapshot",
+          "props": {
+            "appearance": "system",
+            "ui_font_size": 13.0,
+            "diff_layout": "split",
+            "diff_wrap": false,
+            "diff_ignore_whitespace": false,
+            "diff_inline_highlight": "words",
+            "show_remote_branches": true,
+            "fetch_on_open": false,
+            "auto_fetch_minutes": 0,
+            "pull_mode": "fast_forward_if_possible",
+            "default_branch_name": "main",
+            "check_for_updates": true,
+            "custom_git_executable": false,
+            "terminal_app": "ghostty",
+            "profiles": "2-5",
+            "profiles_signing_ssh": 1,
+            "profiles_signing_openpgp": 0,
+            "profiles_with_ssh_key": 1,
+            "github_accounts": 1,
+            "github_methods": [
+              "device_flow",
+              "gh_cli"
+            ],
+            "open_tabs": "2-5",
+            "recent_repositories": "6-10",
+            "displays": 2,
+            "display_scale": 2.0,
+            "git_lfs": true
+          }
+        },
+        {
+          "seq": 13,
+          "at": "2026-11-28T20:58:24.123Z",
+          "name": "setting_changed",
+          "props": {
+            "setting": "diff_layout",
+            "value": "unified"
+          }
+        },
+        {
+          "seq": 14,
+          "at": "2026-11-28T20:58:25.123Z",
+          "name": "setting_changed",
+          "props": {
+            "setting": "diff_wrap",
+            "value": true
+          }
+        },
+        {
+          "seq": 15,
+          "at": "2026-11-28T20:58:26.123Z",
+          "name": "setting_changed",
+          "props": {
+            "setting": "ui_font_size",
+            "value": 14.0
+          }
+        },
+        {
+          "seq": 16,
+          "at": "2026-11-28T20:58:27.123Z",
+          "name": "repository_opened",
+          "props": {
+            "source": "recent",
+            "commits": "1001-5000",
+            "local_branches": "6-10",
+            "remote_branches": "11-50",
+            "tags": "51-100",
+            "stashes": "1",
+            "changed_files": "2-5",
+            "remotes": 1,
+            "hosting": "github",
+            "lfs": false,
+            "submodules": 0,
+            "linked_worktree": false,
+            "snapshot_ms": 34,
+            "history_ms": 120
+          }
+        },
+        {
+          "seq": 17,
+          "at": "2026-11-28T20:58:28.123Z",
+          "name": "repository_initialized",
+          "props": {}
+        },
+        {
+          "seq": 18,
+          "at": "2026-11-28T20:58:29.123Z",
+          "name": "clone_finished",
+          "props": {
+            "outcome": "failed",
+            "error_kind": "authentication",
+            "duration_ms": 3400,
+            "hosting": "gitlab",
+            "from_github_list": false
+          }
+        },
+        {
+          "seq": 19,
+          "at": "2026-11-28T20:58:30.123Z",
+          "name": "clone_finished",
+          "props": {
+            "outcome": "succeeded",
+            "duration_ms": 5100,
+            "hosting": "github",
+            "from_github_list": true
+          }
+        },
+        {
+          "seq": 20,
+          "at": "2026-11-28T20:58:31.123Z",
+          "name": "operation_finished",
+          "props": {
+            "kind": "push",
+            "trigger": "user",
+            "outcome": "failed",
+            "error_kind": "rejected",
+            "duration_ms": 1840,
+            "files": "0",
+            "set_upstream": true
+          }
+        },
+        {
+          "seq": 21,
+          "at": "2026-11-28T20:58:32.123Z",
+          "name": "operation_finished",
+          "props": {
+            "kind": "commit",
+            "trigger": "user",
+            "outcome": "succeeded",
+            "duration_ms": 212,
+            "files": "2-5",
+            "amend": false,
+            "signed": true
+          }
+        },
+        {
+          "seq": 22,
+          "at": "2026-11-28T20:58:33.123Z",
+          "name": "operation_finished",
+          "props": {
+            "kind": "pull",
+            "trigger": "automatic",
+            "outcome": "conflict",
+            "error_kind": "conflict",
+            "duration_ms": 950,
+            "files": "0",
+            "pull_strategy": "rebase"
+          }
+        },
+        {
+          "seq": 23,
+          "at": "2026-11-28T20:58:34.123Z",
+          "name": "operation_finished",
+          "props": {
+            "kind": "stash_push",
+            "trigger": "user",
+            "outcome": "succeeded",
+            "duration_ms": 120,
+            "files": "11-50",
+            "include_untracked": true
+          }
+        },
+        {
+          "seq": 24,
+          "at": "2026-11-28T20:58:35.123Z",
+          "name": "operation_finished",
+          "props": {
+            "kind": "reset",
+            "trigger": "user",
+            "outcome": "needs_decision",
+            "duration_ms": 40,
+            "files": "0",
+            "reset_mode": "hard"
+          }
+        },
+        {
+          "seq": 25,
+          "at": "2026-11-28T20:58:36.123Z",
+          "name": "operation_finished",
+          "props": {
+            "kind": "apply_patch",
+            "trigger": "user",
+            "outcome": "succeeded",
+            "duration_ms": 18,
+            "files": "1",
+            "patch_kind": "stage"
+          }
+        },
+        {
+          "seq": 26,
+          "at": "2026-11-28T20:58:37.123Z",
+          "name": "operation_finished",
+          "props": {
+            "kind": "abort",
+            "trigger": "user",
+            "outcome": "cancelled",
+            "error_kind": "cancelled",
+            "duration_ms": 75,
+            "files": "0",
+            "sequence": "cherry_pick"
+          }
+        },
+        {
+          "seq": 27,
+          "at": "2026-11-28T20:58:38.123Z",
+          "name": "operation_finished",
+          "props": {
+            "kind": "interactive_rebase",
+            "trigger": "user",
+            "outcome": "succeeded",
+            "duration_ms": 2400,
+            "files": "0",
+            "rebase_todo": {
+              "pick": 4,
+              "reword": 1,
+              "squash": 1,
+              "fixup": 2,
+              "drop": 1
+            }
+          }
+        },
+        {
+          "seq": 28,
+          "at": "2026-11-28T20:58:39.123Z",
+          "name": "action_invoked",
+          "props": {
+            "action": "ryft::Fetch",
+            "source": "keyboard"
+          }
+        },
+        {
+          "seq": 29,
+          "at": "2026-11-28T20:58:40.123Z",
+          "name": "view_opened",
+          "props": {
+            "view": "settings_general"
+          }
+        },
+        {
+          "seq": 30,
+          "at": "2026-11-28T20:58:41.123Z",
+          "name": "github_sign_in",
+          "props": {
+            "method": "device_flow",
+            "outcome": "succeeded"
+          }
+        },
+        {
+          "seq": 31,
+          "at": "2026-11-28T20:58:42.123Z",
+          "name": "github_signed_out",
+          "props": {}
+        },
+        {
+          "seq": 32,
+          "at": "2026-11-28T20:58:43.123Z",
+          "name": "conflict_choice",
+          "props": {
+            "choice": "theirs"
+          }
+        },
+        {
+          "seq": 33,
+          "at": "2026-11-28T20:58:44.123Z",
+          "name": "external_tool_launched",
+          "props": {
+            "tool": "merge",
+            "outcome": "succeeded"
+          }
+        },
+        {
+          "seq": 34,
+          "at": "2026-11-28T20:58:45.123Z",
+          "name": "update_checked",
+          "props": {
+            "trigger": "automatic",
+            "result": "available"
+          }
+        },
+        {
+          "seq": 35,
+          "at": "2026-11-28T20:58:46.123Z",
+          "name": "update_downloaded",
+          "props": {
+            "outcome": "succeeded",
+            "duration_ms": 18000
+          }
+        },
+        {
+          "seq": 36,
+          "at": "2026-11-28T20:58:47.123Z",
+          "name": "update_restarted",
+          "props": {}
+        },
+        {
+          "seq": 37,
+          "at": "2026-11-28T20:58:48.123Z",
+          "name": "update_failed",
+          "props": {
+            "stage": "verify"
+          }
+        }
+      ]
+    }
+  ]
+}

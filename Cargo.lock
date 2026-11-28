@@ -6446,6 +6446,7 @@ dependencies = [
  "ryft_git",
  "ryft_github",
  "ryft_graph",
+ "ryft_telemetry",
  "semver",
  "serde",
  "serde_json",
@@ -6504,6 +6505,22 @@ name = "ryft_graph"
 version = "0.1.7"
 dependencies = [
  "smallvec",
+]
+
+[[package]]
+name = "ryft_telemetry"
+version = "0.1.7"
+dependencies = [
+ "chrono",
+ "ryft_github",
+ "serde",
+ "serde_json",
+ "sys-locale",
+ "sysinfo",
+ "tempfile",
+ "tracing",
+ "ureq",
+ "uuid",
 ]
 
 [[package]]
