@@ -39,6 +39,7 @@ Some tests make commits and expect git's identity to come from their own configu
 - Give repeated elements an id with `keyed_id(name, key)`, for example `keyed_id("commit-row", oid)`. Tests and the screenshot harness address it as `name:key`. A custom clickable element that tests need to find ends its builder chain with `.test_support()`; built-in components already do this.
 - Animations must settle immediately under reduced motion. Use the transitions in `gpui_kit::base`, which handle that for you.
 - Read repositories through libgit2 and change them through the `git` CLI, as described in [Git backend](docs/ARCHITECTURE.md#git-backend).
+- Telemetry events carry only enums, counts, buckets or code identifiers; update the website catalog and `samples.json` with them. See [Telemetry](docs/ARCHITECTURE.md#telemetry).
 
 ## Tests
 

@@ -1,6 +1,6 @@
 # Architecture
 
-Ryft is a Cargo workspace of five crates. The application crate is a GPUI program; the others hold the parts that don't need a UI and are tested on their own.
+Ryft is a Cargo workspace of six crates. The application crate is a GPUI program; the others hold the parts that don't need a UI and are tested on their own.
 
 | Crate | What it does |
 | --- | --- |
@@ -9,6 +9,7 @@ Ryft is a Cargo workspace of five crates. The application crate is a GPUI progra
 | `ryft_graph` | Lane layout for the commit graph |
 | `ryft_config` | Settings, profiles and state as TOML files, and the secret store backed by the system keychain |
 | `ryft_github` | A blocking GitHub REST client, the OAuth device flow, remote URL parsing and a mock server for tests |
+| `ryft_telemetry` | The usage-data event catalog, the on-disk queue, batching and sending, panic and unclean-exit records, and process-wide counters |
 
 ## The application
 
@@ -74,6 +75,18 @@ Settings and About are single-instance windows. Shared building blocks (icon til
 - `updater.rs` holds the `Updater` global. It reads `releases/latest` of `sympact06/Ryft` from the website's feed (`UPDATE_API_URL`, which answers in the shape of the GitHub Releases API; `RYFT_UPDATE_API_URL` overrides it) 10 seconds after launch and every 6 hours, or on Check for Updates, and picks the asset named for the platform and architecture.
 - How Ryft updates depends on how it was installed (`InstallKind`), decided at runtime rather than with `#[cfg]` so every platform compiles and lints the same code. Only a macOS `.app` installs updates itself: it is unpacked into `cache/updates/<version>`, must pass `codesign` with a requirement on the running app's team identifier and carry the `dev.ryft.Ryft` `CFBundleIdentifier` and the expected `CFBundleShortVersionString`; Restart to Update copies it next to the installed bundle, checks that copy the same way again, swaps the two with renames and reopens Ryft after it exits. Every other copy, including Windows installs (the installer isn't code-signed, and a checksum from the same feed only catches corruption), shows the update and links to the release.
 - `whats_new.rs` reads `CHANGELOG.md`, embedded at build time, into releases with New, Changed, Fixed and Removed sections. At launch, when `last_seen_version` in `state.toml` differs from the running version, it opens What's New with the releases newer than that version (only the running one's when the field is missing), then records the running version. A fresh install, whose onboarding isn't done, only records it; a locked app leaves it for a later launch. `script/changelog.sh` writes the file from the commit history (see the README).
+
+## Telemetry
+
+- `ryft_telemetry` holds everything that doesn't need GPUI: the event catalog, the queue, batching and sending. `telemetry.rs` in the app records events through `telemetry::record`, which does nothing while usage data is off. `init` runs after `updater::init`; tests call `start` with a mock endpoint instead, so the app's own tests never record unless they ask to.
+- **Off switches.** The `telemetry` setting, `DO_NOT_TRACK`, `RYFT_TELEMETRY=0`, and development builds without `RYFT_TELEMETRY=1`. The askpass and editor helper modes never reach `run_app`, so they record nothing.
+- **Queue.** Events wait in `<config>/telemetry/queue.jsonl`, written atomically like the settings, keeping at most 5,000 events from the last 30 days. Each event carries its session and that session's context (version, OS, architecture, install kind, locale, git version), so events from before an update stay with the old version.
+- **Sending.** A timer runs 60 seconds after launch and then every 10 minutes: it records a heartbeat when the window was in front, drains the counters (`log_err` locations, diff load times, languages, selections) and sends the queue in batches of at most 500 events and 512 KB to `RYFT_TELEMETRY_URL` or the website's `/api/telemetry`, without cookies or authorization. A success (202) removes the batch, a 413 or 422 drops it, and anything else keeps it and backs off up to 6 hours. Sent batches are kept in `sent/<date>.jsonl` for 7 days, which Show Sent Data opens. Quitting records `session_ended` and saves the queue without sending.
+- **Notice first.** Nothing is sent until `telemetry_notice_seen` is set in `state.toml`: when the user finishes the setup assistant from its last step, which shows the Privacy switch, or after a one-time notification at launch for users who finished the assistant before telemetry existed, or right after "Skip setup". Events recorded before then wait in the queue, so turning usage data off on that last step means nothing was ever sent.
+- **Turning it off** wipes the queue, the whole `telemetry` folder and `telemetry_id`, under the same lock a background send takes, so a send in flight can't write the folder again. Turning it back on starts with a new id.
+- **Crashes.** The panic hook writes `panic.json` with only the code location (`crate/src/file.rs:line`) and thread, never the message, and then runs the previous hook. `session.json` marks a running session and is removed at quit. At the next launch a pending panic becomes a `panic` event, and a leftover marker without one an `unclean_exit` for that session.
+- **Privacy by type.** Event fields hold only enums, numbers, buckets, booleans, semver versions, sanitized code locations, and names built from `&'static str` (setting names, `ryft::` action names), so user data can't be put in an event without changing the catalog. `Hosting::from_remote_url` turns a remote into a category such as `github`, never a host. The website validates every event against its own allowlist, rejects unknown values and stores no IP addresses.
+- **Shared fixture.** `crates/ryft_telemetry/tests/samples.json` holds a batch with one sample of every event. A test compares the current serialization with it (`RYFT_UPDATE_TELEMETRY_SAMPLES=1` rewrites it), and the website keeps the same file as a fixture that its tests send through validation, so a catalog change has to be made on both sides.
 
 ## Configuration
 

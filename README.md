@@ -105,6 +105,10 @@ Settings, profiles and app state are TOML files in `~/Library/Application Suppor
 - `RYFT_CONFIG_DIR` points Ryft at a different configuration folder.
 - `RYFT_LOG=debug` raises the log level.
 - `RYFT_UPDATE_API_URL` points update checks at another GitHub API, such as a local test server.
+- `DO_NOT_TRACK=1` or `RYFT_TELEMETRY=0` turns usage data off, whatever the setting says. Development builds send none unless `RYFT_TELEMETRY=1` is set.
+- `RYFT_TELEMETRY_URL` sends usage data to another endpoint, such as a local copy of the website.
+
+Ryft shares anonymous usage data with the website: which features and screens are used, how operations end and how long they take, settings as fixed choices, counts and size buckets, and where it crashes. It never sends paths, repository, branch, tag or remote names, remote URLs, commit contents or messages, file names, user names, email addresses, tokens or error text, and each installation is a random id that turning usage data off deletes. Nothing is sent before the setup assistant (or, for existing users, a one-time notice) has said so. Turn it off in Settings → General, where Show Sent Data opens what was sent in the last 7 days. [What Ryft collects](https://ryft.accesshlabs.com/telemetry) lists every event.
 
 ## Not supported yet
 
