@@ -24,7 +24,7 @@ pub enum ImageKind {
     Ico,
 }
 
-fn image_kind(path: &str) -> Option<ImageKind> {
+pub(crate) fn image_kind(path: &str) -> Option<ImageKind> {
     let extension = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
     match extension.as_str() {
         "png" => Some(ImageKind::Png),

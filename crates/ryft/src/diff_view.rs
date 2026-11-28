@@ -83,7 +83,7 @@ impl ImagePane {
     }
 }
 
-fn image_format(kind: ImageKind) -> ImageFormat {
+pub(crate) fn image_format(kind: ImageKind) -> ImageFormat {
     match kind {
         ImageKind::Png => ImageFormat::Png,
         ImageKind::Jpeg => ImageFormat::Jpeg,
@@ -103,7 +103,7 @@ fn inline_unit(highlight: DiffInlineHighlight) -> Option<DiffInlineUnit> {
     }
 }
 
-fn format_size(bytes: usize) -> String {
+pub(crate) fn format_size(bytes: usize) -> String {
     const KILOBYTE: f64 = 1024.;
     let size = bytes as f64;
     if size >= KILOBYTE * KILOBYTE {

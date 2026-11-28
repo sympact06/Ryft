@@ -1,6 +1,7 @@
 use ryft_git::{
-    GitError, Oid, Operation, OperationOutcome, ResetMode, RunOptions, SwitchTarget, UndoEntry,
-    clear_undo_pins, prepare_undo, release_undo_pins, test_support::TestRepo,
+    GitError, Oid, Operation, OperationOutcome, ResetMode, RestoreContent, RestoreFileKind,
+    RestorePreview, RunOptions, SwitchTarget, UndoEntry, clear_undo_pins, prepare_undo,
+    preview_file_restore, release_undo_pins, test_support::TestRepo,
 };
 
 fn run(repo: &TestRepo, operation: Operation) -> Option<UndoEntry> {
@@ -597,4 +598,229 @@ fn pinned_objects_survive_gc_until_released() {
     assert!(!pins(&repo).is_empty());
     clear_undo_pins(repo.workdir()).unwrap();
     assert!(pins(&repo).is_empty());
+}
+
+fn run_result(repo: &TestRepo, operation: &Operation) -> Result<OperationOutcome, GitError> {
+    operation.run(
+        &repo.git,
+        &repo.location,
+        &repo.context(),
+        RunOptions::default(),
+    )
+}
+
+fn preview(repo: &TestRepo, oid: Oid, source: &str, path: &str) -> RestorePreview {
+    preview_file_restore(repo.workdir(), oid, source, path, false).unwrap()
+}
+
+fn staged_text(repo: &TestRepo, path: &str) -> String {
+    repo.git(&["show", &format!(":{path}")]).unwrap()
+}
+
+fn assert_refused_as_changed(result: Result<OperationOutcome, GitError>) {
+    match result {
+        Err(GitError::Invalid(message)) => {
+            assert_eq!(message, "The file changed. Review the restore again.")
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// `old.txt` in commit A, renamed to `new.txt` since, with `staged` in the
+/// index and `local` in the working copy.
+fn renamed_file() -> (TestRepo, Oid) {
+    let repo = TestRepo::new().unwrap();
+    repo.write("old.txt", "from A\n").unwrap();
+    let version = repo.commit_all("A").unwrap();
+    repo.git(&["mv", "old.txt", "new.txt"]).unwrap();
+    repo.commit_all("Rename").unwrap();
+    repo.write("new.txt", "staged\n").unwrap();
+    repo.git(&["add", "new.txt"]).unwrap();
+    repo.write("new.txt", "local\n").unwrap();
+    (repo, version)
+}
+
+#[test]
+fn git_workflow_restore_writes_an_older_version_unstaged_and_undoes() {
+    let (repo, version) = renamed_file();
+    let head = repo.head().unwrap();
+    let shown = preview(&repo, version, "old.txt", "new.txt");
+    let RestoreContent::Text(patch) = &shown.content else {
+        panic!("expected a text patch, got {:?}", shown.content);
+    };
+    let patch = String::from_utf8_lossy(patch);
+    assert!(patch.contains("-local"), "{patch}");
+    assert!(patch.contains("+from A"), "{patch}");
+
+    let entry = run(&repo, shown.operation.clone()).unwrap();
+    assert_eq!(repo.read("new.txt").unwrap(), "from A\n");
+    assert_eq!(staged_text(&repo, "new.txt"), "staged\n");
+    assert!(!repo.workdir().join("old.txt").exists());
+    assert_eq!(repo.head().unwrap(), head);
+
+    undo(&repo, &entry).unwrap();
+    assert_eq!(repo.read("new.txt").unwrap(), "local\n");
+    redo(&repo, &entry).unwrap();
+    assert_eq!(repo.read("new.txt").unwrap(), "from A\n");
+    assert_eq!(staged_text(&repo, "new.txt"), "staged\n");
+}
+
+#[test]
+fn git_workflow_restore_refuses_a_file_or_index_that_changed_after_the_preview() {
+    let (repo, version) = renamed_file();
+    let shown = preview(&repo, version, "old.txt", "new.txt");
+    repo.write("new.txt", "edited after the preview\n").unwrap();
+    assert_refused_as_changed(run_result(&repo, &shown.operation));
+    assert_eq!(repo.read("new.txt").unwrap(), "edited after the preview\n");
+
+    let shown = preview(&repo, version, "old.txt", "new.txt");
+    repo.git(&["add", "new.txt"]).unwrap();
+    assert_refused_as_changed(run_result(&repo, &shown.operation));
+    assert_eq!(repo.read("new.txt").unwrap(), "edited after the preview\n");
+    assert_eq!(staged_text(&repo, "new.txt"), "edited after the preview\n");
+}
+
+#[test]
+fn git_workflow_restore_brings_back_a_missing_file_and_refuses_a_deletion() {
+    let repo = TestRepo::new().unwrap();
+    repo.write("dir/a.txt", "kept\n").unwrap();
+    let version = repo.commit_all("Add").unwrap();
+    std::fs::remove_dir_all(repo.workdir().join("dir")).unwrap();
+    let shown = preview(&repo, version, "dir/a.txt", "dir/a.txt");
+    assert_eq!(shown.working, None);
+    run(&repo, shown.operation).unwrap();
+    assert_eq!(repo.read("dir/a.txt").unwrap(), "kept\n");
+
+    repo.git(&["rm", "-q", "dir/a.txt"]).unwrap();
+    let deletion = repo.commit_all("Delete").unwrap();
+    match preview_file_restore(repo.workdir(), deletion, "dir/a.txt", "dir/a.txt", false) {
+        Err(GitError::Invalid(message)) => {
+            assert_eq!(message, "This file does not exist at this commit.")
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(!repo.workdir().join("dir/a.txt").exists());
+}
+
+#[test]
+fn git_workflow_restore_uses_checkout_line_endings_and_keeps_binary_bytes() {
+    let repo = TestRepo::new().unwrap();
+    repo.write(".gitattributes", "*.txt text eol=crlf\n")
+        .unwrap();
+    repo.write("notes.txt", "one\r\ntwo\r\n").unwrap();
+    let bytes = [0u8, 1, 2, 255, b'\n', 0];
+    std::fs::write(repo.workdir().join("data.bin"), bytes).unwrap();
+    let version = repo.commit_all("Add").unwrap();
+    repo.write("notes.txt", "changed\r\n").unwrap();
+    std::fs::write(repo.workdir().join("data.bin"), [9u8, 9, 0]).unwrap();
+    repo.commit_all("Change").unwrap();
+
+    run(
+        &repo,
+        preview(&repo, version, "notes.txt", "notes.txt").operation,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(repo.workdir().join("notes.txt")).unwrap(),
+        b"one\r\ntwo\r\n"
+    );
+
+    let shown = preview(&repo, version, "data.bin", "data.bin");
+    assert_eq!(shown.content, RestoreContent::Binary);
+    assert_eq!(shown.version.bytes, bytes.len() as u64);
+    let entry = run(&repo, shown.operation).unwrap();
+    assert_eq!(
+        std::fs::read(repo.workdir().join("data.bin")).unwrap(),
+        bytes
+    );
+    undo(&repo, &entry).unwrap();
+    assert_eq!(
+        std::fs::read(repo.workdir().join("data.bin")).unwrap(),
+        [9u8, 9, 0]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn git_workflow_restore_brings_back_the_file_mode() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let repo = TestRepo::new().unwrap();
+    repo.write("run.sh", "echo hi\n").unwrap();
+    let script = repo.workdir().join("run.sh");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let version = repo.commit_all("Add script").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
+    repo.commit_all("Not executable").unwrap();
+
+    let shown = preview(&repo, version, "run.sh", "run.sh");
+    assert_eq!(shown.version.kind, RestoreFileKind::Executable);
+    assert_eq!(
+        shown.working.map(|side| side.kind),
+        Some(RestoreFileKind::Regular)
+    );
+    let RestoreContent::Text(patch) = &shown.content else {
+        panic!("expected a mode-only patch, got {:?}", shown.content);
+    };
+    assert!(String::from_utf8_lossy(patch).contains("new mode 100755"));
+    run(&repo, shown.operation).unwrap();
+    let mode = std::fs::metadata(&script).unwrap().permissions().mode();
+    assert_ne!(mode & 0o111, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn git_workflow_restore_refuses_a_path_through_a_link() {
+    let repo = TestRepo::new().unwrap();
+    repo.write("sub/a.txt", "committed\n").unwrap();
+    let version = repo.commit_all("Add").unwrap();
+    let shown = preview(&repo, version, "sub/a.txt", "sub/a.txt");
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("a.txt"), "outside\n").unwrap();
+    std::fs::remove_dir_all(repo.workdir().join("sub")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), repo.workdir().join("sub")).unwrap();
+
+    assert!(matches!(
+        preview_file_restore(repo.workdir(), version, "sub/a.txt", "sub/a.txt", false),
+        Err(GitError::Invalid(_))
+    ));
+    assert!(matches!(
+        run_result(&repo, &shown.operation),
+        Err(GitError::Invalid(_))
+    ));
+    assert_eq!(
+        std::fs::read_to_string(outside.path().join("a.txt")).unwrap(),
+        "outside\n"
+    );
+}
+
+#[test]
+fn git_workflow_restore_keeps_the_file_when_the_checkout_filter_fails() {
+    let repo = TestRepo::new().unwrap();
+    repo.write("a.txt", "committed\n").unwrap();
+    let version = repo.commit_all("Add").unwrap();
+    repo.write("a.txt", "local\n").unwrap();
+    repo.write(".gitattributes", "a.txt filter=broken\n")
+        .unwrap();
+    for (key, value) in [
+        ("filter.broken.smudge", "false"),
+        ("filter.broken.clean", "cat"),
+        ("filter.broken.required", "true"),
+    ] {
+        repo.git(&["config", key, value]).unwrap();
+    }
+    let index_before = std::fs::read(repo.location.git_dir.join("index")).unwrap();
+    let shown = preview(&repo, version, "a.txt", "a.txt");
+    assert!(run_result(&repo, &shown.operation).is_err());
+    assert_eq!(repo.read("a.txt").unwrap(), "local\n");
+    assert_eq!(
+        std::fs::read(repo.location.git_dir.join("index")).unwrap(),
+        index_before
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(repo.workdir())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".ryft-"))
+        .collect();
+    assert!(leftovers.is_empty());
 }

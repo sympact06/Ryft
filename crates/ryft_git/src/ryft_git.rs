@@ -4,6 +4,7 @@ mod diff;
 mod history;
 mod operations;
 mod refs;
+mod restore;
 mod signing;
 mod status;
 #[cfg(any(test, feature = "test-support"))]
@@ -42,6 +43,10 @@ pub use refs::{
     BranchInfo, HeadState, RefKind, RefLabel, RemoteBranchInfo, RemoteInfo, RepoSnapshot,
     SequenceState, StashInfo, SubmoduleInfo, SubmoduleState, TagInfo, UpstreamInfo, WorktreeInfo,
     load_snapshot, upstream_is_configured,
+};
+pub use restore::{
+    RestoreContent, RestoreExpectation, RestoreFileKind, RestorePreview, RestoreSide,
+    preview_file_restore,
 };
 pub use signing::{
     CommitSignature, ConfiguredSigning, GpgSecretKey, InvalidGpgFormat, SignatureCheck,

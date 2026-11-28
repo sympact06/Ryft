@@ -13,7 +13,7 @@ use crate::{
     ExecContext, GitCli, GitError, Operation, PatchKind, RepoLocation, ResetMode, RunOptions,
 };
 
-const MAX_SAVED_FILE_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_SAVED_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Refs that keep the objects of live undo entries from being pruned. They
 /// last one session: entries release theirs as they leave the undo and redo
@@ -83,13 +83,13 @@ struct ConfigChange {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FileKind {
+pub(crate) enum FileKind {
     Regular { executable: bool },
     Symlink,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SavedFile {
+pub(crate) struct SavedFile {
     blob: Oid,
     kind: FileKind,
 }
@@ -199,7 +199,7 @@ impl Direction {
 }
 
 #[derive(Clone, Copy)]
-enum Capture {
+pub(crate) enum Capture {
     Store,
     Hash,
 }
@@ -287,6 +287,9 @@ pub fn prepare_undo(
         Operation::IgnorePath { .. } => {
             let gitignore = String::from(".gitignore");
             files_before(&repository, &location.workdir, [&gitignore], "change it")?
+        }
+        Operation::RestoreFile { path, .. } => {
+            files_before(&repository, &location.workdir, [path], "restore it")?
         }
         Operation::StashPush { .. } => Some(Before::StashPush {
             top: optional_ref(&repository, "refs/stash")?,
@@ -720,6 +723,12 @@ impl UndoEntry {
             Change::Files(changes) => {
                 for change in changes {
                     let (expected, _) = direction.sides(change.before, change.after);
+                    // A folder on the way that became a link would send the
+                    // write somewhere else.
+                    require(crate::restore::parents_are_folders(
+                        &location.workdir,
+                        &change.path,
+                    )?)?;
                     let current =
                         file_state(&repository, &location.workdir, &change.path, Capture::Hash)?;
                     require(current == Some(expected))?;
@@ -847,7 +856,9 @@ fn optional_ref(repository: &Repository, name: &str) -> Result<Option<Oid>, GitE
 }
 
 /// HEAD's branch (`None` when detached) and commit (`None` when unborn).
-fn head_position(repository: &Repository) -> Result<(Option<String>, Option<Oid>), GitError> {
+pub(crate) fn head_position(
+    repository: &Repository,
+) -> Result<(Option<String>, Option<Oid>), GitError> {
     let head = repository.find_reference("HEAD")?;
     match head.symbolic_target()? {
         Some(target) => Ok((
@@ -1164,7 +1175,7 @@ fn files_before<'a>(
 
 /// The file at `path`: `Some(None)` when absent, `None` when it can't be
 /// saved (a directory or a file over 256 MiB).
-fn file_state(
+pub(crate) fn file_state(
     repository: &Repository,
     workdir: &Path,
     path: &str,

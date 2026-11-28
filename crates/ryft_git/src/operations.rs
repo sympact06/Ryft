@@ -9,7 +9,7 @@ use git2::Oid;
 
 use crate::{
     CommandErrorKind, CommandOutput, ExecContext, GitCli, GitError, Progress, RepoLocation,
-    RunOptions, UndoEntry,
+    RunOptions, UndoEntry, restore::RestoreExpectation,
 };
 
 const CLEAN_CHUNK: usize = 200;
@@ -280,6 +280,16 @@ pub enum Operation {
     IgnorePath {
         pattern: String,
     },
+    /// Writes the version of `source_path` at `oid` to `path` in the working
+    /// tree, unstaged. `source_path` is the older name of a file renamed
+    /// since; `expected` is the state the preview showed, which the restore
+    /// requires.
+    RestoreFile {
+        oid: Oid,
+        source_path: String,
+        path: String,
+        expected: RestoreExpectation,
+    },
     Undo(UndoEntry),
     Redo(UndoEntry),
 }
@@ -337,6 +347,7 @@ impl Operation {
             Operation::PruneWorktrees => "prune_worktrees",
             Operation::LfsPull => "lfs_pull",
             Operation::IgnorePath { .. } => "ignore_path",
+            Operation::RestoreFile { .. } => "restore_file",
             Operation::Undo(_) => "undo",
             Operation::Redo(_) => "redo",
         }
@@ -525,6 +536,7 @@ impl Operation {
             Operation::PruneWorktrees => "Prune worktrees".into(),
             Operation::LfsPull => "Pull LFS files".into(),
             Operation::IgnorePath { pattern } => format!("Ignore {pattern}"),
+            Operation::RestoreFile { path, .. } => format!("Restore {path}"),
             Operation::Undo(entry) => format!("Undo {}", entry.label()),
             Operation::Redo(entry) => format!("Redo {}", entry.label()),
         }
@@ -1008,6 +1020,22 @@ impl Operation {
             }
             Operation::IgnorePath { pattern } => {
                 append_ignore_pattern(&location.workdir.join(".gitignore"), pattern)?;
+            }
+            Operation::RestoreFile {
+                oid,
+                source_path,
+                path,
+                expected,
+            } => {
+                crate::restore::run_restore(
+                    git,
+                    location,
+                    context,
+                    *oid,
+                    source_path,
+                    path,
+                    expected,
+                )?;
             }
             Operation::Undo(entry) => {
                 entry.undo(git, location, context)?;
