@@ -194,6 +194,39 @@ pub fn load_compare(
     })
 }
 
+/// One move of HEAD, `HEAD@{index}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeadReflogEntry {
+    /// The entry's place in the log, newest first: `n` of `HEAD@{n}`.
+    pub index: usize,
+    /// The commit HEAD moved to.
+    pub oid: Oid,
+    pub time: i64,
+    pub message: String,
+}
+
+/// The HEAD reflog of the worktree at `workdir`, newest first; empty when
+/// there is none. Reads only the log, not the commits it names, which may
+/// no longer be in any branch's history.
+pub fn head_reflog(workdir: &Path) -> Result<Vec<HeadReflogEntry>, GitError> {
+    let repository = Repository::open(workdir)?;
+    let reflog = match repository.reflog("HEAD") {
+        Ok(reflog) => reflog,
+        Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(reflog
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| HeadReflogEntry {
+            index,
+            oid: entry.id_new(),
+            time: entry.committer().when().seconds(),
+            message: entry.message_bytes().map(lossy).unwrap_or_default(),
+        })
+        .collect())
+}
+
 /// How many commits [`force_push_preview`] lists; one more is read to tell
 /// that there are others.
 pub const FORCE_PUSH_PREVIEW_COMMITS: usize = 10;

@@ -68,6 +68,7 @@ gpui_kit::actions!(
         SignInToGitHub,
         SwitchRepository,
         UndoLastCommit,
+        ShowReflog,
         UndoOperation,
         RedoOperation,
         UpdateSubmodules,

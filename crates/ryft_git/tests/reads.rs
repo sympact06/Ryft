@@ -906,3 +906,77 @@ fn git_workflow_force_push_preview_lists_what_the_remote_branch_loses() {
             .is_empty()
     );
 }
+
+fn reflog_oids(workdir: &std::path::Path) -> Vec<Oid> {
+    ryft_git::head_reflog(workdir)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.oid)
+        .collect()
+}
+
+#[test]
+fn git_workflow_head_reflog_lists_only_the_opened_worktree() {
+    let repo = TestRepo::new().unwrap();
+    assert!(ryft_git::head_reflog(repo.workdir()).unwrap().is_empty());
+
+    repo.write("a.txt", "one\n").unwrap();
+    let first = repo.commit_all("First").unwrap();
+    repo.write("a.txt", "two\n").unwrap();
+    let second = repo.commit_all("Second").unwrap();
+    let entries = ryft_git::head_reflog(repo.workdir()).unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| (entry.index, entry.oid))
+            .collect::<Vec<_>>(),
+        [(0, second), (1, first)]
+    );
+    assert!(
+        entries[0].message.contains("Second"),
+        "{}",
+        entries[0].message
+    );
+
+    let linked = repo.dir.path().join("linked");
+    let linked_text = linked.display().to_string();
+    repo.git(&["worktree", "add", "-q", "-b", "side", &linked_text])
+        .unwrap();
+    std::fs::write(linked.join("side.txt"), "side\n").unwrap();
+    repo.git_in(&linked, &["add", "-A"]).unwrap();
+    repo.git_in(&linked, &["commit", "-q", "-m", "Side"])
+        .unwrap();
+    let side = repo.git_in(&linked, &["rev-parse", "HEAD"]).unwrap();
+    let side = Oid::from_str(side.trim()).unwrap();
+    repo.git_in(&linked, &["switch", "-q", "--detach", &first.to_string()])
+        .unwrap();
+
+    let other = repo.dir.path().join("other");
+    let other_text = other.display().to_string();
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "other",
+        &other_text,
+        &first.to_string(),
+    ])
+    .unwrap();
+    std::fs::write(other.join("other.txt"), "other\n").unwrap();
+    repo.git_in(&other, &["add", "-A"]).unwrap();
+    repo.git_in(&other, &["commit", "-q", "-m", "Other"])
+        .unwrap();
+    let other_commit = repo.git_in(&other, &["rev-parse", "HEAD"]).unwrap();
+    let other_commit = Oid::from_str(other_commit.trim()).unwrap();
+
+    // Each log starts with the worktree's own moves and holds no other's;
+    // creating a worktree logs its first checkout once or twice.
+    assert_eq!(reflog_oids(repo.workdir()), [second, first]);
+    let linked_log = reflog_oids(&linked);
+    assert_eq!(linked_log[..2], [first, side]);
+    assert!(!linked_log.contains(&other_commit));
+    let other_log = reflog_oids(&other);
+    assert_eq!(other_log[0], other_commit);
+    assert!(other_log[1..].iter().all(|oid| *oid == first));
+}

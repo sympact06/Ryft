@@ -1916,3 +1916,56 @@ fn git_workflow_force_push_refuses_a_local_branch_that_moved_after_the_preview()
     assert!(matches!(result, Err(GitError::Invalid(_))), "{result:?}");
     assert_eq!(rev(&fixture.remote, "review/topic"), published.to_string());
 }
+
+#[test]
+fn git_workflow_reflog_recovers_an_abandoned_commit_into_a_new_branch() {
+    let repo = base_repo();
+    let main = repo.head().unwrap();
+    repo.git(&["switch", "-q", "--detach"]).unwrap();
+    repo.write("abandoned.txt", "lost work\n").unwrap();
+    let abandoned = repo.commit_all("Abandoned").unwrap();
+    repo.git(&["switch", "-q", "main"]).unwrap();
+    repo.write("modified.txt", "uncommitted\n").unwrap();
+    repo.git(&["add", "modified.txt"]).unwrap();
+    repo.write("partial.txt", "not staged\n").unwrap();
+    let status_before = repo.git(&["status", "--porcelain=v2"]).unwrap();
+
+    let entry = ryft_git::head_reflog(repo.workdir())
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.oid == abandoned)
+        .unwrap();
+    // HEAD moves between picking the entry and creating the branch, so
+    // `HEAD@{n}` now names another commit; the full id still names it.
+    repo.git(&["switch", "-q", "-c", "elsewhere"]).unwrap();
+    let selector = format!("HEAD@{{{}}}", entry.index);
+    assert_ne!(rev(&repo, &selector), abandoned.to_string());
+    run(
+        &repo,
+        Operation::CreateBranch {
+            name: "rescued".into(),
+            start: entry.oid.to_string(),
+            checkout: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(rev(&repo, "refs/heads/rescued"), abandoned.to_string());
+    assert_eq!(repo.head().unwrap(), main);
+    assert_eq!(current_branch(&repo), "elsewhere");
+    assert_eq!(
+        repo.git(&["status", "--porcelain=v2"]).unwrap(),
+        status_before
+    );
+    assert_eq!(repo.read("partial.txt").unwrap(), "not staged\n");
+
+    let duplicate = run(
+        &repo,
+        Operation::CreateBranch {
+            name: "main".into(),
+            start: entry.oid.to_string(),
+            checkout: false,
+        },
+    );
+    assert!(duplicate.is_err());
+    assert_eq!(rev(&repo, "refs/heads/main"), main.to_string());
+}

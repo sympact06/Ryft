@@ -2,6 +2,7 @@ use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
 };
 
 use gpui_kit::component::{
@@ -11,27 +12,30 @@ use gpui_kit::component::{
     dialog::{DialogAction, DialogClose, DialogFooter},
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
-    list::{ListDelegate, ListItem, ListState},
+    label::Label,
+    list::{List, ListDelegate, ListItem, ListState},
     popover::PopoverState,
     select::{Select, SelectState},
     v_flex,
 };
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, ParentElement as _,
-    PathPromptOptions, SharedString, Styled as _, Task, WeakEntity, Window, base::TestTextExt as _,
-    div, prelude::FluentBuilder as _, px,
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, PathPromptOptions, SharedString, Styled as _, Task, WeakEntity, Window,
+    base::TestTextExt as _, div, prelude::FluentBuilder as _, px,
 };
 use ryft_config::SigningFormat;
 use ryft_git::{
-    Oid, Operation, RepoSnapshot, SequenceKind, SwitchTarget, branch_name_is_valid,
-    tag_name_is_valid,
+    HeadReflogEntry, Oid, Operation, RepoSnapshot, SequenceKind, SwitchTarget,
+    branch_name_is_valid, tag_name_is_valid,
 };
 
 use crate::{
     ResultExt as _,
     git_helpers::{PromptKind, PromptReply, PromptRequest, matching_key},
-    github, keyed_id,
-    repository::Repository,
+    github,
+    graph_view::relative_date,
+    keyed_id,
+    repository::{Repository, short_sha},
     workspace::{AppServices, Workspace},
 };
 
@@ -261,10 +265,14 @@ pub struct BranchStart {
     pub label: SharedString,
 }
 
+/// Asks for the name of a branch to create at `start` (HEAD when `None`).
+/// With `allow_checkout` the dialog offers to check it out, on by default;
+/// without it the branch is only created.
 pub fn open_new_branch(
     repository: Entity<Repository>,
     start: Option<BranchStart>,
     initial_name: Option<String>,
+    allow_checkout: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -273,7 +281,7 @@ pub fn open_new_branch(
             .placeholder("Branch name")
             .default_value(initial_name.unwrap_or_default())
     });
-    let checkout = cx.new(|_| true);
+    let checkout = cx.new(|_| allow_checkout);
     let focused = Rc::new(Cell::new(false));
     let start = Rc::new(start.unwrap_or(BranchStart {
         reference: "HEAD".to_string(),
@@ -306,18 +314,20 @@ pub fn open_new_branch(
                             .text_color(cx.theme().muted_foreground)
                             .child(format!("Starts at {}", start.label)),
                     )
-                    .child(
-                        Checkbox::new("new-branch-checkout")
-                            .label("Check out after creating")
-                            .checked(checked)
-                            .on_change(move |checked: &bool, _, cx| {
-                                let checked = *checked;
-                                toggle.update(cx, |value, cx| {
-                                    *value = checked;
-                                    cx.notify();
-                                });
-                            }),
-                    ),
+                    .when(allow_checkout, |this| {
+                        this.child(
+                            Checkbox::new("new-branch-checkout")
+                                .label("Check out after creating")
+                                .checked(checked)
+                                .on_change(move |checked: &bool, _, cx| {
+                                    let checked = *checked;
+                                    toggle.update(cx, |value, cx| {
+                                        *value = checked;
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                    }),
             )
             .footer(dialog_buttons("Create Branch"))
             .on_ok(move |_, _, cx| {
@@ -329,11 +339,207 @@ pub fn open_new_branch(
                 let operation = Operation::CreateBranch {
                     name,
                     start: ok_start.reference.clone(),
-                    checkout: *ok_checkout.read(cx),
+                    checkout: allow_checkout && *ok_checkout.read(cx),
                 };
                 repository.update(cx, |repository, cx| repository.run(operation, cx));
                 true
             })
+    });
+}
+
+fn reflog_selector(entry: &HeadReflogEntry) -> String {
+    format!("HEAD@{{{}}}", entry.index)
+}
+
+/// The searchable HEAD reflog of one worktree. Picking an entry asks for
+/// the name of a branch to create at its commit, without checking it out.
+pub struct ReflogPicker {
+    repository: Entity<Repository>,
+    entries: Arc<Vec<HeadReflogEntry>>,
+    matches: Vec<usize>,
+    query: String,
+    selected: Option<usize>,
+}
+
+impl ReflogPicker {
+    fn apply_query(&mut self) {
+        let query = self.query.to_lowercase();
+        self.matches = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                query.is_empty()
+                    || reflog_selector(entry).to_lowercase().contains(&query)
+                    || entry.message.to_lowercase().contains(&query)
+                    || entry.oid.to_string().starts_with(&query)
+            })
+            .map(|(ix, _)| ix)
+            .collect();
+        self.selected = self
+            .selected
+            .filter(|selected| *selected < self.matches.len());
+    }
+}
+
+impl ListDelegate for ReflogPicker {
+    type Item = ListItem;
+
+    fn perform_search(
+        &mut self,
+        query: &str,
+        _: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) -> Task<()> {
+        self.query = query.trim().to_string();
+        self.apply_query();
+        cx.notify();
+        Task::ready(())
+    }
+
+    fn items_count(&self, _: usize, _: &App) -> usize {
+        self.matches.len()
+    }
+
+    fn render_item(
+        &mut self,
+        ix: IndexPath,
+        _: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) -> Option<Self::Item> {
+        let entry = self.entries.get(*self.matches.get(ix.row)?)?;
+        let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
+        Some(
+            ListItem::new(keyed_id("reflog-entry", entry.index.to_string()))
+                .selected(self.selected == Some(ix.row))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_3()
+                        .text_sm()
+                        .child(
+                            div()
+                                .w(px(84.))
+                                .flex_none()
+                                .font_family(mono.clone())
+                                .child(reflog_selector(entry)),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_family(mono)
+                                .text_xs()
+                                .text_color(muted)
+                                .child(short_sha(entry.oid)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(Label::new(entry.message.clone())),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(muted)
+                                .child(relative_date(entry.time)),
+                        ),
+                ),
+        )
+    }
+
+    fn render_empty(
+        &mut self,
+        _: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) -> impl IntoElement {
+        let message = if self.entries.is_empty() {
+            "No HEAD reflog entries in this worktree."
+        } else {
+            "No reflog entries match."
+        };
+        h_flex()
+            .size_full()
+            .justify_center()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(Label::new(message))
+    }
+
+    fn set_selected_index(
+        &mut self,
+        ix: Option<IndexPath>,
+        _: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) {
+        self.selected = ix.map(|ix| ix.row);
+        cx.notify();
+    }
+
+    fn confirm(&mut self, _: bool, window: &mut Window, cx: &mut Context<ListState<Self>>) {
+        let Some(entry) = self
+            .selected
+            .and_then(|selected| self.matches.get(selected))
+            .and_then(|ix| self.entries.get(*ix))
+        else {
+            return;
+        };
+        // The full id, never the selector: `HEAD@{n}` names another commit
+        // as soon as HEAD moves again.
+        let start = BranchStart {
+            reference: entry.oid.to_string(),
+            label: format!("{} ({})", reflog_selector(entry), short_sha(entry.oid)).into(),
+        };
+        let repository = self.repository.clone();
+        window.close_dialog(cx);
+        open_new_branch(repository, Some(start), None, false, window, cx);
+    }
+}
+
+/// Lists `entries`, the HEAD reflog of `repository`'s worktree, to create a
+/// branch at one of their commits.
+pub fn open_reflog(
+    repository: Entity<Repository>,
+    entries: Vec<HeadReflogEntry>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let mut picker = ReflogPicker {
+        repository,
+        entries: Arc::new(entries),
+        matches: Vec::new(),
+        query: String::new(),
+        selected: None,
+    };
+    picker.apply_query();
+    let state = cx.new(|cx| ListState::new(picker, window, cx).searchable(true));
+    let focused = Rc::new(Cell::new(false));
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if !focused.replace(true) {
+            state.update(cx, |state, cx| state.focus(window, cx));
+        }
+        dialog.title("Recover from Reflog").w(px(640.)).child(
+            v_flex()
+                .gap_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(
+                            "Pick where HEAD was to create a branch there. Nothing is checked out.",
+                        ),
+                )
+                .child(
+                    div()
+                        .h(px(360.))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .child(List::new(&state).size_full()),
+                ),
+        )
     });
 }
 

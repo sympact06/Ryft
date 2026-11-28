@@ -652,6 +652,7 @@ fn init_actions(cx: &mut App) {
                 },
             ),
             MenuItem::action("Undo Last Commit", crate::UndoLastCommit),
+            MenuItem::action("Recover from Reflog…", crate::ShowReflog),
             MenuItem::separator(),
             MenuItem::action("Switch Profile…", crate::SwitchProfile),
         ]),
@@ -2078,6 +2079,12 @@ impl Workspace {
                 }),
                 false,
             ));
+            entries.push((
+                "Recover from Reflog…".into(),
+                IconName::GitBranchPlus,
+                Box::new(crate::ShowReflog),
+                false,
+            ));
             if AppServices::global(cx).git_lfs.is_some() {
                 entries.push((
                     "Pull LFS Files".into(),
@@ -2888,6 +2895,36 @@ impl Workspace {
         .detach();
     }
 
+    /// Lists the HEAD reflog of the shown worktree, read in the background,
+    /// to create a branch at a commit HEAD was on.
+    fn show_reflog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repository) = self.repository().cloned() else {
+            return;
+        };
+        let workdir = repository.read(cx).workdir().to_path_buf();
+        let reflog = cx.background_spawn(async move { ryft_git::head_reflog(&workdir) });
+        cx.spawn_in(window, async move |this, cx| {
+            let reflog = reflog.await;
+            this.update_in(cx, |this, window, cx| {
+                // A list that arrives after the user moved to another tab
+                // doesn't open over it.
+                if this.repository() != Some(&repository) {
+                    return;
+                }
+                match reflog {
+                    Ok(entries) => dialogs::open_reflog(repository, entries, window, cx),
+                    Err(error) => window.push_notification(
+                        Notification::error(format!("Ryft couldn't read the reflog: {error}"))
+                            .title("Recover from Reflog"),
+                        cx,
+                    ),
+                }
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
     /// Rewords, squashes, fixes up or drops `oid` with an interactive rebase
     /// of the commits after it.
     fn edit_commit(
@@ -3089,7 +3126,7 @@ impl Workspace {
             return;
         };
         let start = start.or_else(|| self.selected_commit_start(cx));
-        dialogs::open_new_branch(repository, start, initial_name, window, cx);
+        dialogs::open_new_branch(repository, start, initial_name, true, window, cx);
     }
 
     fn selected_commit_start(&self, cx: &App) -> Option<BranchStart> {
@@ -4189,6 +4226,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &crate::UndoLastCommit, window, cx| {
                 this.undo_last_commit(window, cx)
             }))
+            .on_action(
+                cx.listener(|this, _: &crate::ShowReflog, window, cx| this.show_reflog(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &crate::UndoOperation, window, cx| {
                 this.undo_or_redo(false, window, cx)
             }))
@@ -4844,6 +4884,77 @@ pub(crate) mod tests {
                 Some("feature/ui".to_string())
             );
         });
+    }
+
+    #[gpui_kit::test]
+    async fn git_workflow_reflog_recovers_an_abandoned_commit(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_app(config_dir.path(), cx));
+        let repo = TestRepo::new().unwrap();
+        repo.write("a.txt", "one\n").unwrap();
+        let main = repo.commit_all("Initial").unwrap();
+        repo.git(&["switch", "-q", "--detach"]).unwrap();
+        repo.write("lost.txt", "lost work\n").unwrap();
+        let abandoned = repo.commit_all("Abandoned work").unwrap();
+        repo.git(&["switch", "-q", "main"]).unwrap();
+        repo.write("a.txt", "uncommitted\n").unwrap();
+        let index = ryft_git::head_reflog(repo.workdir())
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.oid == abandoned)
+            .unwrap()
+            .index;
+
+        let (handle, _workspace) = open_workspace(&repo, cx);
+        let timeout = Duration::from_secs(30);
+        cx.wait_for(handle, timeout, |window, _| {
+            window
+                .try_find(keyed_id("commit-row", main.to_string()))
+                .is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::ShowReflog), cx)
+        })
+        .unwrap();
+        let entry = keyed_id("reflog-entry", index.to_string());
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find(entry.clone()).is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| window.click(entry.clone(), cx))
+            .unwrap();
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find("new-branch-name").is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, _| {
+            assert!(window.try_find("new-branch-checkout").is_none());
+        })
+        .unwrap();
+        // HEAD moves after the pick: the branch still starts at the commit
+        // that was picked, not at whatever `HEAD@{n}` names now.
+        repo.git(&["switch", "-q", "-c", "elsewhere"]).unwrap();
+        let status = repo.git(&["status", "--porcelain=v2"]).unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.click("new-branch-name", cx);
+            window.input("rescued", cx);
+            window.click("dialog-ok", cx);
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |_, _| {
+            repo.git(&["rev-parse", "--verify", "-q", "refs/heads/rescued"])
+                .is_ok_and(|oid| oid.trim() == abandoned.to_string())
+        })
+        .await;
+        assert_eq!(repo.head().unwrap(), main);
+        assert_eq!(
+            repo.git(&["branch", "--show-current"]).unwrap().trim(),
+            "elsewhere"
+        );
+        assert_eq!(repo.git(&["status", "--porcelain=v2"]).unwrap(), status);
+        assert_eq!(repo.read("a.txt").unwrap(), "uncommitted\n");
     }
 
     fn head_upstream(workspace: &Entity<Workspace>, cx: &App) -> Option<(String, String)> {
