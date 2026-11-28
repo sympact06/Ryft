@@ -1,7 +1,7 @@
 use ryft_git::{
     GitError, MergeMode, Oid, Operation, OperationOutcome, ResetMode, RestoreContent,
-    RestoreFileKind, RestorePreview, RunOptions, SwitchTarget, UndoEntry, clear_undo_pins,
-    prepare_undo, preview_file_restore, release_undo_pins, test_support::TestRepo,
+    RestorePreview, RunOptions, SwitchTarget, UndoEntry, clear_undo_pins, prepare_undo,
+    preview_file_restore, release_undo_pins, test_support::TestRepo,
 };
 
 fn run(repo: &TestRepo, operation: Operation) -> Option<UndoEntry> {
@@ -742,6 +742,8 @@ fn git_workflow_restore_uses_checkout_line_endings_and_keeps_binary_bytes() {
 #[test]
 fn git_workflow_restore_brings_back_the_file_mode() {
     use std::os::unix::fs::PermissionsExt as _;
+
+    use ryft_git::RestoreFileKind;
 
     let repo = TestRepo::new().unwrap();
     repo.write("run.sh", "echo hi\n").unwrap();
