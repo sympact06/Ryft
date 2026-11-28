@@ -51,6 +51,11 @@ Some tests make commits and expect git's identity to come from their own configu
   ```bash
   cargo test -p ryft_git --release --test reads -- --ignored --nocapture
   ```
+- The diff loading performance test is ignored too. It times opening one file's diff among 20,000 changed files (set `RYFT_DIFF_BENCH_FILES` for another count) and preparing large line selections:
+
+  ```bash
+  cargo test -p ryft --release --lib diff_load_performance -- --ignored --nocapture
+  ```
 
 ## Screenshots
 

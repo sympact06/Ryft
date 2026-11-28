@@ -22,7 +22,7 @@ pub use conflicts::{
 };
 pub use diff::{
     FilePatch, ImageKind, MAX_PATCH_BYTES, ParsedPatch, PatchHunk, PatchLine, PatchOptions,
-    ToolSource, commit_file_patch, compare_file_patch, difftool_arguments, parse_patch,
+    PatchScope, ToolSource, commit_file_patch, compare_file_patch, difftool_arguments, parse_patch,
     partial_patch, staged_file_patch, unstaged_file_patch,
 };
 pub use git2::Oid;

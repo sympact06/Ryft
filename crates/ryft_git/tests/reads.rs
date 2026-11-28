@@ -1,10 +1,11 @@
 use std::{sync::atomic::AtomicBool, time::Instant};
 
 use ryft_git::{
-    ChangeKind, EditRefusal, FilePatch, HeadState, ImageKind, PatchOptions, RefKind, SequenceState,
-    SubmoduleInfo, SubmoduleState, blame_file, compare_file_patch, file_history, is_lfs_path,
-    load_commit_details, load_commit_summaries, load_compare, load_edit_range, load_snapshot,
-    load_status, load_topology, search_commits, staged_file_patch,
+    ChangeKind, EditRefusal, FilePatch, HeadState, ImageKind, PatchOptions, PatchScope, RefKind,
+    SequenceState, SubmoduleInfo, SubmoduleState, blame_file, commit_file_patch,
+    compare_file_patch, file_history, is_lfs_path, load_commit_details, load_commit_summaries,
+    load_compare, load_edit_range, load_snapshot, load_status, load_topology, search_commits,
+    staged_file_patch,
     test_support::{TestRepo, file_url},
     unstaged_file_patch, uses_lfs,
 };
@@ -35,19 +36,19 @@ fn image_files_produce_image_patches() {
     };
     let options = PatchOptions::default();
     assert_eq!(
-        unstaged_file_patch(repo.workdir(), "img.png", options).unwrap(),
+        unstaged_file_patch(repo.workdir(), "img.png", &PatchScope::File, options).unwrap(),
         expected
     );
     repo.git(&["add", "img.png"]).unwrap();
     assert_eq!(
-        staged_file_patch(repo.workdir(), "img.png", options).unwrap(),
+        staged_file_patch(repo.workdir(), "img.png", &PatchScope::File, options).unwrap(),
         expected
     );
 
     repo.commit_all("Change image").unwrap();
     std::fs::remove_file(repo.workdir().join("img.png")).unwrap();
     assert_eq!(
-        unstaged_file_patch(repo.workdir(), "img.png", options).unwrap(),
+        unstaged_file_patch(repo.workdir(), "img.png", &PatchScope::File, options).unwrap(),
         FilePatch::Image {
             kind: ImageKind::Png,
             old: Some(second),
@@ -68,7 +69,7 @@ fn whitespace_only_changes_disappear_when_ignored() {
             force: false,
             ignore_whitespace,
         };
-        match unstaged_file_patch(repo.workdir(), "a.txt", options).unwrap() {
+        match unstaged_file_patch(repo.workdir(), "a.txt", &PatchScope::File, options).unwrap() {
             FilePatch::Text(bytes) => String::from_utf8(bytes).unwrap(),
             other => panic!("unexpected patch {other:?}"),
         }
@@ -206,9 +207,15 @@ fn compare_lists_changes_between_two_commits() {
             ("y.txt", ChangeKind::Added)
         ]
     );
-    let FilePatch::Text(patch) =
-        compare_file_patch(repo.workdir(), c1, c2, "x.txt", PatchOptions::default()).unwrap()
-    else {
+    let FilePatch::Text(patch) = compare_file_patch(
+        repo.workdir(),
+        c1,
+        c2,
+        "x.txt",
+        &PatchScope::File,
+        PatchOptions::default(),
+    )
+    .unwrap() else {
         panic!("expected a text patch");
     };
     let patch = String::from_utf8(patch).unwrap();
@@ -494,6 +501,114 @@ fn rename_detection_in_commit_details() {
     assert_eq!(details.summary, "Rename file");
 }
 
+fn patch_text(patch: FilePatch) -> String {
+    match patch {
+        FilePatch::Text(bytes) => String::from_utf8(bytes).unwrap(),
+        other => panic!("expected a text patch, got {other:?}"),
+    }
+}
+
+#[test]
+fn file_scoped_patches_match_whole_tree_patches() {
+    let repo = TestRepo::new().unwrap();
+    let body = |name: &str| {
+        (0..40)
+            .map(|ix| format!("{name} {ix}\n"))
+            .collect::<String>()
+    };
+    for ix in 0..50 {
+        repo.write(&format!("dir{}/f{ix}.txt", ix % 5), &body("old"))
+            .unwrap();
+    }
+    repo.write("old_name.txt", &body("moved")).unwrap();
+    repo.write("gone.txt", &body("gone")).unwrap();
+    repo.commit_all("Base").unwrap();
+    for ix in 0..50 {
+        repo.write(
+            &format!("dir{}/f{ix}.txt", ix % 5),
+            &body(&format!("new {ix}")),
+        )
+        .unwrap();
+    }
+    repo.git(&["mv", "old_name.txt", "new_name.txt"]).unwrap();
+    std::fs::remove_file(repo.workdir().join("gone.txt")).unwrap();
+    repo.write("untracked/deep/fresh.txt", "fresh\n").unwrap();
+    let workdir = repo.workdir();
+    let options = PatchOptions::default();
+
+    for path in ["dir3/f8.txt", "gone.txt", "untracked/deep/fresh.txt"] {
+        let scoped =
+            patch_text(unstaged_file_patch(workdir, path, &PatchScope::File, options).unwrap());
+        let whole =
+            patch_text(unstaged_file_patch(workdir, path, &PatchScope::Tree, options).unwrap());
+        assert!(!scoped.is_empty(), "{path}");
+        assert_eq!(scoped, whole, "{path}");
+    }
+    let scoped = patch_text(
+        unstaged_file_patch(workdir, "dir3/f8.txt", &PatchScope::File, options).unwrap(),
+    );
+    assert!(scoped.contains("+new 8 0\n"), "{scoped}");
+    assert!(!scoped.contains("f13.txt"), "{scoped}");
+
+    repo.git(&["add", "-A"]).unwrap();
+    let staged =
+        |scope| patch_text(staged_file_patch(workdir, "dir3/f8.txt", scope, options).unwrap());
+    assert_eq!(staged(&PatchScope::File), staged(&PatchScope::Tree));
+    let commit = repo.commit_all("Change everything").unwrap();
+    for path in ["dir3/f8.txt", "gone.txt", "untracked/deep/fresh.txt"] {
+        let scoped = patch_text(
+            commit_file_patch(workdir, commit, path, &PatchScope::File, options).unwrap(),
+        );
+        let whole = patch_text(
+            commit_file_patch(workdir, commit, path, &PatchScope::Tree, options).unwrap(),
+        );
+        assert!(!scoped.is_empty(), "{path}");
+        assert_eq!(scoped, whole, "{path}");
+    }
+}
+
+#[test]
+fn renamed_files_stay_renames_in_scoped_patches() {
+    let repo = TestRepo::new().unwrap();
+    let content = (0..40).map(|ix| format!("line {ix}\n")).collect::<String>();
+    repo.write("old_name.txt", &content).unwrap();
+    repo.write("other.txt", "other\n").unwrap();
+    let base = repo.commit_all("Add files").unwrap();
+    let workdir = repo.workdir();
+    let options = PatchOptions::default();
+    let scope = PatchScope::RenamedFrom("old_name.txt".into());
+    let assert_rename = |patch: FilePatch| {
+        let text = patch_text(patch);
+        assert!(
+            text.contains("rename from old_name.txt\nrename to new_name.txt\n"),
+            "{text}"
+        );
+    };
+
+    // An unstaged rename is a deleted tracked file and an untracked one.
+    std::fs::rename(workdir.join("old_name.txt"), workdir.join("new_name.txt")).unwrap();
+    repo.write("other.txt", "changed\n").unwrap();
+    let status = load_status(workdir).unwrap();
+    let entry = status
+        .unstaged
+        .iter()
+        .find(|entry| entry.path == "new_name.txt")
+        .unwrap();
+    assert_eq!(entry.old_path.as_deref(), Some("old_name.txt"));
+    assert_rename(unstaged_file_patch(workdir, "new_name.txt", &scope, options).unwrap());
+
+    repo.git(&["add", "-A"]).unwrap();
+    assert_rename(staged_file_patch(workdir, "new_name.txt", &scope, options).unwrap());
+    let renamed = repo.commit_all("Rename").unwrap();
+    assert_rename(commit_file_patch(workdir, renamed, "new_name.txt", &scope, options).unwrap());
+    assert_rename(
+        compare_file_patch(workdir, base, renamed, "new_name.txt", &scope, options).unwrap(),
+    );
+    assert_rename(
+        commit_file_patch(workdir, renamed, "new_name.txt", &PatchScope::Tree, options).unwrap(),
+    );
+}
+
 #[test]
 fn non_utf8_author_is_decoded_lossily() {
     let repo = TestRepo::new().unwrap();
@@ -680,6 +795,12 @@ fn patches_of_non_utf8_file_names_are_refused() {
     let status = load_status(repo.workdir()).unwrap();
     let path = &status.staged[0].path;
     assert_eq!(path, "caf\u{fffd}.txt");
-    let error = staged_file_patch(repo.workdir(), path, PatchOptions::default()).unwrap_err();
+    let error = staged_file_patch(
+        repo.workdir(),
+        path,
+        &PatchScope::File,
+        PatchOptions::default(),
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("isn't valid UTF-8"), "{error}");
 }

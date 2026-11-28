@@ -56,16 +56,52 @@ pub enum FilePatch {
     },
 }
 
-fn diff_options(options: PatchOptions) -> DiffOptions {
+/// What the file list a file was picked from says about renames. It decides
+/// how much of the tree a patch has to diff: rename detection compares every
+/// added file with every deleted one, so a whole-tree diff costs time in
+/// proportion to all changes, not to the file being shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PatchScope {
+    /// The file isn't part of a rename, so only its own path is diffed.
+    File,
+    /// The file was renamed from this path, so only both paths are diffed.
+    RenamedFrom(String),
+    /// Nothing is known, so the whole tree is diffed for rename detection to
+    /// see both sides of a rename.
+    Tree,
+}
+
+/// The diff options for `path` in `scope`, and whether the diff needs rename
+/// detection.
+fn scoped_options(options: PatchOptions, path: &str, scope: &PatchScope) -> (DiffOptions, bool) {
     let mut diff_options = DiffOptions::new();
     diff_options.ignore_whitespace(options.ignore_whitespace);
-    diff_options
+    let paths = match scope {
+        PatchScope::File => vec![path],
+        PatchScope::RenamedFrom(old_path) => vec![old_path.as_str(), path],
+        PatchScope::Tree => return (diff_options, true),
+    };
+    // A lossily decoded name can't match the file's real bytes. The whole
+    // tree lets `render_patch` find the file and explain why it can't show it.
+    if paths
+        .iter()
+        .any(|path| path.contains(char::REPLACEMENT_CHARACTER))
+    {
+        return (diff_options, true);
+    }
+    for path in &paths {
+        diff_options.pathspec(*path);
+    }
+    // Literal paths, so names with `*` or `[` match only themselves.
+    diff_options.disable_pathspec_match(true);
+    (diff_options, paths.len() > 1)
 }
 
 pub fn commit_file_patch(
     workdir: &Path,
     oid: Oid,
     path: &str,
+    scope: &PatchScope,
     options: PatchOptions,
 ) -> Result<FilePatch, GitError> {
     let repository = Repository::open(workdir)?;
@@ -75,12 +111,10 @@ pub fn commit_file_patch(
         Ok(parent) => Some(parent.tree()?),
         Err(_) => None,
     };
-    let diff = repository.diff_tree_to_tree(
-        parent_tree.as_ref(),
-        Some(&tree),
-        Some(&mut diff_options(options)),
-    )?;
-    render_patch(&repository, diff, path, options, None)
+    let (mut diff_options, detect_renames) = scoped_options(options, path, scope);
+    let diff =
+        repository.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), Some(&mut diff_options))?;
+    render_patch(&repository, diff, path, options, detect_renames, None)
 }
 
 /// One file's changes from `base`'s tree to `target`'s.
@@ -89,17 +123,19 @@ pub fn compare_file_patch(
     base: Oid,
     target: Oid,
     path: &str,
+    scope: &PatchScope,
     options: PatchOptions,
 ) -> Result<FilePatch, GitError> {
     let repository = Repository::open(workdir)?;
     let base_tree = repository.find_commit(base)?.tree()?;
     let target_tree = repository.find_commit(target)?.tree()?;
+    let (mut diff_options, detect_renames) = scoped_options(options, path, scope);
     let diff = repository.diff_tree_to_tree(
         Some(&base_tree),
         Some(&target_tree),
-        Some(&mut diff_options(options)),
+        Some(&mut diff_options),
     )?;
-    render_patch(&repository, diff, path, options, None)
+    render_patch(&repository, diff, path, options, detect_renames, None)
 }
 
 /// What `git difftool` compares.
@@ -147,6 +183,7 @@ pub fn difftool_arguments(
 pub fn staged_file_patch(
     workdir: &Path,
     path: &str,
+    scope: &PatchScope,
     options: PatchOptions,
 ) -> Result<FilePatch, GitError> {
     let repository = Repository::open(workdir)?;
@@ -155,46 +192,55 @@ pub fn staged_file_patch(
         Err(_) => None,
     };
     let index = repository.index()?;
-    let diff = repository.diff_tree_to_index(
-        head_tree.as_ref(),
-        Some(&index),
-        Some(&mut diff_options(options)),
-    )?;
-    render_patch(&repository, diff, path, options, None)
+    let (mut diff_options, detect_renames) = scoped_options(options, path, scope);
+    let diff =
+        repository.diff_tree_to_index(head_tree.as_ref(), Some(&index), Some(&mut diff_options))?;
+    render_patch(&repository, diff, path, options, detect_renames, None)
 }
 
 pub fn unstaged_file_patch(
     workdir: &Path,
     path: &str,
+    scope: &PatchScope,
     options: PatchOptions,
 ) -> Result<FilePatch, GitError> {
     let repository = Repository::open(workdir)?;
     let index = repository.index()?;
-    let mut diff_options = diff_options(options);
+    let (mut diff_options, detect_renames) = scoped_options(options, path, scope);
     diff_options
         .include_untracked(true)
         .recurse_untracked_dirs(true)
         .show_untracked_content(true);
     let diff = repository.diff_index_to_workdir(Some(&index), Some(&mut diff_options))?;
-    render_patch(&repository, diff, path, options, Some(workdir))
+    render_patch(
+        &repository,
+        diff,
+        path,
+        options,
+        detect_renames,
+        Some(workdir),
+    )
 }
 
-// The diff spans the whole tree rather than a pathspec on `path` so that rename
-// detection can see both sides of a rename; only the matching file's patch is
-// generated. `workdir_side` is set when the new side of the diff is the
-// working tree, whose files have no blob to read.
+// Only the matching file's patch is generated from `diff`, which may span
+// more than `path` so that rename detection sees both sides of a rename.
+// `workdir_side` is set when the new side of the diff is the working tree,
+// whose files have no blob to read.
 fn render_patch(
     repository: &Repository,
     mut diff: git2::Diff<'_>,
     path: &str,
     options: PatchOptions,
+    detect_renames: bool,
     workdir_side: Option<&Path>,
 ) -> Result<FilePatch, GitError> {
-    diff.find_similar(Some(
-        DiffFindOptions::new()
-            .renames(true)
-            .for_untracked(workdir_side.is_some()),
-    ))?;
+    if detect_renames {
+        diff.find_similar(Some(
+            DiffFindOptions::new()
+                .renames(true)
+                .for_untracked(workdir_side.is_some()),
+        ))?;
+    }
     let matching = diff.deltas().position(|delta| {
         delta.new_file().path_bytes() == Some(path.as_bytes())
             || (delta.status() == Delta::Deleted

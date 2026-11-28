@@ -1,4 +1,4 @@
-use std::{rc::Rc, sync::Arc};
+use std::{collections::HashMap, ops::RangeInclusive, rc::Rc, sync::Arc};
 
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
@@ -19,9 +19,9 @@ use gpui_kit::{
 };
 use ryft_config::{DiffInlineHighlight, DiffLayout};
 use ryft_git::{
-    FilePatch, ImageKind, Operation, ParsedPatch, PatchKind, PatchLine, PatchOptions,
-    commit_file_patch, compare_file_patch, parse_patch, partial_patch, staged_file_patch,
-    unstaged_file_patch,
+    ChangeKind, FilePatch, GitError, ImageKind, Operation, ParsedPatch, PatchKind, PatchLine,
+    PatchOptions, PatchScope, commit_file_patch, compare_file_patch, parse_patch, partial_patch,
+    staged_file_patch, unstaged_file_patch,
 };
 use ryft_github::ReviewSide;
 
@@ -117,59 +117,128 @@ fn format_size(bytes: usize) -> String {
 
 const LINES_NEED_WHITESPACE: &str = "Turn off Ignore Whitespace to stage lines";
 
-enum Loaded {
-    Patch(FilePatch),
+/// A loaded patch, ready to show: everything that scales with the patch is
+/// built by the background load, so installing it only assigns.
+enum Prepared {
     Lfs,
+    TooLarge(usize),
+    Image {
+        kind: ImageKind,
+        old: Option<Vec<u8>>,
+        new: Option<Vec<u8>>,
+    },
+    Empty,
+    Text {
+        files: Vec<DiffFile>,
+        patch: StagingPatch,
+    },
+    Error(String),
 }
 
-/// The position of a patch line in display order, counting every line of
-/// every hunk.
-fn line_order(patch: &ParsedPatch, hunk: usize, line: &PatchLine) -> Option<usize> {
-    let before: usize = patch.hunks[..hunk]
-        .iter()
-        .map(|hunk| hunk.lines.len())
-        .sum();
-    patch.hunks[hunk]
-        .lines
-        .iter()
-        .position(|candidate| std::ptr::eq(candidate, line))
-        .map(|index| before + index)
-}
-
-fn matches_position(line: &PatchLine, side: DiffSide, number: usize) -> bool {
-    let number = u32::try_from(number).ok();
-    match side {
-        DiffSide::Original => line.old_line == number,
-        DiffSide::Modified => line.new_line == number,
+/// Parses `patch` for display and for staging.
+fn prepare(patch: FilePatch) -> Prepared {
+    match patch {
+        FilePatch::TooLarge { bytes } => Prepared::TooLarge(bytes),
+        FilePatch::Image { kind, old, new } => Prepared::Image { kind, old, new },
+        FilePatch::Text(bytes) if bytes.trim_ascii().is_empty() => Prepared::Empty,
+        // The decoded text is for display only; staging hunks and lines
+        // works on the exact bytes.
+        FilePatch::Text(bytes) => match DiffFile::parse(&String::from_utf8_lossy(&bytes)) {
+            Ok(files) => Prepared::Text {
+                files,
+                patch: StagingPatch::new(parse_patch(&bytes)),
+            },
+            Err(error) => Prepared::Error(error.to_string()),
+        },
     }
 }
 
-/// The display-order span from the first to the last selected line.
-fn selected_line_span(
-    patch: &ParsedPatch,
-    range: &DiffLineRange,
-) -> Option<std::ops::RangeInclusive<usize>> {
-    let lines: Vec<&PatchLine> = patch.hunks.iter().flat_map(|hunk| &hunk.lines).collect();
-    let start = lines
-        .iter()
-        .position(|line| matches_position(line, range.side(), range.start()))?;
-    let end = lines
-        .iter()
-        .rposition(|line| matches_position(line, range.end_side(), range.end()))?;
-    Some(start.min(end)..=start.max(end))
+/// A patch for staging hunks and lines, with the display order of its lines
+/// indexed once, so a selection of any size is resolved in one pass.
+struct StagingPatch {
+    parsed: ParsedPatch,
+    /// The display order of each line, counting every line of every hunk, by
+    /// its number on the original side.
+    original_order: HashMap<u32, usize>,
+    /// The same by the line's number on the modified side.
+    modified_order: HashMap<u32, usize>,
+}
+
+impl StagingPatch {
+    fn new(parsed: ParsedPatch) -> StagingPatch {
+        let lines = parsed.hunks.iter().map(|hunk| hunk.lines.len()).sum();
+        let mut original_order = HashMap::with_capacity(lines);
+        let mut modified_order = HashMap::with_capacity(lines);
+        let all_lines = parsed.hunks.iter().flat_map(|hunk| &hunk.lines);
+        for (order, line) in all_lines.enumerate() {
+            if let Some(number) = line.old_line {
+                original_order.entry(number).or_insert(order);
+            }
+            if let Some(number) = line.new_line {
+                modified_order.entry(number).or_insert(order);
+            }
+        }
+        StagingPatch {
+            parsed,
+            original_order,
+            modified_order,
+        }
+    }
+
+    fn position(&self, side: DiffSide, number: usize) -> Option<usize> {
+        let number = u32::try_from(number).ok()?;
+        let order = match side {
+            DiffSide::Original => &self.original_order,
+            DiffSide::Modified => &self.modified_order,
+        };
+        order.get(&number).copied()
+    }
+
+    /// The display order of `line`. Each side numbers its lines in
+    /// increasing order, so either number names exactly one line.
+    fn line_order(&self, line: &PatchLine) -> Option<usize> {
+        match (line.old_line, line.new_line) {
+            (Some(old), _) => self.original_order.get(&old).copied(),
+            (None, Some(new)) => self.modified_order.get(&new).copied(),
+            (None, None) => None,
+        }
+    }
+
+    /// The display-order span from the first to the last selected line.
+    fn selected_span(&self, range: &DiffLineRange) -> Option<RangeInclusive<usize>> {
+        let start = self.position(range.side(), range.start())?;
+        let end = self.position(range.end_side(), range.end())?;
+        Some(start.min(end)..=start.max(end))
+    }
+
+    /// The patch of the changed lines in `range`, as `partial_patch` builds it.
+    fn selected_lines_patch(&self, range: &DiffLineRange, reverse: bool) -> Option<Vec<u8>> {
+        let span = self.selected_span(range);
+        partial_patch(&self.parsed, reverse, |_, line| {
+            span.as_ref().is_some_and(|span| {
+                self.line_order(line)
+                    .is_some_and(|order| span.contains(&order))
+            })
+        })
+    }
+}
+
+/// The gutter buttons that stage or unstage hunks, built once per loaded
+/// patch rather than on every frame.
+struct HunkMarkers {
+    kind: PatchKind,
+    markers: Rc<[DiffGutterMarker]>,
+    hunks: Rc<HashMap<ElementId, usize>>,
 }
 
 /// One gutter button at the first changed line of every hunk.
-fn hunk_markers(
-    patch: &ParsedPatch,
-    path: &SharedString,
-    kind: PatchKind,
-) -> Vec<(DiffGutterMarker, usize)> {
+fn hunk_markers(patch: &ParsedPatch, path: &SharedString, kind: PatchKind) -> HunkMarkers {
     let label = match kind {
         PatchKind::Stage => "Stage hunk",
         _ => "Unstage hunk",
     };
-    patch
+    let mut hunks = HashMap::new();
+    let markers = patch
         .hunks
         .iter()
         .enumerate()
@@ -184,13 +253,65 @@ fn hunk_markers(
                 }
                 _ => return None,
             };
-            Some((
-                DiffGutterMarker::new(keyed_id("hunk-marker", index.to_string()), position)
-                    .with_label(label),
-                index,
-            ))
+            let id = keyed_id("hunk-marker", index.to_string());
+            hunks.insert(id.clone(), index);
+            Some(DiffGutterMarker::new(id, position).with_label(label))
         })
-        .collect()
+        .collect();
+    HunkMarkers {
+        kind,
+        markers,
+        hunks: Rc::new(hunks),
+    }
+}
+
+/// What the file list `source`'s files came from says about renames of
+/// `path`. Those lists were built with rename detection, so a file they
+/// don't show as renamed can be diffed on its own.
+fn patch_scope(repository: &Repository, source: FileSource, path: &str) -> PatchScope {
+    let changed = |files: &[ryft_git::ChangedFile]| {
+        files
+            .iter()
+            .find(|file| file.path == path)
+            .map(|file| (file.kind, file.old_path.clone()))
+    };
+    let entry = |entries: &[ryft_git::StatusEntry]| {
+        entries
+            .iter()
+            .find(|entry| entry.path == path)
+            .map(|entry| (entry.kind, entry.old_path.clone()))
+    };
+    let found = match source {
+        FileSource::Commit(oid) | FileSource::Stash(oid) => repository
+            .details()
+            .details
+            .as_ref()
+            .filter(|details| details.oid == oid)
+            .and_then(|details| changed(&details.files)),
+        FileSource::Compare { base, target } => {
+            let compare = repository.compare();
+            compare
+                .details
+                .as_ref()
+                .filter(|_| compare.key == Some((base, target)))
+                .and_then(|details| changed(&details.files))
+        }
+        FileSource::Staged => entry(&repository.status().staged),
+        FileSource::Unstaged => entry(&repository.status().unstaged),
+        FileSource::Conflict | FileSource::PullRequest(_) => None,
+    };
+    found.map_or(PatchScope::Tree, |(kind, old_path)| {
+        listed_scope(kind, old_path)
+    })
+}
+
+/// The scope of a file a rename-detecting file list shows as `kind`.
+fn listed_scope(kind: ChangeKind, old_path: Option<String>) -> PatchScope {
+    match (kind, old_path) {
+        (ChangeKind::Renamed, Some(old_path)) => PatchScope::RenamedFrom(old_path),
+        (ChangeKind::Renamed, None) => PatchScope::Tree,
+        _ => PatchScope::File,
+    }
 }
 
 pub struct DiffView {
@@ -208,7 +329,8 @@ pub struct DiffView {
     content: Content,
     generation: u64,
     /// The loaded patch, for staging hunks and lines.
-    patch: Option<Rc<ParsedPatch>>,
+    patch: Option<Rc<StagingPatch>>,
+    hunk_markers: Option<HunkMarkers>,
     diff_path: SharedString,
     load_task: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -266,6 +388,7 @@ impl DiffView {
             content: Content::Empty,
             generation: 0,
             patch: None,
+            hunk_markers: None,
             diff_path: SharedString::default(),
             load_task: Task::ready(()),
             _subscriptions: subscriptions,
@@ -325,6 +448,7 @@ impl DiffView {
             // The old patch stays on screen while the new one loads, but it
             // no longer matches what staging expects.
             self.patch = None;
+            self.hunk_markers = None;
         }
         match open {
             Some(open) => self.load(open, cx),
@@ -349,26 +473,31 @@ impl DiffView {
             self.state.update(cx, |state, cx| state.set_files([], cx));
         }
         if let FileSource::PullRequest(number) = open.source {
-            // GitHub's patch is already in memory.
-            self.load_task = Task::ready(());
+            // GitHub's patch is already in memory; it only needs parsing.
             match self.github.read(cx).pull_file_patch(number, &open.path) {
                 PullPatch::Loading => {
+                    self.load_task = Task::ready(());
                     self.content = Content::Loading;
                     self.state.update(cx, |state, cx| state.set_files([], cx));
                 }
                 PullPatch::Missing => {
+                    self.load_task = Task::ready(());
                     self.content = Content::Error(
                         "GitHub shows no diff for this file (binary or too large).".into(),
                     )
                 }
                 PullPatch::Text(text) => {
-                    self.install(Loaded::Patch(FilePatch::Text(text.into_bytes())), cx)
+                    let task = cx.background_spawn(async move {
+                        Ok(prepare(FilePatch::Text(text.into_bytes())))
+                    });
+                    self.finish_load(generation, task, cx);
                 }
             }
             cx.notify();
             return;
         }
         let workdir = self.repository.read(cx).workdir().to_path_buf();
+        let scope = patch_scope(self.repository.read(cx), open.source, &open.path);
         let options = PatchOptions {
             force: open.force,
             ignore_whitespace: self.loaded_ignore_whitespace,
@@ -376,22 +505,32 @@ impl DiffView {
         let task = cx.background_spawn(async move {
             let path = open.path.as_str();
             if ryft_git::is_lfs_path(&workdir, path) {
-                return Ok(Loaded::Lfs);
+                return Ok(Prepared::Lfs);
             }
             let patch = match open.source {
                 FileSource::Commit(oid) | FileSource::Stash(oid) => {
-                    commit_file_patch(&workdir, oid, path, options)?
+                    commit_file_patch(&workdir, oid, path, &scope, options)?
                 }
                 FileSource::Compare { base, target } => {
-                    compare_file_patch(&workdir, base, target, path, options)?
+                    compare_file_patch(&workdir, base, target, path, &scope, options)?
                 }
-                FileSource::Staged => staged_file_patch(&workdir, path, options)?,
+                FileSource::Staged => staged_file_patch(&workdir, path, &scope, options)?,
                 FileSource::Unstaged | FileSource::Conflict | FileSource::PullRequest(_) => {
-                    unstaged_file_patch(&workdir, path, options)?
+                    unstaged_file_patch(&workdir, path, &scope, options)?
                 }
             };
-            Ok::<_, ryft_git::GitError>(Loaded::Patch(patch))
+            Ok(prepare(patch))
         });
+        self.finish_load(generation, task, cx);
+        cx.notify();
+    }
+
+    fn finish_load(
+        &mut self,
+        generation: u64,
+        task: Task<Result<Prepared, GitError>>,
+        cx: &mut Context<Self>,
+    ) {
         self.load_task = cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -399,32 +538,41 @@ impl DiffView {
                     return;
                 }
                 match result {
-                    Ok(loaded) => this.install(loaded, cx),
+                    Ok(prepared) => this.install(prepared, cx),
                     Err(error) => this.content = Content::Error(error.to_string().into()),
                 }
                 cx.notify();
             })
             .log_err();
         });
-        cx.notify();
     }
 
-    fn install(&mut self, loaded: Loaded, cx: &mut Context<Self>) {
+    /// The kind of patch the loaded file's hunks and lines apply as, if any.
+    /// A patch without whitespace changes doesn't match the index, so its
+    /// hunks can't be staged.
+    fn patch_kind(&self, source: Option<FileSource>) -> Option<PatchKind> {
+        match source {
+            _ if self.loaded_ignore_whitespace => None,
+            Some(FileSource::Unstaged) => Some(PatchKind::Stage),
+            Some(FileSource::Staged) => Some(PatchKind::Unstage),
+            _ => None,
+        }
+    }
+
+    fn install(&mut self, prepared: Prepared, cx: &mut Context<Self>) {
         self.patch = None;
-        let patch = match loaded {
-            Loaded::Patch(patch) => patch,
-            Loaded::Lfs => {
+        self.hunk_markers = None;
+        let (files, patch) = match prepared {
+            Prepared::Lfs => {
                 self.content = Content::Lfs;
                 self.state.update(cx, |state, cx| state.set_files([], cx));
                 return;
             }
-        };
-        let parsed = match patch {
-            FilePatch::TooLarge { bytes } => {
+            Prepared::TooLarge(bytes) => {
                 self.content = Content::TooLarge(bytes);
                 return;
             }
-            FilePatch::Image { kind, old, new } => {
+            Prepared::Image { kind, old, new } => {
                 self.content = Content::Image {
                     old: ImagePane::new(kind, old),
                     new: ImagePane::new(kind, new),
@@ -432,31 +580,29 @@ impl DiffView {
                 self.state.update(cx, |state, cx| state.set_files([], cx));
                 return;
             }
-            FilePatch::Text(bytes) if bytes.trim_ascii().is_empty() => {
+            Prepared::Empty => {
                 self.content = Content::Empty;
                 self.state.update(cx, |state, cx| state.set_files([], cx));
                 return;
             }
-            FilePatch::Text(bytes) => {
-                // The decoded text is for display only; staging hunks and
-                // lines works on the exact bytes.
-                let parsed = DiffFile::parse(&String::from_utf8_lossy(&bytes));
-                self.patch = Some(Rc::new(parse_patch(&bytes)));
-                parsed
+            Prepared::Error(message) => {
+                self.content = Content::Error(message.into());
+                return;
             }
+            Prepared::Text { files, patch } => (files, patch),
         };
-        match parsed {
-            Ok(files) => {
-                self.content = Content::Ready;
-                self.diff_path = files
-                    .first()
-                    .map(|file| file.path().clone())
-                    .unwrap_or_default();
-                self.state
-                    .update(cx, |state, cx| state.set_files(files, cx));
-            }
-            Err(error) => self.content = Content::Error(error.to_string().into()),
-        }
+        self.content = Content::Ready;
+        self.diff_path = files
+            .first()
+            .map(|file| file.path().clone())
+            .unwrap_or_default();
+        let source = self.loaded_for.as_ref().map(|open| open.source);
+        self.hunk_markers = self
+            .patch_kind(source)
+            .map(|kind| hunk_markers(&patch.parsed, &self.diff_path, kind));
+        self.patch = Some(Rc::new(patch));
+        self.state
+            .update(cx, |state, cx| state.set_files(files, cx));
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -577,17 +723,12 @@ impl DiffView {
         };
         let reverse = kind != PatchKind::Stage;
         let text = match hunk {
-            Some(hunk) => partial_patch(&patch, reverse, |index, _| index == hunk),
+            Some(hunk) => partial_patch(&patch.parsed, reverse, |index, _| index == hunk),
             None => {
                 let Some(range) = self.state.read(cx).selected_lines() else {
                     return;
                 };
-                let selected = selected_line_span(&patch, &range);
-                partial_patch(&patch, reverse, |hunk, line| {
-                    selected.as_ref().is_some_and(|span| {
-                        line_order(&patch, hunk, line).is_some_and(|order| span.contains(&order))
-                    })
-                })
+                patch.selected_lines_patch(&range, reverse)
             }
         };
         let Some(text) = text else {
@@ -1094,35 +1235,27 @@ impl DiffView {
                     .try_global::<AppServices>()
                     .is_some_and(|services| services.settings.diff_wrap);
                 let source = self.repository.read(cx).open_file().map(|open| open.source);
-                // A patch without whitespace changes doesn't match the index,
-                // so its hunks can't be staged.
-                let patch_kind = match source {
-                    _ if self.loaded_ignore_whitespace => None,
-                    Some(FileSource::Unstaged) => Some(PatchKind::Stage),
-                    Some(FileSource::Staged) => Some(PatchKind::Unstage),
-                    _ => None,
-                };
                 let diff = Diff::new(&self.state).line_number(true).soft_wrap(wrap);
-                let diff = match (patch_kind, &self.patch) {
-                    (Some(kind), Some(patch)) => {
-                        let markers = hunk_markers(patch, &self.diff_path, kind);
-                        let hunk_of: Rc<Vec<(ElementId, usize)>> = Rc::new(
-                            markers
-                                .iter()
-                                .map(|(marker, hunk)| (marker.id().clone(), *hunk))
-                                .collect(),
-                        );
+                let markers = self
+                    .hunk_markers
+                    .as_ref()
+                    .filter(|markers| Some(markers.kind) == self.patch_kind(source));
+                let diff = match markers {
+                    Some(HunkMarkers {
+                        kind,
+                        markers,
+                        hunks,
+                    }) => {
+                        let kind = *kind;
+                        let hunks = hunks.clone();
                         let view = cx.entity().downgrade();
                         let (icon, tooltip) = match kind {
                             PatchKind::Stage => (IconName::Plus, "Stage hunk"),
                             _ => (IconName::Minus, "Unstage hunk"),
                         };
-                        diff.gutter_markers(markers.into_iter().map(|(marker, _)| marker))
+                        diff.gutter_markers(markers.iter().cloned())
                             .render_gutter_marker(move |marker, _, _| {
-                                let hunk = hunk_of
-                                    .iter()
-                                    .find(|(id, _)| id == marker.id())
-                                    .map(|(_, hunk)| *hunk);
+                                let hunk = hunks.get(marker.id()).copied();
                                 let view = view.clone();
                                 Button::new(marker.id().clone())
                                     .ghost()
@@ -1139,7 +1272,7 @@ impl DiffView {
                                     })
                             })
                     }
-                    _ => diff,
+                    None => diff,
                 };
                 let diff = match source {
                     Some(FileSource::PullRequest(number)) => {
@@ -1178,11 +1311,15 @@ impl Render for DiffView {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::component::diff::{DiffFile, DiffFileStatus};
+    use std::time::{Duration, Instant};
+
+    use gpui_kit::component::diff::{DiffFile, DiffFileStatus, DiffLineRange, DiffSide};
     use ryft_git::{
-        FilePatch, PatchOptions, commit_file_patch, staged_file_patch, test_support::TestRepo,
-        unstaged_file_patch,
+        FilePatch, PatchOptions, PatchScope, commit_file_patch, load_commit_details, load_status,
+        parse_patch, staged_file_patch, test_support::TestRepo, unstaged_file_patch,
     };
+
+    use super::{Prepared, StagingPatch, listed_scope, prepare};
 
     const DEFAULT: PatchOptions = PatchOptions {
         force: false,
@@ -1231,13 +1368,19 @@ mod tests {
             ("no-newline.txt", DiffFileStatus::Modified),
         ];
         for (path, status) in cases {
-            let file = parse_one(unstaged_file_patch(workdir, path, DEFAULT).unwrap());
+            let file =
+                parse_one(unstaged_file_patch(workdir, path, &PatchScope::File, DEFAULT).unwrap());
             assert_eq!(file.status(), status, "{path}");
         }
-        let binary = parse_one(unstaged_file_patch(workdir, "binary.bin", DEFAULT).unwrap());
+        let binary = parse_one(
+            unstaged_file_patch(workdir, "binary.bin", &PatchScope::File, DEFAULT).unwrap(),
+        );
         assert!(binary.is_binary());
 
-        let renamed = parse_one(staged_file_patch(workdir, "renamed_new.txt", DEFAULT).unwrap());
+        let renamed_scope = PatchScope::RenamedFrom("renamed_old.txt".into());
+        let renamed = parse_one(
+            staged_file_patch(workdir, "renamed_new.txt", &renamed_scope, DEFAULT).unwrap(),
+        );
         assert_eq!(renamed.status(), DiffFileStatus::Renamed);
 
         repo.git(&["add", "-A"]).unwrap();
@@ -1251,13 +1394,191 @@ mod tests {
             ("no-newline.txt", DiffFileStatus::Modified),
         ];
         for (path, status) in commit_cases {
-            let file = parse_one(commit_file_patch(workdir, commit, path, DEFAULT).unwrap());
+            let scope = match status {
+                DiffFileStatus::Renamed => renamed_scope.clone(),
+                _ => PatchScope::File,
+            };
+            let file =
+                parse_one(commit_file_patch(workdir, commit, path, &scope, DEFAULT).unwrap());
             assert_eq!(file.status(), status, "{path}");
         }
-        let binary = parse_one(commit_file_patch(workdir, commit, "binary.bin", DEFAULT).unwrap());
+        let binary = parse_one(
+            commit_file_patch(workdir, commit, "binary.bin", &PatchScope::File, DEFAULT).unwrap(),
+        );
         assert!(binary.is_binary());
-        let root = parse_one(commit_file_patch(workdir, base, "modified.txt", DEFAULT).unwrap());
+        let root = parse_one(
+            commit_file_patch(workdir, base, "modified.txt", &PatchScope::File, DEFAULT).unwrap(),
+        );
         assert_eq!(root.status(), DiffFileStatus::Added);
+    }
+
+    /// A patch of `lines` changed lines in one hunk, each line replaced.
+    fn rewritten_patch(lines: usize) -> Vec<u8> {
+        let mut patch = format!(
+            "diff --git a/f.txt b/f.txt\nindex 1..2 100644\n--- a/f.txt\n+++ b/f.txt\n@@ -1,{lines} +1,{lines} @@\n"
+        );
+        for ix in 0..lines {
+            patch.push_str(&format!("-old {ix}\n"));
+        }
+        for ix in 0..lines {
+            patch.push_str(&format!("+new {ix}\n"));
+        }
+        patch.into_bytes()
+    }
+
+    const PATCH: &[u8] = b"diff --git a/f.txt b/f.txt\nindex 1..2 100644\n--- a/f.txt\n+++ b/f.txt\n@@ -1,4 +1,4 @@\n one\n-two\n+TWO\n three\n four\n@@ -8,3 +8,4 @@\n eight\n nine\n+nine and a half\n ten\n";
+
+    #[test]
+    fn selected_lines_map_to_their_patch_lines() {
+        let patch = StagingPatch::new(parse_patch(PATCH));
+        let selected = |range: DiffLineRange, reverse| {
+            String::from_utf8(patch.selected_lines_patch(&range, reverse).unwrap()).unwrap()
+        };
+
+        let deletion = selected(DiffLineRange::new("f.txt", DiffSide::Original, 2, 2), false);
+        assert!(deletion.contains(" one\n-two\n three\n"), "{deletion}");
+        assert!(!deletion.contains("@@ -8"), "{deletion}");
+
+        // From the added line of the first hunk to the one of the second;
+        // the deletion before the span stays as context.
+        let additions = selected(
+            DiffLineRange::new("f.txt", DiffSide::Modified, 2, 10),
+            false,
+        );
+        assert!(
+            additions.contains(" one\n two\n+TWO\n three\n"),
+            "{additions}"
+        );
+        assert!(
+            additions.contains(" nine\n+nine and a half\n ten\n"),
+            "{additions}"
+        );
+
+        // A selection dragged upwards across both sides covers every line.
+        let everything = selected(
+            DiffLineRange::new("f.txt", DiffSide::Modified, 10, 2)
+                .with_end_side(DiffSide::Original),
+            true,
+        );
+        assert!(everything.contains("-two\n+TWO\n"), "{everything}");
+        assert!(everything.contains("+nine and a half\n"), "{everything}");
+
+        let outside = DiffLineRange::new("f.txt", DiffSide::Modified, 40, 41);
+        assert!(patch.selected_lines_patch(&outside, false).is_none());
+    }
+
+    fn median(mut samples: Vec<Duration>) -> Duration {
+        samples.sort();
+        samples[samples.len() / 2]
+    }
+
+    /// The time from requesting a file's diff to data ready to install, the
+    /// median of three runs.
+    fn time_load(load: impl Fn() -> FilePatch) -> Duration {
+        median(
+            (0..3)
+                .map(|_| {
+                    let start = Instant::now();
+                    let prepared = prepare(load());
+                    assert!(matches!(prepared, Prepared::Text { .. }));
+                    start.elapsed()
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    #[ignore = "generates a repository with 20,000 changed files; run with --release -- --ignored"]
+    fn diff_load_performance() {
+        let files: usize = std::env::var("RYFT_DIFF_BENCH_FILES")
+            .ok()
+            .and_then(|files| files.parse().ok())
+            .unwrap_or(20_000);
+        let repo = TestRepo::new().unwrap();
+        let workdir = repo.workdir();
+        let file_path = |ix: usize| format!("src/d{}/f{ix}.txt", ix % 100);
+        let write = |path: &str, text: &str| {
+            let path = workdir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let lines = |prefix: &str, count: usize| {
+            (0..count)
+                .map(|ix| format!("{prefix} line {ix}\n"))
+                .collect::<String>()
+        };
+        for ix in 0..files {
+            write(&file_path(ix), &lines(&format!("file {ix}"), 10));
+        }
+        write("renamed_old.txt", &lines("moved", 200));
+        write("large.txt", &lines("old", 50_000));
+        repo.commit_all("Base").unwrap();
+        for ix in 0..files {
+            write(&file_path(ix), &lines(&format!("changed {ix}"), 10));
+        }
+        repo.git(&["mv", "renamed_old.txt", "renamed_new.txt"])
+            .unwrap();
+        write("large.txt", &lines("new", 50_000));
+
+        println!("{files} changed files; click-to-diff latency (patch + both parses):");
+        let modified = file_path(files / 2);
+        let status = load_status(workdir).unwrap();
+        let entry = status
+            .unstaged
+            .iter()
+            .find(|entry| entry.path == modified)
+            .unwrap();
+        let scope = listed_scope(entry.kind, entry.old_path.clone());
+        assert_eq!(scope, PatchScope::File);
+        let unstaged = |scope: &PatchScope| {
+            time_load(|| unstaged_file_patch(workdir, &modified, scope, DEFAULT).unwrap())
+        };
+        println!(
+            "  working tree, modified file: whole tree {:?}, scoped {:?}",
+            unstaged(&PatchScope::Tree),
+            unstaged(&scope)
+        );
+
+        repo.git(&["add", "-A"]).unwrap();
+        let commit = repo.commit_all("Change everything").unwrap();
+        let details = load_commit_details(workdir, commit).unwrap();
+        for (label, path) in [
+            ("modified file", modified.as_str()),
+            ("renamed file", "renamed_new.txt"),
+            ("50,000 changed lines", "large.txt"),
+        ] {
+            let file = details.files.iter().find(|file| file.path == path).unwrap();
+            let scope = listed_scope(file.kind, file.old_path.clone());
+            let load = |scope: &PatchScope| {
+                let options = PatchOptions {
+                    force: true,
+                    ignore_whitespace: false,
+                };
+                time_load(|| commit_file_patch(workdir, commit, path, scope, options).unwrap())
+            };
+            println!(
+                "  commit, {label}: whole tree {:?}, scoped {:?}",
+                load(&PatchScope::Tree),
+                load(&scope)
+            );
+        }
+
+        println!("Preparing a selection of every line of one hunk:");
+        for changed in [5_000, 10_000, 20_000, 40_000] {
+            let patch = StagingPatch::new(parse_patch(&rewritten_patch(changed)));
+            let range = DiffLineRange::new("f.txt", DiffSide::Original, 1, changed)
+                .with_end_side(DiffSide::Modified);
+            let elapsed = median(
+                (0..3)
+                    .map(|_| {
+                        let start = Instant::now();
+                        assert!(patch.selected_lines_patch(&range, false).is_some());
+                        start.elapsed()
+                    })
+                    .collect(),
+            );
+            println!("  {changed} changed lines: {elapsed:?}");
+        }
     }
 
     #[gpui_kit::test]

@@ -2,10 +2,10 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 use ryft_git::{
     ChangeKind, CommandErrorKind, ConflictSide, ExecContext, FilePatch, GitError, HeadState,
-    Identity, Operation, OperationOutcome, ParsedPatch, PatchKind, PatchOptions, Progress,
-    PullStrategy, ResetMode, RunOptions, SequenceKind, SequenceState, StatusEntry, SubmoduleState,
-    SwitchTarget, clone_repository, discover_repository, init_repository, load_snapshot,
-    load_status, parse_patch, partial_patch, staged_file_patch,
+    Identity, Operation, OperationOutcome, ParsedPatch, PatchKind, PatchOptions, PatchScope,
+    Progress, PullStrategy, ResetMode, RunOptions, SequenceKind, SequenceState, StatusEntry,
+    SubmoduleState, SwitchTarget, clone_repository, discover_repository, init_repository,
+    load_snapshot, load_status, parse_patch, partial_patch, staged_file_patch,
     test_support::{TestRepo, file_url},
     unstaged_file_patch,
 };
@@ -1430,8 +1430,15 @@ fn hunks_and_lines_are_staged_unstaged_and_discarded() {
         .replace("line 18\n", "line 18\nline 18.5\nline 18.75\n");
     repo.write("f.txt", &edited).unwrap();
 
-    let unstaged =
-        file_patch(&unstaged_file_patch(repo.workdir(), "f.txt", PatchOptions::default()).unwrap());
+    let unstaged = file_patch(
+        &unstaged_file_patch(
+            repo.workdir(),
+            "f.txt",
+            &PatchScope::File,
+            PatchOptions::default(),
+        )
+        .unwrap(),
+    );
     assert_eq!(unstaged.hunks.len(), 2);
     // Stage only the first hunk.
     let first_hunk = partial_patch(&unstaged, false, |hunk, _| hunk == 0).unwrap();
@@ -1449,8 +1456,15 @@ fn hunks_and_lines_are_staged_unstaged_and_discarded() {
     assert!(!cached.contains("18.5"));
 
     // Stage one of the two added lines of the second hunk.
-    let unstaged =
-        file_patch(&unstaged_file_patch(repo.workdir(), "f.txt", PatchOptions::default()).unwrap());
+    let unstaged = file_patch(
+        &unstaged_file_patch(
+            repo.workdir(),
+            "f.txt",
+            &PatchScope::File,
+            PatchOptions::default(),
+        )
+        .unwrap(),
+    );
     let one_line = partial_patch(&unstaged, false, |_, line| line.new_line == Some(19)).unwrap();
     run(
         &repo,
@@ -1466,8 +1480,15 @@ fn hunks_and_lines_are_staged_unstaged_and_discarded() {
     assert!(!index.contains("18.75"));
 
     // Unstage the first hunk again.
-    let staged =
-        file_patch(&staged_file_patch(repo.workdir(), "f.txt", PatchOptions::default()).unwrap());
+    let staged = file_patch(
+        &staged_file_patch(
+            repo.workdir(),
+            "f.txt",
+            &PatchScope::File,
+            PatchOptions::default(),
+        )
+        .unwrap(),
+    );
     let unstage = partial_patch(&staged, true, |hunk, _| hunk == 0).unwrap();
     run(
         &repo,
@@ -1483,8 +1504,15 @@ fn hunks_and_lines_are_staged_unstaged_and_discarded() {
     assert!(index.contains("line 18.5"));
 
     // Discard the line that only exists in the working tree.
-    let unstaged =
-        file_patch(&unstaged_file_patch(repo.workdir(), "f.txt", PatchOptions::default()).unwrap());
+    let unstaged = file_patch(
+        &unstaged_file_patch(
+            repo.workdir(),
+            "f.txt",
+            &PatchScope::File,
+            PatchOptions::default(),
+        )
+        .unwrap(),
+    );
     let discard = partial_patch(&unstaged, true, |_, line| {
         line.origin == '+' && line.new_line == Some(20)
     })
@@ -1663,8 +1691,15 @@ fn partial_staging_keeps_crlf_line_endings() {
     )
     .unwrap();
 
-    let unstaged =
-        file_patch(&unstaged_file_patch(repo.workdir(), "f.txt", PatchOptions::default()).unwrap());
+    let unstaged = file_patch(
+        &unstaged_file_patch(
+            repo.workdir(),
+            "f.txt",
+            &PatchScope::File,
+            PatchOptions::default(),
+        )
+        .unwrap(),
+    );
     let second_line = partial_patch(&unstaged, false, |_, line| {
         line.old_line == Some(2) || line.new_line == Some(2)
     })
@@ -1694,7 +1729,13 @@ fn partial_staging_and_discarding_keep_non_utf8_bytes() {
 
     // Stage the first line only; the last line has no newline at the end.
     let unstaged = file_patch(
-        &unstaged_file_patch(repo.workdir(), "latin1.txt", PatchOptions::default()).unwrap(),
+        &unstaged_file_patch(
+            repo.workdir(),
+            "latin1.txt",
+            &PatchScope::File,
+            PatchOptions::default(),
+        )
+        .unwrap(),
     );
     let first_line = partial_patch(&unstaged, false, |_, line| {
         line.old_line == Some(1) || line.new_line == Some(1)
@@ -1716,7 +1757,13 @@ fn partial_staging_and_discarding_keep_non_utf8_bytes() {
 
     // Discard the remaining working tree change to the last line.
     let unstaged = file_patch(
-        &unstaged_file_patch(repo.workdir(), "latin1.txt", PatchOptions::default()).unwrap(),
+        &unstaged_file_patch(
+            repo.workdir(),
+            "latin1.txt",
+            &PatchScope::File,
+            PatchOptions::default(),
+        )
+        .unwrap(),
     );
     let last_line = partial_patch(&unstaged, true, |_, _| true).unwrap();
     run(
