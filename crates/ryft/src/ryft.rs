@@ -29,6 +29,7 @@ pub mod sidebar;
 pub mod sign_in;
 pub mod signing;
 pub mod signing_view;
+pub mod telemetry;
 pub mod theme;
 pub mod ui;
 pub mod updater;
@@ -361,6 +362,7 @@ impl<T, E: Display> ResultExt<T> for Result<T, E> {
             Err(error) => {
                 let location = std::panic::Location::caller();
                 tracing::error!("{}:{}: {error}", location.file(), location.line());
+                ryft_telemetry::counters::count_error(location.file(), location.line());
                 None
             }
         }
@@ -377,6 +379,7 @@ pub fn keyed_id(name: &'static str, key: impl Into<SharedString>) -> ElementId {
 /// modes must run before any GPUI initialization.
 pub fn main_entry() -> ExitCode {
     let arguments: Vec<String> = std::env::args().collect();
+    telemetry::PROCESS_START.get_or_init(std::time::Instant::now);
     match arguments.get(1).map(String::as_str) {
         Some("--ryft-sequence-editor") => {
             return match arguments.get(2) {

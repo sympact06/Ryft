@@ -10,6 +10,10 @@ use std::{
 use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::{AppContext as _, Context, Entity, Window};
 use ryft_git::{ExecContext, GitCli, GitError, RunOptions, ToolSource, difftool_arguments};
+use ryft_telemetry::{
+    Event,
+    event::{ErrorArea, ExternalTool, Outcome},
+};
 
 use crate::{
     ResultExt as _,
@@ -112,6 +116,7 @@ pub fn open_terminal<T: 'static>(dir: PathBuf, window: &mut Window, cx: &mut Con
             })
             .detach(),
         Err(message) => {
+            crate::telemetry::error_shown(ErrorArea::ExternalTool, None, cx);
             window.push_notification(Notification::error(message).title("Open in Terminal"), cx)
         }
     }
@@ -203,6 +208,7 @@ fn notify_failure(
     window: &mut Window,
     cx: &mut gpui_kit::App,
 ) {
+    crate::telemetry::error_shown(ErrorArea::ExternalTool, None, cx);
     let notification = match failure {
         ToolFailure::Unusable(message) => Notification::warning(message),
         ToolFailure::Failed(message) => Notification::error(message),
@@ -230,10 +236,14 @@ pub fn open_diff_tool<T: 'static>(
         )
     });
     cx.spawn_in(window, async move |_, cx| {
-        if let Err(failure) = task.await {
-            cx.update(|window, cx| notify_failure(failure, "Diff Tool", window, cx))
-                .log_err();
-        }
+        let result = task.await;
+        cx.update(|window, cx| {
+            record_launch(ExternalTool::Diff, result.is_ok(), cx);
+            if let Err(failure) = result {
+                notify_failure(failure, "Diff Tool", window, cx)
+            }
+        })
+        .log_err();
     })
     .detach();
 }
@@ -268,6 +278,7 @@ pub fn open_merge_tool<T: 'static>(
     cx.spawn_in(window, async move |this, cx| {
         let result = task.await;
         this.update_in(cx, |this, window, cx| {
+            record_launch(ExternalTool::Merge, result.is_ok(), cx);
             match result {
                 Ok(()) => {}
                 Err(failure @ ToolFailure::Unusable(_)) => {
@@ -281,6 +292,15 @@ pub fn open_merge_tool<T: 'static>(
         .log_err();
     })
     .detach();
+}
+
+fn record_launch(tool: ExternalTool, succeeded: bool, cx: &mut gpui_kit::App) {
+    let outcome = if succeeded {
+        Outcome::Succeeded
+    } else {
+        Outcome::Failed
+    };
+    crate::telemetry::record(cx, Event::ExternalToolLaunched { tool, outcome });
 }
 
 #[cfg(test)]

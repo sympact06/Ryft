@@ -21,6 +21,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, size,
 };
 use ryft_config::{DiffInlineHighlight, DiffLayout, HttpsAccount, Profile, SecretKey};
+use ryft_telemetry::event::View;
 
 use crate::{
     ResultExt as _, brand,
@@ -53,6 +54,16 @@ const PAGES: [SettingsPage; 5] = [
 ];
 
 impl SettingsPage {
+    fn telemetry_view(self) -> View {
+        match self {
+            SettingsPage::General => View::SettingsGeneral,
+            SettingsPage::Appearance => View::SettingsAppearance,
+            SettingsPage::Git => View::SettingsGit,
+            SettingsPage::Profiles => View::SettingsProfiles,
+            SettingsPage::Shortcuts => View::SettingsShortcuts,
+        }
+    }
+
     fn key(self) -> &'static str {
         match self {
             SettingsPage::General => "general",
@@ -141,6 +152,7 @@ pub struct SettingsView {
 
 impl SettingsView {
     pub fn new(page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        crate::telemetry::view_opened(page.telemetry_view(), cx);
         window.set_window_title("Ryft Settings");
         let profiles = cx.new(|cx| ProfilesEditor::new(window, cx));
         let branch = AppServices::global(cx).settings.default_branch_name.clone();
@@ -210,6 +222,9 @@ impl SettingsView {
     }
 
     fn set_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+        if self.page != page {
+            crate::telemetry::view_opened(page.telemetry_view(), cx);
+        }
         self.page = page;
         cx.notify();
     }
@@ -290,6 +305,7 @@ impl SettingsView {
         let updates = cx
             .try_global::<Updater>()
             .map(|updater| updates_card(updater.status(), settings.check_for_updates, cx));
+        let privacy = privacy_card(settings.telemetry, cx);
         let account = AppServices::global(cx)
             .state
             .ryft_account
@@ -316,6 +332,7 @@ impl SettingsView {
             .gap_6()
             .children(account)
             .children(updates)
+            .child(privacy)
             .child(ui::card(
                 "settings-repositories",
                 Some("Repositories"),
@@ -755,6 +772,53 @@ fn updates_card(status: &UpdateStatus, check_for_updates: bool, cx: &App) -> Any
     .into_any_element()
 }
 
+fn privacy_card(telemetry: bool, cx: &App) -> AnyElement {
+    let blocked = crate::telemetry::blocker(cx).is_some();
+    ui::card(
+        "settings-privacy",
+        Some("Privacy"),
+        vec![
+            ui::setting_row(
+                "Share anonymous usage data",
+                Some(crate::telemetry::switch_description(cx).into()),
+                Switch::new("settings-telemetry")
+                    .checked(telemetry && !blocked)
+                    .disabled(blocked)
+                    .on_change(|checked: &bool, _, cx| {
+                        let checked = *checked;
+                        AppServices::update_settings(cx, |settings| settings.telemetry = checked)
+                    }),
+                cx,
+            ),
+            ui::setting_row(
+                "Sent data",
+                Some("Everything Ryft sent in the last 7 days.".into()),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("settings-telemetry-info")
+                            .ghost()
+                            .small()
+                            .label("What Ryft collects")
+                            .on_click(|_, _, cx| cx.open_url(ryft_telemetry::INFO_URL)),
+                    )
+                    .child(
+                        Button::new("settings-telemetry-show-sent")
+                            .outline()
+                            .small()
+                            .label("Show Sent Data")
+                            // Opening the folder would recreate what turning
+                            // telemetry off wiped.
+                            .disabled(!telemetry || blocked)
+                            .on_click(|_, _, cx| crate::telemetry::show_sent_data(cx)),
+                    ),
+                cx,
+            ),
+        ],
+    )
+    .into_any_element()
+}
+
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = self.page;
@@ -945,6 +1009,7 @@ impl ProfilesEditor {
                 },
             ));
         }
+        crate::telemetry::view_opened(View::SigningSetup, cx);
         let signing = cx.new(|cx| SigningSetup::new(id.clone(), window, cx));
         self.form = Some(ProfileForm {
             profile_id: id,
@@ -1879,10 +1944,12 @@ pub(crate) mod ui_tests {
         test::{TestAppContextExt as _, TestWindowExt as _},
     };
     use ryft_config::{Appearance, PullMode, SigningFormat};
+    use ryft_telemetry::Event;
 
     use super::{SettingsPage, SettingsView, SettingsWindow, open_settings};
     use crate::{
         keyed_id,
+        telemetry::{self, test_support::start_with_mock_server},
         workspace::{AppServices, tests::init_test_app},
     };
 
@@ -1992,5 +2059,43 @@ pub(crate) mod ui_tests {
             cx.update(|cx| view.read(cx).page()),
             SettingsPage::Shortcuts
         );
+    }
+
+    #[gpui_kit::test]
+    async fn turning_telemetry_off_wipes_it(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        let (server, directory) = cx.update(|cx| {
+            init_test_app(config_dir.path(), cx);
+            let server = start_with_mock_server(cx);
+            telemetry::record(cx, Event::RepositoryInitialized {});
+            // Saves the queue; nothing is sent before the notice.
+            assert!(telemetry::tick(cx).is_none());
+            (server, telemetry::directory(cx))
+        });
+        assert!(directory.join("queue.jsonl").exists());
+        assert!(cx.update(|cx| AppServices::global(cx).state.telemetry_id.is_some()));
+
+        let (handle, _) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| SettingsView::new(SettingsPage::General, window, cx))
+            })
+            .unwrap()
+        });
+        click_scrolled_into_view(cx, handle, "settings-telemetry").await;
+        cx.update(|cx| {
+            let services = AppServices::global(cx);
+            assert!(!services.settings.telemetry);
+            assert_eq!(services.state.telemetry_id, None);
+        });
+        assert!(!directory.exists());
+
+        cx.update(|cx| {
+            telemetry::mark_notice_seen(cx);
+            telemetry::record(cx, Event::RepositoryInitialized {});
+            assert!(telemetry::tick(cx).is_none());
+        });
+        assert!(!directory.exists());
+        assert!(server.requests().is_empty());
     }
 }

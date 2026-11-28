@@ -153,6 +153,7 @@ fn open(shown: usize, cx: &mut App) {
     {
         return;
     }
+    crate::telemetry::view_opened(ryft_telemetry::event::View::WhatsNew, cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::centered(size(px(520.), px(600.)), cx)),
         window_min_size: Some(size(px(400.), px(320.))),

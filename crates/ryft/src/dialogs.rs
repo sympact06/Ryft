@@ -1228,6 +1228,7 @@ pub(crate) fn fallback_clone_parent() -> PathBuf {
 }
 
 pub fn open_clone(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
+    crate::telemetry::view_opened(ryft_telemetry::event::View::CloneDialog, cx);
     let url = cx.new(|cx| {
         InputState::new(window, cx).placeholder("https://github.com/owner/repository.git")
     });
@@ -1255,6 +1256,9 @@ pub fn open_clone(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mu
     let pick_url = url.clone();
     let pick_name = name.clone();
     let pick_edited = name_edited.clone();
+    // The URL picked from the GitHub list, to tell such clones apart.
+    let picked_url: Rc<RefCell<Option<String>>> = Rc::default();
+    let pick_picked = picked_url.clone();
     let repositories = github::repository_section(
         move |repository, window, cx| {
             let clone_url = repository.clone_url.clone();
@@ -1262,6 +1266,7 @@ pub fn open_clone(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mu
             pick_url.update(cx, |input, cx| input.set_value(clone_url, window, cx));
             pick_name.update(cx, |input, cx| input.set_value(folder, window, cx));
             pick_edited.set(false);
+            *pick_picked.borrow_mut() = Some(repository.clone_url.trim().to_string());
         },
         window,
         cx,
@@ -1275,6 +1280,7 @@ pub fn open_clone(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mu
         let ok_name = name.clone();
         let ok_parent = parent.clone();
         let workspace = workspace.clone();
+        let ok_picked = picked_url.clone();
         dialog
             .title("Clone Repository")
             .w(px(520.))
@@ -1332,9 +1338,10 @@ pub fn open_clone(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mu
                     return false;
                 }
                 let parent = ok_parent.read(cx).clone();
+                let from_github_list = ok_picked.borrow().as_deref() == Some(url.as_str());
                 workspace
                     .update(cx, |workspace, cx| {
-                        workspace.start_clone(url, parent, name, window, cx)
+                        workspace.start_clone(url, parent, name, from_github_list, window, cx)
                     })
                     .log_err();
                 true

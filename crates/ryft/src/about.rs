@@ -28,6 +28,7 @@ pub fn open_about(cx: &mut App) {
     {
         return;
     }
+    crate::telemetry::view_opened(ryft_telemetry::event::View::About, cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::centered(size(px(360.), px(420.)), cx)),
         is_resizable: false,

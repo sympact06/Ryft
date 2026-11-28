@@ -15,6 +15,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::{App, AppContext as _, AsyncApp, Global, SharedString, Task};
 use ryft_github::{Endpoints, GitHubError, Release, RepoSlug};
+use ryft_telemetry::{
+    Event,
+    event::{ErrorArea, Outcome as TelemetryOutcome, UpdateResult, UpdateStage, UpdateTrigger},
+};
 use semver::Version;
 
 use crate::{ResultExt as _, workspace::AppServices};
@@ -162,6 +166,11 @@ pub fn status_text(status: &UpdateStatus) -> SharedString {
     }
 }
 
+/// Whether this copy runs from a macOS `.app` bundle.
+pub fn is_mac_bundle() -> bool {
+    install_kind().is_some_and(|kind| matches!(kind, InstallKind::MacBundle(_)))
+}
+
 fn install_kind() -> Option<InstallKind> {
     let executable = std::env::current_exe()
         .log_err()?
@@ -245,8 +254,11 @@ fn remove_dir_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
-fn prepare_error(error: io::Error) -> String {
-    format!("Couldn't prepare the update: {error}")
+fn prepare_error(error: io::Error) -> (UpdateStage, String) {
+    (
+        UpdateStage::Download,
+        format!("Couldn't prepare the update: {error}"),
+    )
 }
 
 /// Calls `on_progress` with the downloaded fraction when the size is known.
@@ -266,7 +278,7 @@ fn prepare_mac_update(
     version: &Version,
     team: &str,
     on_progress: impl FnMut(f32),
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, (UpdateStage, String)> {
     let app = directory.join("Ryft.app");
     if app.exists() && verify_bundle(&app, version, team).is_ok() {
         return Ok(app);
@@ -275,7 +287,7 @@ fn prepare_mac_update(
     fs::create_dir_all(directory).map_err(prepare_error)?;
     let archive = directory.join("Ryft.zip");
     ryft_github::download_to_file(asset_url, &archive, fraction_reporter(on_progress))
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| (UpdateStage::Download, error.to_string()))?;
     let unpacked = Command::new("/usr/bin/ditto")
         .args(["-x", "-k"])
         .arg(&archive)
@@ -283,14 +295,17 @@ fn prepare_mac_update(
         .status()
         .is_ok_and(|status| status.success());
     if !unpacked {
-        return Err("Couldn't unpack the update.".into());
+        return Err((UpdateStage::Download, "Couldn't unpack the update.".into()));
     }
     if !app.is_dir() {
-        return Err("The update archive doesn't contain Ryft.app.".into());
+        return Err((
+            UpdateStage::Verify,
+            "The update archive doesn't contain Ryft.app.".into(),
+        ));
     }
     if let Err(message) = verify_bundle(&app, version, team) {
         fs::remove_dir_all(directory).log_err();
-        return Err(message);
+        return Err((UpdateStage::Verify, message));
     }
     fs::remove_file(&archive).log_err();
     Ok(app)
@@ -501,6 +516,14 @@ fn check(manual: bool, cx: &mut App) {
 
 async fn run_check(request: CheckRequest, cx: &mut AsyncApp) {
     let manual = request.manual;
+    let trigger = if manual {
+        UpdateTrigger::Manual
+    } else {
+        UpdateTrigger::Automatic
+    };
+    let checked = move |result: UpdateResult, cx: &mut App| {
+        crate::telemetry::record(cx, Event::UpdateChecked { trigger, result });
+    };
     let endpoints = request.endpoints;
     let bundle = request
         .install
@@ -519,11 +542,17 @@ async fn run_check(request: CheckRequest, cx: &mut AsyncApp) {
     let release = match release {
         Ok(release) => release,
         Err(GitHubError::Api { status: 404, .. }) => {
-            cx.update(|cx| up_to_date(manual, &request.current_version, cx));
+            cx.update(|cx| {
+                checked(UpdateResult::UpToDate, cx);
+                up_to_date(manual, &request.current_version, cx)
+            });
             return;
         }
         Err(error) => {
-            cx.update(|cx| fail(error.to_string(), manual, cx));
+            cx.update(|cx| {
+                checked(UpdateResult::Failed, cx);
+                fail(error.to_string(), manual, cx)
+            });
             return;
         }
     };
@@ -532,16 +561,23 @@ async fn run_check(request: CheckRequest, cx: &mut AsyncApp) {
             "The latest release has an unexpected tag: {}",
             release.tag_name
         );
-        cx.update(|cx| fail(message, manual, cx));
+        cx.update(|cx| {
+            checked(UpdateResult::Failed, cx);
+            fail(message, manual, cx)
+        });
         return;
     };
     if version <= request.current_version {
-        cx.update(|cx| up_to_date(manual, &request.current_version, cx));
+        cx.update(|cx| {
+            checked(UpdateResult::UpToDate, cx);
+            up_to_date(manual, &request.current_version, cx)
+        });
         return;
     }
     let Some(download) = choose_download(&release, &version, request.install.as_ref(), team) else {
         let release_url = SharedString::from(release.html_url);
         cx.update(|cx| {
+            checked(UpdateResult::Available, cx);
             set_status(
                 UpdateStatus::Available {
                     version: version.clone(),
@@ -559,6 +595,8 @@ async fn run_check(request: CheckRequest, cx: &mut AsyncApp) {
         return;
     };
 
+    cx.update(|cx| checked(UpdateResult::Available, cx));
+    let download_started = std::time::Instant::now();
     let staging_directory = request.staging_directory;
     let directory = staging_directory.join(version.to_string());
     let keep = version.clone();
@@ -602,8 +640,16 @@ async fn run_check(request: CheckRequest, cx: &mut AsyncApp) {
         });
     }
     let result = task.await;
+    let duration_ms = crate::telemetry::duration_ms(download_started.elapsed());
     cx.update(|cx| match result {
         Ok(staged) => {
+            crate::telemetry::record(
+                cx,
+                Event::UpdateDownloaded {
+                    outcome: TelemetryOutcome::Succeeded,
+                    duration_ms,
+                },
+            );
             tracing::info!("update {version} is ready to install");
             set_status(
                 UpdateStatus::Ready {
@@ -620,7 +666,17 @@ async fn run_check(request: CheckRequest, cx: &mut AsyncApp) {
             }
         }
         // Shown even for automatic checks: nobody would notice otherwise.
-        Err(message) => fail(message, true, cx),
+        Err((stage, message)) => {
+            crate::telemetry::record(
+                cx,
+                Event::UpdateDownloaded {
+                    outcome: TelemetryOutcome::Failed,
+                    duration_ms,
+                },
+            );
+            crate::telemetry::record(cx, Event::UpdateFailed { stage });
+            fail(message, true, cx)
+        }
     });
 }
 
@@ -663,6 +719,7 @@ fn fail(message: impl Into<SharedString>, notify_user: bool, cx: &mut App) {
     tracing::warn!("update check failed: {message}");
     set_status(UpdateStatus::Failed(message.clone()), cx);
     if notify_user {
+        crate::telemetry::error_shown(ErrorArea::Updater, None, cx);
         notify(
             Notification::error(message)
                 .title("Update failed")
@@ -704,8 +761,19 @@ pub fn restart_to_update(cx: &mut App) {
             })
             .await;
         cx.update(|cx| match swapped {
-            Ok(()) => cx.quit(),
-            Err(message) => fail(message, true, cx),
+            Ok(()) => {
+                crate::telemetry::record(cx, Event::UpdateRestarted {});
+                cx.quit()
+            }
+            Err(message) => {
+                crate::telemetry::record(
+                    cx,
+                    Event::UpdateFailed {
+                        stage: UpdateStage::Install,
+                    },
+                );
+                fail(message, true, cx)
+            }
         });
     });
     cx.global_mut::<Updater>().check_task = install_task;

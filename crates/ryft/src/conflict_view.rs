@@ -1,5 +1,11 @@
 use std::{collections::HashMap, path::Path, sync::Arc};
 
+use crate::{
+    ResultExt as _,
+    dialogs::{self, Confirmation},
+    keyed_id,
+    repository::{FileSource, OpenFile, Repository},
+};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, ResizableState, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
@@ -19,13 +25,14 @@ use ryft_git::{
     ConflictChoice, ConflictMarkerError, ConflictRegion, ConflictSide, Operation, SequenceState,
     conflict_replacement, parse_conflict_markers,
 };
-
-use crate::{
-    ResultExt as _,
-    dialogs::{self, Confirmation},
-    keyed_id,
-    repository::{FileSource, OpenFile, Repository},
+use ryft_telemetry::{
+    Event,
+    event::{ConflictChoice as TelemetryChoice, View},
 };
+
+fn record_choice(choice: TelemetryChoice, cx: &mut App) {
+    crate::telemetry::record(cx, Event::ConflictChoice { choice });
+}
 
 const MAX_MERGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MERGE_LINES: usize = 50_000;
@@ -147,6 +154,9 @@ impl ConflictView {
             .map(|open| open.path.clone());
         match open {
             Some(path) if self.path.as_deref() != Some(path.as_str()) => {
+                if self.path.is_none() {
+                    crate::telemetry::view_opened(View::ConflictEditor, cx);
+                }
                 self.keep_draft(cx);
                 self.path = Some(path.clone());
                 self.loaded_status = Arc::as_ptr(&status) as usize;
@@ -205,6 +215,7 @@ impl ConflictView {
             return;
         };
         let repository = self.repository.clone();
+        record_choice(TelemetryChoice::ExternalTool, cx);
         crate::external_tools::open_merge_tool(
             &repository,
             path.clone(),
@@ -306,6 +317,14 @@ impl ConflictView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        record_choice(
+            match choice {
+                ConflictChoice::Ours => TelemetryChoice::Ours,
+                ConflictChoice::Theirs => TelemetryChoice::Theirs,
+                ConflictChoice::Both => TelemetryChoice::Both,
+            },
+            cx,
+        );
         let text = self.editor.read(cx).value();
         let Ok(regions) = parse_conflict_markers(&text) else {
             return;
@@ -379,6 +398,13 @@ impl ConflictView {
         let Some(path) = self.path.clone() else {
             return;
         };
+        record_choice(
+            match side {
+                ConflictSide::Ours => TelemetryChoice::Ours,
+                ConflictSide::Theirs => TelemetryChoice::Theirs,
+            },
+            cx,
+        );
         let operation = Operation::TakeSide {
             path: path.clone(),
             side,
@@ -755,7 +781,10 @@ impl ConflictView {
                     Button::new("conflict-open-file")
                         .outline()
                         .label("Open in Editor")
-                        .on_click(move |_, _, cx| cx.open_with_system(&full_path)),
+                        .on_click(move |_, _, cx| {
+                            record_choice(TelemetryChoice::Editor, cx);
+                            cx.open_with_system(&full_path)
+                        }),
                 )
             })
             .into_any_element()

@@ -35,6 +35,8 @@ use ryft_git::{
 };
 use ryft_github::{CommitVerification, Email, GitHubError};
 
+use ryft_telemetry::event::ErrorArea;
+
 use crate::{
     ResultExt as _,
     dialogs::dialog_buttons,
@@ -952,6 +954,7 @@ impl SigningSetup {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
                 if let Err(error) = result {
+                    crate::telemetry::error_shown(ErrorArea::Signing, None, cx);
                     window.push_notification(
                         Notification::error(error.to_string())
                             .title("Couldn't change the Git configuration")
@@ -1405,6 +1408,7 @@ fn start_signing_with(profile_id: &str, format: SigningFormat, key: String, cx: 
 }
 
 fn report_generate_failure(window: gpui_kit::AnyWindowHandle, error: GitError, cx: &mut App) {
+    crate::telemetry::error_shown(ErrorArea::Signing, Some(error.telemetry_kind()), cx);
     window
         .update(cx, |_, window, cx| {
             window.push_notification(

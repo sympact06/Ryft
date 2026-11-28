@@ -1,7 +1,10 @@
 //! The setup assistant: a card of eight steps in the main window, shown once
 //! on first launch and again from "Set Up Ryft…".
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Easing, Sequence, Transition, transition};
@@ -16,15 +19,20 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, PathPromptOptions,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
+    Global, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _,
+    PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use ryft_config::{Appearance, Profile};
+use ryft_telemetry::{
+    Event,
+    event::{OnboardingAction, OnboardingStep},
+};
 
 use crate::{
     ResultExt as _, brand, dialogs, github, graph_view, keyed_id, profile,
     signing_view::SigningSetup,
+    telemetry,
     theme::{LANE_COLORS, lane_color},
     ui,
     workspace::{AppServices, choose_git_executable, workdir_label},
@@ -127,7 +135,26 @@ impl Step {
             Step::Start => "Open a repository to get started.",
         }
     }
+
+    fn telemetry_step(self) -> OnboardingStep {
+        match self {
+            Step::Welcome => OnboardingStep::Welcome,
+            Step::Git => OnboardingStep::Git,
+            Step::Identity => OnboardingStep::Identity,
+            Step::GitHub => OnboardingStep::Github,
+            Step::Keys => OnboardingStep::Keys,
+            Step::Appearance => OnboardingStep::Appearance,
+            Step::Workflow => OnboardingStep::Workflow,
+            Step::Start => OnboardingStep::Start,
+        }
+    }
 }
+
+/// When the assistant was first shown this run; `onboarding_finished`
+/// measures from here, so running it again from Settings keeps counting.
+struct FirstShown(Instant);
+
+impl Global for FirstShown {}
 
 /// What the workspace does once the assistant closes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -227,6 +254,10 @@ impl Onboarding {
                 }
             },
         ));
+        if !cx.has_global::<FirstShown>() {
+            cx.set_global(FirstShown(Instant::now()));
+        }
+        record_step(STEPS[0], OnboardingAction::Shown, cx);
         Self {
             focus_handle: cx.focus_handle(),
             step: 0,
@@ -305,20 +336,24 @@ impl Onboarding {
         if self.closing {
             return;
         }
+        let from = self.current();
         if delta > 0 {
             if self.step + 1 >= STEPS.len() || !self.can_continue(cx) {
                 return;
             }
             self.commit_step(cx);
+            record_step(from, OnboardingAction::Next, cx);
             self.step += 1;
             self.direction = 1.0;
         } else {
             if self.step == 0 {
                 return;
             }
+            record_step(from, OnboardingAction::Back, cx);
             self.step -= 1;
             self.direction = -1.0;
         }
+        record_step(self.current(), OnboardingAction::Shown, cx);
         self.generation += 1;
         if self.current() == Step::Identity {
             // The signing setup can change the email ("Use …") after this
@@ -349,6 +384,15 @@ impl Onboarding {
         }
     }
 
+    /// "Skip setup": finishes from whichever step is showing.
+    fn skip(&mut self, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        record_step(self.current(), OnboardingAction::Skip, cx);
+        self.finish(FinishAction::None, cx);
+    }
+
     fn finish(&mut self, action: FinishAction, cx: &mut Context<Self>) {
         if self.closing {
             return;
@@ -357,6 +401,15 @@ impl Onboarding {
             self.commit_step(cx);
         }
         AppServices::update_state(cx, |state| state.onboarding_completed = true);
+        if self.current() == Step::Start {
+            // The Start step shows the Privacy switch; skipping past it
+            // leaves the one-time notice to the workspace.
+            telemetry::mark_notice_seen(cx);
+        }
+        let duration_s = cx
+            .try_global::<FirstShown>()
+            .map_or(0, |first_shown| first_shown.0.elapsed().as_secs());
+        telemetry::record(cx, Event::OnboardingFinished { duration_s });
         self.closing = true;
         if cx.reduce_motion() {
             cx.emit(OnboardingEvent::Finished(action));
@@ -1012,6 +1065,43 @@ impl Onboarding {
         vec![fetching.into_any_element(), defaults.into_any_element()]
     }
 
+    /// One row, so it fits on the Start step without scrolling: finishing
+    /// from there is what lets Ryft send usage data.
+    fn render_privacy(&self, cx: &App) -> AnyElement {
+        let blocked = telemetry::blocker(cx).is_some();
+        let enabled = AppServices::global(cx).settings.telemetry;
+        ui::card(
+            "onboarding-privacy",
+            None,
+            vec![ui::setting_row(
+                "Share anonymous usage data",
+                Some(telemetry::switch_description(cx).into()),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("onboarding-telemetry-info")
+                            .ghost()
+                            .small()
+                            .label("What Ryft collects")
+                            .on_click(|_, _, cx| cx.open_url(ryft_telemetry::INFO_URL)),
+                    )
+                    .child(
+                        Switch::new("onboarding-telemetry")
+                            .checked(enabled && !blocked)
+                            .disabled(blocked)
+                            .on_change(|checked: &bool, _, cx| {
+                                let checked = *checked;
+                                AppServices::update_settings(cx, |settings| {
+                                    settings.telemetry = checked
+                                })
+                            }),
+                    ),
+                cx,
+            )],
+        )
+        .into_any_element()
+    }
+
     fn render_start(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let services = AppServices::global(cx);
         let theme = cx.theme();
@@ -1106,6 +1196,7 @@ impl Onboarding {
                 ))
                 .into_any_element(),
         );
+        blocks.push(self.render_privacy(cx));
         let recents: Vec<PathBuf> = services
             .state
             .recent_for(&self.profile_id)
@@ -1231,6 +1322,16 @@ impl Onboarding {
     }
 }
 
+fn record_step(step: Step, action: OnboardingAction, cx: &mut App) {
+    telemetry::record(
+        cx,
+        Event::OnboardingStep {
+            step: step.telemetry_step(),
+            action,
+        },
+    );
+}
+
 /// Wraps one content block in its own delayed fade-and-rise entrance.
 fn stagger(
     generation: usize,
@@ -1333,9 +1434,7 @@ impl Render for Onboarding {
                                         .ghost()
                                         .xsmall()
                                         .label("Skip setup")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.finish(FinishAction::None, cx)
-                                        })),
+                                        .on_click(cx.listener(|this, _, _, cx| this.skip(cx))),
                                 )
                             }),
                     )
@@ -1376,6 +1475,7 @@ mod tests {
 
     use crate::{
         keyed_id,
+        telemetry::{self, test_support::start_with_mock_server},
         workspace::{
             AppServices,
             tests::{init_test_app, open_workspace},
@@ -1546,6 +1646,52 @@ mod tests {
         let (handle, head) = start(config_dir.path(), &repo, cx).await;
         click(cx, handle, "onboarding-skip");
         wait_for_commit_row(cx, handle, &head).await;
-        assert!(cx.update(|cx| AppServices::global(cx).state.onboarding_completed));
+        cx.update(|cx| {
+            let state = &AppServices::global(cx).state;
+            assert!(state.onboarding_completed);
+            // Skipping never showed the Privacy switch.
+            assert!(!state.telemetry_notice_seen);
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn turning_telemetry_off_in_onboarding_sends_nothing(cx: &mut TestAppContext) {
+        let config_dir = tempfile::tempdir().unwrap();
+        let repo = TestRepo::new().unwrap();
+        cx.executor().allow_parking();
+        let server = cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            init_test_app(config_dir.path(), cx);
+            AppServices::update_state(cx, |state| state.onboarding_completed = false);
+            start_with_mock_server(cx)
+        });
+        repo.write("a.txt", "one\n").unwrap();
+        let head = repo.commit_all("Initial").unwrap().to_string();
+        let (handle, _) = open_workspace(&repo, cx);
+        wait_for_page(cx, handle, "welcome").await;
+        for page in [
+            "git",
+            "identity",
+            "github",
+            "keys",
+            "appearance",
+            "workflow",
+            "start",
+        ] {
+            advance(cx, handle, page).await;
+        }
+        assert!(!cx.update(|cx| AppServices::global(cx).state.telemetry_notice_seen));
+
+        // A plain click: the switch has to be visible without scrolling.
+        click(cx, handle, "onboarding-telemetry");
+        cx.update(|cx| {
+            let services = AppServices::global(cx);
+            assert!(!services.settings.telemetry);
+            assert_eq!(services.state.telemetry_id, None);
+        });
+        click(cx, handle, "onboarding-finish");
+        wait_for_commit_row(cx, handle, &head).await;
+        assert!(cx.update(telemetry::tick).is_none());
+        assert!(server.requests().is_empty());
     }
 }

@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, atomic::AtomicBool},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui_kit::{AppContext as _, Context, EventEmitter, SharedString, Subscription, Task};
@@ -14,6 +14,12 @@ use ryft_git::{
     load_commit_summaries, load_compare, load_snapshot, load_status, load_topology,
 };
 use ryft_graph::{GraphBuilder, GraphRow};
+use ryft_telemetry::{
+    Event,
+    event::{
+        Bucket, Hosting, Outcome as TelemetryOutcome, RepositoryOpened, RepositorySource, View,
+    },
+};
 
 use crate::{
     ResultExt as _,
@@ -21,6 +27,7 @@ use crate::{
     github::{self, GitHubTokens},
     profile,
     signing::{self, SignatureState},
+    telemetry,
     workspace::{AppServices, failure_message, save_pending_passphrases, save_pending_tokens},
 };
 
@@ -332,6 +339,8 @@ pub struct Repository {
     /// A repository restored in a hidden tab stays unread until it is shown
     /// or loaded in the background.
     load_started: bool,
+    /// How the repository was opened, until its first load is reported.
+    open_report: Option<OpenReport>,
     /// Starts when the tab is first shown, so restoring many tabs doesn't
     /// fetch them all at once.
     auto_fetch_task: Option<Task<()>>,
@@ -348,6 +357,42 @@ pub struct Repository {
     _subscriptions: Vec<Subscription>,
 }
 
+/// Times the first load of a repository opened in a tab, for telemetry.
+struct OpenReport {
+    source: RepositorySource,
+    started: Option<Instant>,
+    snapshot_ms: Option<u64>,
+}
+
+/// How an operation ended, for telemetry, and its error when it failed.
+/// Mirrors the decisions `finish_operation` offers.
+fn telemetry_outcome<'a>(
+    operation: &Operation,
+    result: &'a Result<OperationResult, GitError>,
+) -> (TelemetryOutcome, Option<&'a GitError>) {
+    let error = match result {
+        Ok(OperationResult {
+            outcome: OperationOutcome::StashPopConflicted,
+            ..
+        }) => return (TelemetryOutcome::Conflict, None),
+        Ok(_) => return (TelemetryOutcome::Succeeded, None),
+        Err(error) => error,
+    };
+    let outcome = match (error.command_kind(), operation) {
+        (Some(CommandErrorKind::Cancelled), _) => TelemetryOutcome::Cancelled,
+        (Some(CommandErrorKind::Conflict), _) => TelemetryOutcome::Conflict,
+        (Some(CommandErrorKind::WouldOverwrite), Operation::Switch(_))
+        | (Some(CommandErrorKind::NotFullyMerged), Operation::DeleteBranch { .. }) => {
+            TelemetryOutcome::NeedsDecision
+        }
+        (_, Operation::RemoveWorktree { force: false, .. }) if matches!(error, GitError::Command(command) if command.stderr.contains("--force")) => {
+            TelemetryOutcome::NeedsDecision
+        }
+        _ => TelemetryOutcome::Failed,
+    };
+    (outcome, Some(error))
+}
+
 type AfterOperation = Box<dyn FnOnce(&mut Repository, bool, &mut Context<Repository>)>;
 
 pub struct RunningOperation {
@@ -356,6 +401,7 @@ pub struct RunningOperation {
     pub cancel: Arc<AtomicBool>,
     pub is_network: bool,
     pub interactive: bool,
+    pub started: Instant,
 }
 
 #[derive(Clone, Debug)]
@@ -515,6 +561,7 @@ impl Repository {
             watcher: None,
             shown: false,
             load_started: false,
+            open_report: None,
             auto_fetch_task: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -701,6 +748,9 @@ impl Repository {
                 LazyLock::force(&cleanup);
             })
             .detach();
+            if let Some(report) = &mut self.open_report {
+                report.started = Some(Instant::now());
+            }
         }
         self.generation += 1;
         let generation = self.generation;
@@ -750,6 +800,12 @@ impl Repository {
                     self.pending_sequence = None;
                 }
                 self.snapshot = Some(snapshot);
+                if first_load
+                    && let Some(report) = &mut self.open_report
+                    && let Some(started) = report.started
+                {
+                    report.snapshot_ms = Some(telemetry::duration_ms(started.elapsed()));
+                }
                 self.load_error = None;
             }
             Some(Err(error)) => {
@@ -840,6 +896,7 @@ impl Repository {
                         history.error = None;
                         this.fix_selection_after_layout(cx);
                         this.sync_wip_row(cx);
+                        this.report_open(cx);
                     }
                     Err(error) => history.error = Some(error.to_string().into()),
                 }
@@ -908,13 +965,13 @@ impl Repository {
                 head_oid.map(Selection::Commit)
             };
             if let Some(selection) = initial {
-                self.select(selection, cx);
+                self.apply_selection(selection, cx);
             }
         } else if self.selection == Some(Selection::Wip)
             && !history.has_wip
             && let Some(oid) = head_oid
         {
-            self.select(Selection::Commit(oid), cx);
+            self.apply_selection(Selection::Commit(oid), cx);
         }
     }
 
@@ -1022,7 +1079,27 @@ impl Repository {
         }));
     }
 
+    /// Selects what the user picked; counted for telemetry.
     pub fn select(&mut self, selection: Selection, cx: &mut Context<Self>) {
+        if matches!(selection, Selection::Commit(_)) && self.selection != Some(selection) {
+            ryft_telemetry::counters::count_commit_selected();
+        }
+        let view = match selection {
+            Selection::Compare { .. } => Some(View::CompareCommits),
+            Selection::PullRequest(_) => Some(View::PullRequest),
+            Selection::Issue(_) => Some(View::Issue),
+            Selection::WorkflowRun(_) => Some(View::ActionsLogs),
+            Selection::Wip | Selection::Commit(_) | Selection::Stash { .. } => None,
+        };
+        if let Some(view) = view
+            && self.selection != Some(selection)
+        {
+            telemetry::view_opened(view, cx);
+        }
+        self.apply_selection(selection, cx);
+    }
+
+    fn apply_selection(&mut self, selection: Selection, cx: &mut Context<Self>) {
         if self.selection == Some(selection) {
             return;
         }
@@ -1149,6 +1226,16 @@ impl Repository {
 
     /// Shows a file's history or blame in the center pane.
     pub fn inspect_file(&mut self, inspection: Option<FileInspection>, cx: &mut Context<Self>) {
+        if let Some(inspection) = &inspection
+            && self.inspection.as_ref().map(|shown| shown.blame) != Some(inspection.blame)
+        {
+            let view = if inspection.blame {
+                View::Blame
+            } else {
+                View::FileHistory
+            };
+            telemetry::view_opened(view, cx);
+        }
         if inspection.is_some() {
             self.open_file = None;
         }
@@ -1236,6 +1323,14 @@ impl Repository {
                 .git_error
                 .clone()
                 .unwrap_or_else(|| "Git isn't available yet.".to_string());
+            telemetry::operation_finished(
+                &operation,
+                interactive,
+                TelemetryOutcome::Failed,
+                Some(&GitError::GitNotFound),
+                Duration::ZERO,
+                cx,
+            );
             cx.emit(RepositoryEvent::OperationFailed {
                 label,
                 error: OperationError {
@@ -1292,6 +1387,7 @@ impl Repository {
             cancel: cancel.clone(),
             is_network,
             interactive,
+            started: Instant::now(),
         });
         let location = self.location.clone();
         let (progress_sender, progress_receiver) = smol::channel::unbounded::<Progress>();
@@ -1430,7 +1526,7 @@ impl Repository {
         run: OperationRun,
         cx: &mut Context<Self>,
     ) {
-        self.operation = None;
+        let started = self.operation.take().map(|running| running.started);
         // A hidden tab stays watched only while an operation runs in it.
         if !self.shown {
             self.watcher = None;
@@ -1448,6 +1544,15 @@ impl Repository {
                 outcome: OperationOutcome::Done,
                 ..
             })
+        );
+        let (outcome, error) = telemetry_outcome(&operation, &result);
+        telemetry::operation_finished(
+            &operation,
+            interactive,
+            outcome,
+            error,
+            started.map_or(Duration::ZERO, |started| started.elapsed()),
+            cx,
         );
         if succeeded && matches!(operation, Operation::Abort(_)) {
             self.pending_sequence = None;
@@ -1555,6 +1660,71 @@ impl Repository {
         if let Some(then) = self.after_operation.take() {
             then(self, succeeded, cx);
         }
+    }
+
+    /// Reports `repository_opened` once its first load finishes; a
+    /// repository that was already open in a tab isn't reported again.
+    pub fn set_open_source(&mut self, source: RepositorySource) {
+        if !self.load_started {
+            self.open_report = Some(OpenReport {
+                source,
+                started: None,
+                snapshot_ms: None,
+            });
+        }
+    }
+
+    fn report_open(&mut self, cx: &mut Context<Self>) {
+        let (Some(snapshot), Some(topology)) =
+            (self.snapshot.clone(), self.history.topology.clone())
+        else {
+            return;
+        };
+        let Some(OpenReport {
+            source,
+            started: Some(started),
+            snapshot_ms: Some(snapshot_ms),
+        }) = self.open_report.take()
+        else {
+            return;
+        };
+        let history_ms = telemetry::duration_ms(started.elapsed()).saturating_sub(snapshot_ms);
+        let status = &self.status;
+        let changed_files = status.staged.len() + status.unstaged.len() + status.conflicted.len();
+        let hosting = snapshot
+            .remotes
+            .iter()
+            .find(|remote| remote.name == "origin")
+            .or_else(|| snapshot.remotes.first())
+            .map_or(Hosting::None, |remote| {
+                Hosting::from_remote_url(&remote.url)
+            });
+        let mut event = RepositoryOpened {
+            source,
+            commits: Bucket::from_len(topology.oids.len()),
+            local_branches: Bucket::from_len(snapshot.local_branches.len()),
+            remote_branches: Bucket::from_len(snapshot.remote_branches.len()),
+            tags: Bucket::from_len(snapshot.tags.len()),
+            stashes: Bucket::from_len(snapshot.stashes.len()),
+            changed_files: Bucket::from_len(changed_files),
+            remotes: u32::try_from(snapshot.remotes.len()).unwrap_or(u32::MAX),
+            hosting,
+            lfs: false,
+            submodules: u32::try_from(snapshot.submodules.len()).unwrap_or(u32::MAX),
+            linked_worktree: snapshot
+                .worktrees
+                .iter()
+                .any(|worktree| worktree.is_current && !worktree.is_main),
+            snapshot_ms,
+            history_ms,
+        };
+        let workdir = self.location.workdir.clone();
+        let uses_lfs = cx.background_spawn(async move { ryft_git::uses_lfs(&workdir) });
+        cx.spawn(async move |_, cx| {
+            event.lfs = uses_lfs.await;
+            cx.update(|cx| telemetry::record(cx, Event::RepositoryOpened(Box::new(event))));
+        })
+        .detach();
     }
 
     /// Updates the undo and redo stacks after `operation` succeeded and

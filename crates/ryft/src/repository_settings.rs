@@ -292,6 +292,7 @@ impl Render for RepositorySettingsView {
 }
 
 pub fn open_repository_settings(repository: Entity<Repository>, window: &mut Window, cx: &mut App) {
+    crate::telemetry::view_opened(ryft_telemetry::event::View::RepositorySettings, cx);
     let title: SharedString = format!("{} Settings", repository.read(cx).name()).into();
     let view = cx.new(|cx| RepositorySettingsView::new(repository, window, cx));
     window.open_dialog(cx, move |dialog, _, _| {

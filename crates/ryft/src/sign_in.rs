@@ -88,6 +88,7 @@ impl SignIn {
     }
 
     fn fail(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        crate::telemetry::error_shown(ryft_telemetry::event::ErrorArea::Account, None, cx);
         self.phase = Phase::Failed {
             message: message.into(),
             not_invited: false,

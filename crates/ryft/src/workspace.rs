@@ -49,6 +49,10 @@ use ryft_git::{
     CommandErrorKind, GitCli, GitError, HeadState, Oid, Operation, Progress, PullStrategy,
     RepoLocation, ResetMode, RunOptions, SequenceState, SigningTools, SwitchTarget,
 };
+use ryft_telemetry::event::{
+    ActionName, ActionSource, ErrorArea, Hosting, Outcome as TelemetryOutcome, RepositorySource,
+    View,
+};
 
 use crate::{
     CloneRepository, InitRepository, OpenRepository, OpenSettings, Quit, ResultExt as _,
@@ -128,11 +132,18 @@ impl AppServices {
             .unwrap_or(&FALLBACK_PROFILE)
     }
 
+    /// Records the changed settings for telemetry, which also turns
+    /// telemetry on or off with its setting.
     pub fn update_settings(cx: &mut App, update: impl FnOnce(&mut Settings)) {
         let services = cx.global_mut::<AppServices>();
+        let previous = services.settings.clone();
         update(&mut services.settings);
         let staged = services.config.stage_settings(&services.settings);
+        let current = services.settings.clone();
         Self::flush(staged, cx);
+        if previous != current {
+            crate::telemetry::settings_changed(&previous, &current, cx);
+        }
     }
 
     pub fn update_profiles(cx: &mut App, update: impl FnOnce(&mut ProfilesFile, &mut AppState)) {
@@ -311,9 +322,12 @@ pub fn run_app(path: Option<PathBuf>) {
             start_askpass(cx);
             detect_git(cx);
             crate::updater::init(cx);
+            crate::telemetry::init(cx);
             crate::account::init(cx);
             crate::github::preload_repositories(cx);
             open_main_window(path, startup_warnings, cx).log_err();
+            crate::telemetry::app_started(cx);
+            crate::telemetry::show_notice(cx);
             crate::whats_new::show_after_update(cx);
             cx.activate(true);
         });
@@ -382,16 +396,19 @@ fn detect_git(cx: &mut App) {
             match result {
                 Ok((git, lfs, signing_tools)) => {
                     tracing::info!("using git at {}", git.program().display());
+                    let version = git.version().to_string();
                     services.git = Some(git);
                     services.git_error = None;
                     services.git_lfs = lfs;
                     services.signing_tools = signing_tools;
+                    crate::telemetry::git_detected(Some(&version), cx);
                 }
                 Err(error) => {
                     tracing::error!("{error}");
                     services.git = None;
                     services.git_error = Some(error);
                     services.git_lfs = None;
+                    crate::telemetry::git_detected(None, cx);
                 }
             }
             cx.refresh_windows();
@@ -515,11 +532,13 @@ fn init_actions(cx: &mut App) {
     });
     cx.on_action(|_: &crate::ManageProfiles, cx| {
         if !crate::account::is_locked(cx) {
+            crate::telemetry::view_opened(View::ProfileManager, cx);
             open_settings(SettingsPage::Profiles, cx)
         }
     });
     cx.on_action(|_: &crate::ShowShortcuts, cx| {
         if !crate::account::is_locked(cx) {
+            crate::telemetry::view_opened(View::Shortcuts, cx);
             open_settings(SettingsPage::Shortcuts, cx)
         }
     });
@@ -763,33 +782,40 @@ fn saved_tabs(state: &AppState, profile_id: &str) -> (Vec<PathBuf>, Option<usize
     (paths, active)
 }
 
+/// Repositories to open with how each was reached, and which one to show.
+type StartupTabs = (Vec<(PathBuf, RepositorySource)>, Option<usize>);
+
 /// The tabs to open at launch: the ones the active profile had open last
 /// time, plus the repository given on the command line, which is shown.
 /// Without either, the profile's most recent repository.
-fn startup_tabs(path: Option<PathBuf>, cx: &App) -> (Vec<PathBuf>, Option<usize>) {
+fn startup_tabs(path: Option<PathBuf>, cx: &App) -> StartupTabs {
     let services = AppServices::global(cx);
     let state = &services.state;
-    let (mut paths, mut active) = saved_tabs(state, &services.active_profile().id);
+    let (paths, mut active) = saved_tabs(state, &services.active_profile().id);
+    let mut tabs: Vec<(PathBuf, RepositorySource)> = paths
+        .into_iter()
+        .map(|path| (path, RepositorySource::Restored))
+        .collect();
     if let Some(path) = path {
-        active = Some(match paths.iter().position(|open| *open == path) {
+        active = Some(match tabs.iter().position(|(open, _)| *open == path) {
             Some(ix) => ix,
             None => {
-                paths.push(path);
-                paths.len() - 1
+                tabs.push((path, RepositorySource::CommandLine));
+                tabs.len() - 1
             }
         });
     }
-    if paths.is_empty()
+    if tabs.is_empty()
         && let Some(recent) = state
             .recent_for(&services.active_profile().id)
             .first()
             .map(|recent| recent.path.clone())
             .filter(|path| path.exists())
     {
-        paths.push(recent);
+        tabs.push((recent, RepositorySource::Recent));
         active = Some(0);
     }
-    (paths, active)
+    (tabs, active)
 }
 
 struct OpenProject {
@@ -829,7 +855,7 @@ pub struct Workspace {
     sign_in_subscription: Option<Subscription>,
     /// The repositories to open, and which of them to show, once the sign-in
     /// screen or first-run assistant closes.
-    pending_startup: Option<(Vec<PathBuf>, Option<usize>)>,
+    pending_startup: Option<StartupTabs>,
     placement_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -891,6 +917,7 @@ impl Workspace {
             }),
             cx.observe_window_bounds(window, |this, window, cx| this.save_placement(window, cx)),
             cx.observe_window_activation(window, |this, window, cx| {
+                crate::telemetry::window_activated(window.is_window_active(), cx);
                 if window.is_window_active()
                     && let Some(repository) = this.repository()
                 {
@@ -903,6 +930,7 @@ impl Workspace {
         let settings = AppServices::global(cx).settings.clone();
         theme::apply(&settings, Some(window), cx);
         for warning in warnings {
+            crate::telemetry::error_shown(ErrorArea::Config, None, cx);
             window.push_notification(
                 Notification::warning(warning)
                     .title("Configuration problem")
@@ -1005,8 +1033,13 @@ impl Workspace {
                     FinishAction::Open => this.prompt_open(window, cx),
                     FinishAction::Clone => dialogs::open_clone(cx.entity().downgrade(), window, cx),
                     FinishAction::Init => this.prompt_init(window, cx),
-                    FinishAction::OpenRecent(path) => this.open_path(path, window, cx),
+                    FinishAction::OpenRecent(path) => {
+                        this.open_path(path, RepositorySource::Recent, window, cx)
+                    }
                 }
+                // After "Skip setup" nobody has seen the Privacy switch yet.
+                // Deferred because the notice updates this same window.
+                cx.defer(crate::telemetry::show_notice);
                 cx.notify();
             },
         ));
@@ -1078,15 +1111,22 @@ impl Workspace {
     }
 
     /// Opens `path` in a new tab, or shows the tab it is already open in.
-    pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_paths(vec![path], Some(0), window, cx)
+    pub fn open_path(
+        &mut self,
+        path: PathBuf,
+        source: RepositorySource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_paths(vec![(path, source)], Some(0), window, cx)
     }
 
     /// Opens a tab for each of `paths` in order and shows the one for
-    /// `paths[active]`, or else the first that opened.
+    /// `paths[active]`, or else the first that opened. The source of each
+    /// is how it was opened, for telemetry.
     pub fn open_paths(
         &mut self,
-        paths: Vec<PathBuf>,
+        paths: Vec<(PathBuf, RepositorySource)>,
         active: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1094,8 +1134,8 @@ impl Workspace {
         let generation = self.tabs_generation;
         let discovery = cx.background_spawn(async move {
             paths
-                .iter()
-                .map(|path| ryft_git::discover_repository(path))
+                .into_iter()
+                .map(|(path, source)| (ryft_git::discover_repository(&path), source))
                 .collect::<Vec<_>>()
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -1106,20 +1146,27 @@ impl Workspace {
                 }
                 let mut shown = None;
                 let mut first = None;
-                for (position, result) in results.into_iter().enumerate() {
+                for (position, (result, source)) in results.into_iter().enumerate() {
                     match result {
                         Ok(location) => {
-                            let ix = this.install_repository(location, false, window, cx);
+                            let ix = this.install_repository(location, false, source, window, cx);
                             first.get_or_insert(ix);
                             if Some(position) == active {
                                 shown = Some(ix);
                             }
                         }
-                        Err(error) => window.push_notification(
-                            Notification::error(error.to_string())
-                                .title("Couldn't open repository"),
-                            cx,
-                        ),
+                        Err(error) => {
+                            crate::telemetry::error_shown(
+                                ErrorArea::OpenRepository,
+                                Some(error.telemetry_kind()),
+                                cx,
+                            );
+                            window.push_notification(
+                                Notification::error(error.to_string())
+                                    .title("Couldn't open repository"),
+                                cx,
+                            )
+                        }
                     }
                 }
                 if let Some(ix) = shown.or(first) {
@@ -1137,6 +1184,7 @@ impl Workspace {
         &mut self,
         location: RepoLocation,
         activate: bool,
+        source: RepositorySource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
@@ -1151,7 +1199,11 @@ impl Workspace {
             return ix;
         }
         let workdir = location.workdir.clone();
-        let repository = cx.new(|cx| Repository::new(location, cx));
+        let repository = cx.new(|cx| {
+            let mut repository = Repository::new(location, cx);
+            repository.set_open_source(source);
+            repository
+        });
         let github = cx.new(|cx| GitHubRepository::new(repository.clone(), cx));
         let log_view = cx.new(|cx| LogView::new(github.clone(), cx));
         let file_view = cx.new(|cx| FileView::new(repository.clone(), cx));
@@ -1217,12 +1269,15 @@ impl Workspace {
                             Notification::success(format!("{prefix}{message}")),
                             cx,
                         ),
-                        GitHubEvent::Failed { title, message } => window.push_notification(
-                            Notification::error(message.clone())
-                                .title(format!("{prefix}{title}"))
-                                .autohide(false),
-                            cx,
-                        ),
+                        GitHubEvent::Failed { title, message } => {
+                            crate::telemetry::error_shown(ErrorArea::Github, None, cx);
+                            window.push_notification(
+                                Notification::error(message.clone())
+                                    .title(format!("{prefix}{title}"))
+                                    .autohide(false),
+                                cx,
+                            )
+                        }
                     }
                 },
             ),
@@ -1275,6 +1330,7 @@ impl Workspace {
             previous.github.update(cx, |github, _| github.hide());
         }
         self.active = Some(ix);
+        ryft_telemetry::counters::count_repository_shown();
         repository.update(cx, |repository, cx| repository.show(cx));
         github.update(cx, |github, cx| github.show(cx));
         window.set_window_title(&format!("{} — Ryft", repository.read(cx).name()));
@@ -1390,7 +1446,12 @@ impl Workspace {
     /// which were saved as it left them.
     fn show_profile_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tabs_generation += 1;
-        let tabs = saved_tabs(&AppServices::global(cx).state, &self.profile_id);
+        let (paths, active) = saved_tabs(&AppServices::global(cx).state, &self.profile_id);
+        let restored = paths
+            .into_iter()
+            .map(|path| (path, RepositorySource::Restored))
+            .collect();
+        let tabs = (restored, active);
         if self.onboarding.is_some() || self.sign_in.is_some() {
             self.pending_startup = Some(tabs);
             return;
@@ -1554,8 +1615,10 @@ impl Workspace {
             match result {
                 Ok(Some(paths)) => {
                     if let Some(path) = paths.into_iter().next() {
-                        this.update_in(cx, |this, window, cx| this.open_path(path, window, cx))
-                            .log_err();
+                        this.update_in(cx, |this, window, cx| {
+                            this.open_path(path, RepositorySource::OpenDialog, window, cx)
+                        })
+                        .log_err();
                     }
                 }
                 Ok(None) => {}
@@ -1845,6 +1908,12 @@ impl Workspace {
     /// focus, because the palette lives in the dialog layer outside it.
     fn open_command_palette(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
         use gpui_kit::assets::IconName;
+        let view = if query.starts_with("Repository: ") {
+            View::RepositorySwitcher
+        } else {
+            View::CommandPalette
+        };
+        crate::telemetry::view_opened(view, cx);
         let mut entries: Vec<(SharedString, IconName, Box<dyn gpui_kit::Action>, bool)> = vec![
             (
                 "Open Repository…".into(),
@@ -2094,6 +2163,15 @@ impl Workspace {
                     .on_confirm(move |index, window, cx| {
                         window.close_dialog(cx);
                         if let Some((_, _, action, _)) = entries.get(index.row) {
+                            if let Some(name) = ActionName::new(action.name()) {
+                                crate::telemetry::record(
+                                    cx,
+                                    ryft_telemetry::Event::ActionInvoked {
+                                        action: name,
+                                        source: ActionSource::CommandPalette,
+                                    },
+                                );
+                            }
                             focus.dispatch_action(&**action, window, cx);
                         }
                     }),
@@ -2230,6 +2308,7 @@ impl Workspace {
         url: String,
         parent: PathBuf,
         name: String,
+        from_github_list: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2246,6 +2325,7 @@ impl Workspace {
                 .git_error
                 .clone()
                 .unwrap_or_else(|| "Git isn't available yet.".to_string());
+            crate::telemetry::error_shown(ErrorArea::Clone, Some("git_not_found"), cx);
             window.push_notification(Notification::error(message).title("Clone failed"), cx);
             return;
         };
@@ -2256,6 +2336,8 @@ impl Workspace {
         let signing_tools = services.signing_tools.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let label: SharedString = format!("Cloning {name}").into();
+        let hosting = Hosting::from_remote_url(&url);
+        let clone_started = Instant::now();
         self.cloning = Some(CloneState {
             label: label.clone(),
             progress: None,
@@ -2323,6 +2405,23 @@ impl Workspace {
             this.update_in(cx, |this, window, cx| {
                 this.cloning = None;
                 cx.notify();
+                let (outcome, error_kind) = match &result {
+                    Ok(_) => (TelemetryOutcome::Succeeded, None),
+                    Err(error) if error.command_kind() == Some(CommandErrorKind::Cancelled) => {
+                        (TelemetryOutcome::Cancelled, Some(error.telemetry_kind()))
+                    }
+                    Err(error) => (TelemetryOutcome::Failed, Some(error.telemetry_kind())),
+                };
+                crate::telemetry::record(
+                    cx,
+                    ryft_telemetry::Event::CloneFinished {
+                        outcome,
+                        error_kind: error_kind.map(ryft_telemetry::Name::new),
+                        duration_ms: crate::telemetry::duration_ms(clone_started.elapsed()),
+                        hosting,
+                        from_github_list,
+                    },
+                );
                 match result {
                     Ok((destination, pending_tokens, pending_passphrases)) => {
                         if !pending_tokens.is_empty() {
@@ -2331,7 +2430,7 @@ impl Workspace {
                         if !pending_passphrases.is_empty() {
                             save_pending_passphrases(pending_passphrases, cx);
                         }
-                        this.open_path(destination, window, cx);
+                        this.open_path(destination, RepositorySource::Clone, window, cx);
                     }
                     Err(error) if error.command_kind() == Some(CommandErrorKind::Cancelled) => {}
                     Err(error) => {
@@ -2352,6 +2451,7 @@ impl Workspace {
                                 .clone()
                                 .filter(|_| kind == Some(CommandErrorKind::Authentication)),
                         };
+                        crate::telemetry::error_shown(ErrorArea::Clone, error_kind, cx);
                         push_failure("Clone failed".into(), &error, window, cx);
                     }
                 }
@@ -2746,17 +2846,26 @@ impl Workspace {
                 Some(git) => {
                     cx.background_executor()
                         .spawn(async move {
-                            if !path.join(".git").exists() {
+                            let created = !path.join(".git").exists();
+                            if created {
                                 ryft_git::init_repository(&git, &path, &default_branch)?;
                             }
-                            Ok::<_, GitError>(path)
+                            Ok::<_, GitError>((path, created))
                         })
                         .await
                 }
                 None => Err(GitError::Invalid("Git isn't available yet.".to_string())),
             };
             this.update_in(cx, |this, window, cx| match result {
-                Ok(path) => this.open_path(path, window, cx),
+                Ok((path, created)) => {
+                    if created {
+                        crate::telemetry::record(
+                            cx,
+                            ryft_telemetry::Event::RepositoryInitialized {},
+                        );
+                    }
+                    this.open_path(path, RepositorySource::Init, window, cx)
+                }
                 Err(error) => window.push_notification(
                     Notification::error(error.to_string()).title("Couldn't create repository"),
                     cx,
@@ -3078,6 +3187,7 @@ impl Workspace {
             )
             .on_open_change(move |open, window, cx| {
                 if *open {
+                    crate::telemetry::view_opened(View::RepositorySwitcher, cx);
                     let services = AppServices::global(cx);
                     let recents = services
                         .state
@@ -3110,7 +3220,7 @@ impl Workspace {
         match choice {
             RepositoryChoice::Recent { path, current, .. } => {
                 if !current {
-                    self.open_path(path, window, cx);
+                    self.open_path(path, RepositorySource::Switcher, window, cx);
                 }
             }
             RepositoryChoice::Open => self.prompt_open(window, cx),
@@ -3549,7 +3659,12 @@ impl Workspace {
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if exists {
-                                    this.open_path(open_path.clone(), window, cx);
+                                    this.open_path(
+                                        open_path.clone(),
+                                        RepositorySource::Recent,
+                                        window,
+                                        cx,
+                                    );
                                 }
                             }))
                     })),
@@ -4078,7 +4193,12 @@ impl Render for Workspace {
             )
             .on_action(
                 cx.listener(|this, action: &crate::OpenRecentRepository, window, cx| {
-                    this.open_path(PathBuf::from(action.path.as_ref()), window, cx)
+                    this.open_path(
+                        PathBuf::from(action.path.as_ref()),
+                        RepositorySource::Recent,
+                        window,
+                        cx,
+                    )
                 }),
             )
             .on_action(cx.listener(|_, action: &crate::RevealPath, _, cx| {
@@ -4217,6 +4337,7 @@ pub(crate) mod tests {
     };
     use ryft_config::{ConfigStore, MemorySecretStore, OpenTabs, Profile, RyftAccount};
     use ryft_git::{GitCli, Operation, test_support::TestRepo};
+    use ryft_telemetry::event::RepositorySource;
 
     use super::{AppServices, Workspace, init, restored_bounds};
     use crate::keyed_id;
@@ -4828,7 +4949,7 @@ pub(crate) mod tests {
         let second_path = second.workdir().to_path_buf();
         cx.update_window(handle, |_, window, cx| {
             workspace.update(cx, |workspace, cx| {
-                workspace.open_path(second_path, window, cx)
+                workspace.open_path(second_path, RepositorySource::Recent, window, cx)
             })
         })
         .unwrap();
@@ -4907,7 +5028,7 @@ pub(crate) mod tests {
         let second_path = second.workdir().to_path_buf();
         cx.update_window(handle, |_, window, cx| {
             workspace.update(cx, |workspace, cx| {
-                workspace.open_path(second_path, window, cx)
+                workspace.open_path(second_path, RepositorySource::Recent, window, cx)
             })
         })
         .unwrap();
@@ -5079,8 +5200,8 @@ pub(crate) mod tests {
         let (handle, workspace) = open_workspace(first, cx);
         let timeout = Duration::from_secs(30);
         let paths = vec![
-            second.workdir().to_path_buf(),
-            third.workdir().to_path_buf(),
+            (second.workdir().to_path_buf(), RepositorySource::Recent),
+            (third.workdir().to_path_buf(), RepositorySource::Recent),
         ];
         cx.update_window(handle, |_, window, cx| {
             workspace.update(cx, |workspace, cx| {

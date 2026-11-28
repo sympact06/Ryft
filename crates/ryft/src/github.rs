@@ -33,6 +33,10 @@ use ryft_github::{
     PullRequestFile, PullRequestStatus, RepoSlug, ReviewEvent, SIGN_IN_SCOPES, TokenGrant,
     WorkflowRun, poll_device_code, refresh_access_token, request_device_code,
 };
+use ryft_telemetry::{
+    Event,
+    event::{Outcome as TelemetryOutcome, SignInMethod},
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -779,6 +783,11 @@ pub fn finish_sign_in(
     let directory = services.github.avatar_directory.clone();
     let key_profile = profile_id.clone();
     let token_source = token.source();
+    let method = match &token {
+        SignInToken::Device(_) => SignInMethod::DeviceFlow,
+        SignInToken::Pasted(_) => SignInMethod::Token,
+        SignInToken::GithubCli(_) => SignInMethod::GhCli,
+    };
     let task = cx.background_spawn(async move {
         let client = GitHubClient::new(endpoints, token.access_token().to_string());
         let user = client.current_user()?;
@@ -795,9 +804,15 @@ pub fn finish_sign_in(
         Ok::<_, GitHubError>((user, email, avatar))
     });
     cx.spawn(async move |cx| {
-        let (user, email, avatar) = task
-            .await
-            .map_err(|error| SharedString::from(error.to_string()))?;
+        let finished = task.await;
+        let outcome = if finished.is_ok() {
+            TelemetryOutcome::Succeeded
+        } else {
+            TelemetryOutcome::Failed
+        };
+        cx.update(|cx| record_sign_in(method, outcome, cx));
+        let (user, email, avatar) =
+            finished.map_err(|error| SharedString::from(error.to_string()))?;
         let login = user.login.clone();
         cx.update(|cx| {
             let services = cx.global_mut::<AppServices>();
@@ -864,6 +879,7 @@ pub fn sign_out(profile_id: &str, cx: &mut App) {
         delete_https_token(&*secrets, &key).log_err();
     })
     .detach();
+    crate::telemetry::record(cx, Event::GithubSignedOut {});
     AppServices::update_profiles(cx, |profiles, _| {
         if let Some(profile) = profiles.find_mut(profile_id) {
             profile.github = None;
@@ -903,7 +919,10 @@ pub fn sign_in_with_github_cli(profile_id: String, window: &mut Window, cx: &mut
                 Ok(login) => Ok(login),
                 Err(error) => Err(error),
             },
-            Err(error) => Err(SharedString::from(error)),
+            Err(error) => {
+                cx.update(|cx| record_sign_in(SignInMethod::GhCli, TelemetryOutcome::Failed, cx));
+                Err(SharedString::from(error))
+            }
         };
         window_handle
             .update(cx, |_, window, cx| report_sign_in(result, window, cx))
@@ -954,6 +973,10 @@ impl DeviceSignIn {
             let code = match request.await {
                 Ok(code) => code,
                 Err(error) => {
+                    cx.update(|_, cx| {
+                        record_sign_in(SignInMethod::DeviceFlow, TelemetryOutcome::Failed, cx)
+                    })
+                    .log_err();
                     this.update(cx, |this, cx| this.fail(error.to_string(), cx))
                         .log_err();
                     return;
@@ -980,6 +1003,7 @@ impl DeviceSignIn {
                         poll_device_code(&poll_endpoints, CLIENT_ID, &device_code)
                     })
                     .await;
+                let denied = matches!(poll, Ok(DevicePoll::Denied));
                 let failure = match poll {
                     Ok(DevicePoll::Pending) => continue,
                     Ok(DevicePoll::SlowDown(seconds)) => {
@@ -991,6 +1015,13 @@ impl DeviceSignIn {
                     Ok(DevicePoll::Denied) => "Ryft wasn't authorized on GitHub.".to_string(),
                     Err(error) => error.to_string(),
                 };
+                let outcome = if denied {
+                    TelemetryOutcome::Cancelled
+                } else {
+                    TelemetryOutcome::Failed
+                };
+                cx.update(|_, cx| record_sign_in(SignInMethod::DeviceFlow, outcome, cx))
+                    .log_err();
                 this.update(cx, |this, cx| this.fail(failure, cx)).log_err();
                 return;
             };
@@ -1020,6 +1051,10 @@ impl DeviceSignIn {
             }
         });
     }
+}
+
+fn record_sign_in(method: SignInMethod, outcome: TelemetryOutcome, cx: &mut App) {
+    crate::telemetry::record(cx, Event::GithubSignIn { method, outcome });
 }
 
 impl Render for DeviceSignIn {

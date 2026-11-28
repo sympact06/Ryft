@@ -14,6 +14,7 @@ use gpui_kit::{
 use ryft_config::{GitHubAccount, SecretKey};
 use ryft_git::test_support::TestRepo;
 use ryft_github::test_support::{MockServer, Recorded, Reply, reply};
+use ryft_telemetry::event::RepositorySource;
 
 use crate::{
     keyed_id,
@@ -981,7 +982,9 @@ async fn tabs_of_one_github_repository_share_requests(cx: &mut TestAppContext) {
     .await;
     let second = repos[1].workdir().to_path_buf();
     cx.update_window(handle, |_, window, cx| {
-        workspace.update(cx, |workspace, cx| workspace.open_path(second, window, cx))
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_path(second, RepositorySource::Recent, window, cx)
+        })
     })
     .unwrap();
     cx.wait_for(handle, TIMEOUT, |window, cx| {

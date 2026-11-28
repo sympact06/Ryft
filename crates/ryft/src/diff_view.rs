@@ -333,6 +333,8 @@ pub struct DiffView {
     hunk_markers: Option<HunkMarkers>,
     diff_path: SharedString,
     load_task: Task<()>,
+    /// When the shown load started, for telemetry's diff load times.
+    load_started: Option<std::time::Instant>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -391,6 +393,7 @@ impl DiffView {
             hunk_markers: None,
             diff_path: SharedString::default(),
             load_task: Task::ready(()),
+            load_started: None,
             _subscriptions: subscriptions,
         };
         view.sync(cx);
@@ -468,6 +471,8 @@ impl DiffView {
         self.loaded_for = Some(open.clone());
         self.generation += 1;
         let generation = self.generation;
+        // Refreshing the same file after a status change isn't a new open.
+        self.load_started = (!refresh_same_file).then(std::time::Instant::now);
         if !refresh_same_file {
             self.content = Content::Loading;
             self.state.update(cx, |state, cx| state.set_files([], cx));
@@ -578,6 +583,9 @@ impl DiffView {
                     new: ImagePane::new(kind, new),
                 };
                 self.state.update(cx, |state, cx| state.set_files([], cx));
+                if self.load_started.take().is_some() {
+                    crate::telemetry::view_opened(ryft_telemetry::event::View::ImageDiff, cx);
+                }
                 return;
             }
             Prepared::Empty => {
@@ -592,6 +600,12 @@ impl DiffView {
             Prepared::Text { files, patch } => (files, patch),
         };
         self.content = Content::Ready;
+        if let Some(started) = self.load_started.take() {
+            let language = files.first().map_or("text", |file| {
+                gpui_kit::component::highlighter::Language::from_str(&file.language()).name()
+            });
+            ryft_telemetry::counters::count_diff_load(started.elapsed(), language);
+        }
         self.diff_path = files
             .first()
             .map(|file| file.path().clone())

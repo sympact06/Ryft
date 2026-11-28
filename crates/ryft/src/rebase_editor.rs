@@ -243,6 +243,7 @@ pub fn open_rebase_editor(
     window: &mut Window,
     cx: &mut App,
 ) {
+    crate::telemetry::view_opened(ryft_telemetry::event::View::InteractiveRebase, cx);
     let editor = cx.new(|cx| RebaseEditor::new(base, commits, window, cx));
     let title: SharedString = format!("Interactive Rebase onto {}", short_sha(base)).into();
     window.open_dialog(cx, move |dialog, _, cx| {
