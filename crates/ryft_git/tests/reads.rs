@@ -804,3 +804,34 @@ fn patches_of_non_utf8_file_names_are_refused() {
     .unwrap_err();
     assert!(error.to_string().contains("isn't valid UTF-8"), "{error}");
 }
+
+#[test]
+fn git_workflow_force_push_preview_lists_what_the_remote_branch_loses() {
+    let repo = TestRepo::new().unwrap();
+    repo.write("a.txt", "base\n").unwrap();
+    let base = repo.commit_all("Base").unwrap();
+    let mut published = Vec::new();
+    for ix in 0..12 {
+        repo.write("a.txt", &format!("published {ix}\n")).unwrap();
+        published.push(repo.commit_all(&format!("Published {ix}")).unwrap());
+    }
+    let upstream = *published.last().unwrap();
+    repo.git(&["reset", "-q", "--hard", &base.to_string()])
+        .unwrap();
+    repo.write("a.txt", "rewritten\n").unwrap();
+    let local = repo.commit_all("Rewritten").unwrap();
+
+    let replaced = ryft_git::force_push_preview(repo.workdir(), local, upstream).unwrap();
+    assert_eq!(replaced.len(), ryft_git::FORCE_PUSH_PREVIEW_COMMITS + 1);
+    let newest_first: Vec<_> = published.iter().rev().take(11).copied().collect();
+    assert_eq!(
+        replaced.iter().map(|commit| commit.oid).collect::<Vec<_>>(),
+        newest_first
+    );
+    // A local branch that only adds commits needs no force push.
+    assert!(
+        ryft_git::force_push_preview(repo.workdir(), local, base)
+            .unwrap()
+            .is_empty()
+    );
+}

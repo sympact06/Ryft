@@ -18,8 +18,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, ParentElement as _,
-    PathPromptOptions, SharedString, Styled as _, Task, WeakEntity, Window, div,
-    prelude::FluentBuilder as _, px,
+    PathPromptOptions, SharedString, Styled as _, Task, WeakEntity, Window, base::TestTextExt as _,
+    div, prelude::FluentBuilder as _, px,
 };
 use ryft_config::SigningFormat;
 use ryft_git::{
@@ -795,10 +795,13 @@ pub fn confirm(
     let on_confirm = Rc::new(on_confirm);
     window.open_alert_dialog(cx, move |alert, _, _| {
         let on_confirm = on_confirm.clone();
+        // Recorded for text queries in UI tests; drawn as plain text.
+        let title = SharedString::from(confirmation.title.clone());
         alert
-            .title(confirmation.title.clone())
+            .title(title.clone().test_text(title))
             .when_some(confirmation.description.clone(), |alert, description| {
-                alert.description(description)
+                let description = SharedString::from(description);
+                alert.description(description.clone().test_text(description))
             })
             .confirm()
             .ok_text(confirmation.ok_label)

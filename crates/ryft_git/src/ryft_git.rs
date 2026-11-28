@@ -28,9 +28,9 @@ pub use diff::{
 pub use git2::Oid;
 pub use history::{
     BlameLine, CommitDetails, CommitSummary, CompareDetails, EditRange, EditRefusal,
-    FileHistoryEntry, RangeCommit, Signature, Topology, blame_file, edit_entries, file_history,
-    load_commit_details, load_commit_summaries, load_compare, load_edit_range, load_rebase_range,
-    load_topology, parent_count, search_commits,
+    FORCE_PUSH_PREVIEW_COMMITS, FileHistoryEntry, RangeCommit, Signature, Topology, blame_file,
+    edit_entries, file_history, force_push_preview, load_commit_details, load_commit_summaries,
+    load_compare, load_edit_range, load_rebase_range, load_topology, parent_count, search_commits,
 };
 pub use operations::{
     ConflictSide, HelperCommands, Operation, OperationOutcome, PatchKind, PullStrategy,
@@ -41,7 +41,7 @@ pub use operations::{
 pub use refs::{
     BranchInfo, HeadState, RefKind, RefLabel, RemoteBranchInfo, RemoteInfo, RepoSnapshot,
     SequenceState, StashInfo, SubmoduleInfo, SubmoduleState, TagInfo, UpstreamInfo, WorktreeInfo,
-    load_snapshot,
+    load_snapshot, upstream_is_configured,
 };
 pub use signing::{
     CommitSignature, ConfiguredSigning, GpgSecretKey, InvalidGpgFormat, SignatureCheck,

@@ -1790,6 +1790,7 @@ impl Repository {
     fn remote_for(&self, operation: &Operation) -> Option<String> {
         match operation {
             Operation::Push { remote, .. }
+            | Operation::PushWithLease { remote, .. }
             | Operation::DeleteRemoteBranch { remote, .. }
             | Operation::FetchPullRequest { remote, .. }
             | Operation::PushTag { remote, .. }
@@ -2064,6 +2065,14 @@ fn success_message(operation: &Operation, head: Option<Oid>) -> Option<String> {
         } else {
             format!("Pushed {local_branch} to {remote}/{remote_branch}")
         }),
+        Operation::PushWithLease {
+            remote,
+            local_branch,
+            remote_branch,
+            ..
+        } => Some(format!(
+            "Force-pushed {local_branch} to {remote}/{remote_branch}"
+        )),
         Operation::Merge { reference } => Some(format!("Merged {reference}")),
         Operation::Rebase { onto } => Some(format!("Rebased onto {onto}")),
         Operation::InteractiveRebase { .. } => Some("Interactive rebase finished".to_string()),

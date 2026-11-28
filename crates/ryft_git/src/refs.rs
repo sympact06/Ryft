@@ -536,6 +536,18 @@ fn head_state(repository: &Repository) -> Result<HeadState, GitError> {
     }
 }
 
+/// Whether the local branch `name` has an upstream in its configuration,
+/// even one whose remote-tracking branch hasn't been fetched yet, which the
+/// snapshot leaves out.
+pub fn upstream_is_configured(workdir: &Path, name: &str) -> Result<bool, GitError> {
+    let repository = Repository::open(workdir)?;
+    match repository.branch_upstream_name(&format!("refs/heads/{name}")) {
+        Ok(_) => Ok(true),
+        Err(error) if error.code() == ErrorCode::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn upstream_info(repository: &Repository, full_name: &str, local: Oid) -> Option<UpstreamInfo> {
     let upstream_name = repository.branch_upstream_name(full_name).ok()?;
     let upstream_name = lossy(&upstream_name);

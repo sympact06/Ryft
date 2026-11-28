@@ -1823,15 +1823,39 @@ impl Workspace {
                     ),
             )
             .child(
-                Button::new("push-button")
-                    .ghost()
-                    .small()
-                    .icon(gpui_kit::assets::IconName::ArrowUpFromLine)
-                    .label("Push")
-                    .loading(is_running("Push"))
-                    .disabled(busy)
-                    .tooltip_with_action("Push the current branch", &crate::Push, Some("Workspace"))
-                    .on_click(cx.listener(|this, _, window, cx| this.push(None, window, cx))),
+                h_flex()
+                    .child(
+                        Button::new("push-button")
+                            .ghost()
+                            .small()
+                            .icon(gpui_kit::assets::IconName::ArrowUpFromLine)
+                            .label("Push")
+                            .loading(is_running("Push") || is_running("Force push"))
+                            .disabled(busy)
+                            .tooltip_with_action(
+                                "Push the current branch",
+                                &crate::Push,
+                                Some("Workspace"),
+                            )
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.push(None, window, cx)),
+                            ),
+                    )
+                    .child({
+                        let focus = self.focus_handle.clone();
+                        Button::new("push-mode-button")
+                            .ghost()
+                            .xsmall()
+                            .icon(gpui_kit::assets::IconName::ChevronDown)
+                            .disabled(!can_pull || busy)
+                            .tooltip("More push options")
+                            .dropdown_menu(move |menu, _, _| {
+                                menu.action_context(focus.clone()).menu(
+                                    "Force Push with Lease…",
+                                    Box::new(crate::ForcePushBranch { name: None }),
+                                )
+                            })
+                    }),
             )
             .child(Separator::vertical().h(px(16.)))
             .child(
@@ -2301,6 +2325,153 @@ impl Workspace {
                 dialogs::choose_push_remote(repository, name, names, window, cx);
             }
         }
+    }
+
+    /// Asks to replace the upstream of `branch` (HEAD's branch when `None`)
+    /// with its local tip, after listing the commits the remote branch would
+    /// lose. Both tips are fixed here: the push uses them, not the branches.
+    fn force_push(&mut self, branch: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        const TITLE: &str = "Force Push";
+        let Some(repository) = self.repository().cloned() else {
+            return;
+        };
+        let Some(snapshot) = repository.read(cx).snapshot().cloned() else {
+            return;
+        };
+        let refuse = |message: String, window: &mut Window, cx: &mut Context<Self>| {
+            window.push_notification(Notification::warning(message).title(TITLE), cx);
+        };
+        let name = match (branch, &snapshot.head) {
+            (Some(name), _) => name,
+            (None, HeadState::Branch { name, .. }) => name.clone(),
+            (None, HeadState::Unborn { .. }) => {
+                return refuse("Commit something before pushing.".into(), window, cx);
+            }
+            (None, HeadState::Detached { .. }) => {
+                return refuse("Check out a branch to push it.".into(), window, cx);
+            }
+        };
+        let Some(local) = snapshot.local_branch(&name).cloned() else {
+            return refuse(format!("There's no local branch {name}."), window, cx);
+        };
+        let workdir = repository.read(cx).workdir().to_path_buf();
+        let Some(upstream) = local.upstream else {
+            // The snapshot leaves out an upstream whose remote branch was
+            // never fetched.
+            let configured = cx.background_spawn({
+                let name = name.clone();
+                async move { ryft_git::upstream_is_configured(&workdir, &name) }
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let configured = configured.await;
+                this.update_in(cx, |this, window, cx| {
+                    if this.repository() != Some(&repository) {
+                        return;
+                    }
+                    let message = match configured {
+                        Ok(true) => format!(
+                            "Ryft doesn't know where the upstream of {name} is yet. Fetch first, then review the force push."
+                        ),
+                        Ok(false) => {
+                            format!("{name} has no upstream branch. Use Push to publish it.")
+                        }
+                        Err(error) => error.to_string(),
+                    };
+                    window.push_notification(Notification::warning(message).title(TITLE), cx);
+                })
+                .log_err();
+            })
+            .detach();
+            return;
+        };
+        let target = format!("{}/{}", upstream.remote, upstream.branch);
+        if !snapshot
+            .remotes
+            .iter()
+            .any(|remote| remote.name == upstream.remote)
+        {
+            return refuse(
+                format!(
+                    "The upstream of {name} isn't on a configured remote, so Ryft can't force-push it."
+                ),
+                window,
+                cx,
+            );
+        }
+        if local.oid == upstream.oid {
+            return refuse(
+                format!("{name} already matches {target}. There's nothing to push."),
+                window,
+                cx,
+            );
+        }
+        let (expected_local, expected_remote) = (local.oid, upstream.oid);
+        let preview = cx.background_spawn(async move {
+            ryft_git::force_push_preview(&workdir, expected_local, expected_remote)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let preview = preview.await;
+            this.update_in(cx, |this, window, cx| {
+                // A preview that arrives after the user moved to another tab
+                // doesn't open over it.
+                if this.repository() != Some(&repository) {
+                    return;
+                }
+                let commits = match preview {
+                    Ok(commits) => commits,
+                    Err(error) => {
+                        window.push_notification(
+                            Notification::error(format!(
+                                "Ryft couldn't list the commits the force push replaces: {error}"
+                            ))
+                            .title(TITLE),
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                if commits.is_empty() {
+                    window.push_notification(
+                        Notification::warning(format!(
+                            "Pushing {name} drops no commits from {target}, so a normal push is enough. Use Push instead."
+                        ))
+                        .title(TITLE),
+                        cx,
+                    );
+                    return;
+                }
+                let mut listing: Vec<String> = commits
+                    .iter()
+                    .take(ryft_git::FORCE_PUSH_PREVIEW_COMMITS)
+                    .map(|commit| format!("{} {}", short_sha(commit.oid), commit.summary))
+                    .collect();
+                if commits.len() > ryft_git::FORCE_PUSH_PREVIEW_COMMITS {
+                    listing.push("and more".to_string());
+                }
+                let confirmation = dialogs::Confirmation::new(
+                    format!("Force push {name} to {target}?"),
+                    "Force Push",
+                )
+                .description(format!(
+                    "{name} at {} replaces {target} at {}. These commits will no longer be on {target}:\n{}\n\nGit refuses the push if {target} moved away from {} on the remote.",
+                    short_sha(expected_local),
+                    short_sha(expected_remote),
+                    listing.join("\n"),
+                    short_sha(expected_remote),
+                ))
+                .danger();
+                let operation = Operation::PushWithLease {
+                    remote: upstream.remote,
+                    local_branch: name,
+                    remote_branch: upstream.branch,
+                    expected_local,
+                    expected_remote,
+                };
+                dialogs::confirm_operation(repository, confirmation, operation, window, cx);
+            })
+            .log_err();
+        })
+        .detach();
     }
 
     pub fn start_clone(
@@ -3731,6 +3902,12 @@ pub fn failure_message(error: &OperationError, profile_name: &str) -> String {
         Some(CommandErrorKind::Network) => {
             format!("Couldn't reach {remote}. Check your connection.")
         }
+        // A lease that no longer matches the remote; any other rejection,
+        // such as a protected branch, keeps its usual explanation.
+        Some(CommandErrorKind::Rejected) if lease_expired(error) => {
+            "The remote branch changed. Fetch and review it before force-pushing again."
+                .to_string()
+        }
         Some(CommandErrorKind::Rejected) => {
             "Push rejected: the remote has commits you don't have. Pull first, then push."
                 .to_string()
@@ -3763,6 +3940,12 @@ pub fn failure_message(error: &OperationError, profile_name: &str) -> String {
         }
         _ => error.summary.clone(),
     }
+}
+
+/// Whether Git refused a push with a lease because the remote branch is no
+/// longer where the lease expected it.
+fn lease_expired(error: &OperationError) -> bool {
+    error.kind == Some(CommandErrorKind::Rejected) && error.details.contains("(stale info)")
 }
 
 fn success_notification(message: SharedString, action: Option<SuccessAction>) -> Notification {
@@ -3801,7 +3984,7 @@ fn push_failure(label: SharedString, error: &OperationError, window: &mut Window
     let mut notification = Notification::error(message)
         .title(label.clone())
         .autohide(false);
-    if error.kind == Some(CommandErrorKind::Rejected) {
+    if error.kind == Some(CommandErrorKind::Rejected) && !lease_expired(error) {
         notification = notification.action(|_, _, cx| {
             Button::new("notification-pull")
                 .small()
@@ -4183,6 +4366,12 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, action: &crate::PushBranch, window, cx| {
                 this.push(Some(action.name.to_string()), window, cx)
             }))
+            .on_action(
+                cx.listener(|this, action: &crate::ForcePushBranch, window, cx| {
+                    let branch = action.name.as_ref().map(|name| name.to_string());
+                    this.force_push(branch, window, cx)
+                }),
+            )
             .on_action(cx.listener(|_, _: &CloneRepository, window, cx| {
                 dialogs::open_clone(cx.entity().downgrade(), window, cx)
             }))
@@ -4686,6 +4875,95 @@ pub(crate) mod tests {
         assert_eq!(
             remote.git(&["rev-parse", "topic"]).unwrap().trim(),
             head.to_string()
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn git_workflow_force_push_shows_the_replaced_commits_before_pushing(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            init_test_app(config_dir.path(), cx);
+        });
+        let repo = TestRepo::new().unwrap();
+        repo.write("a.txt", "one\n").unwrap();
+        repo.commit_all("Initial").unwrap();
+        let remote = repo.bare_remote().unwrap();
+        repo.git(&["switch", "-q", "-c", "topic"]).unwrap();
+        repo.write("a.txt", "draft\n").unwrap();
+        let published = repo.commit_all("Published draft").unwrap();
+        repo.git(&["push", "-q", "-u", "origin", "topic:review/topic"])
+            .unwrap();
+        repo.write("a.txt", "rewritten\n").unwrap();
+        repo.git(&["add", "-A"]).unwrap();
+        repo.git(&["commit", "-q", "--amend", "-m", "Rewritten draft"])
+            .unwrap();
+        let head = repo.head().unwrap();
+        let remote_tip = || {
+            remote
+                .git(&["rev-parse", "review/topic"])
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+
+        let (handle, _workspace) = open_workspace(&repo, cx);
+        let timeout = Duration::from_secs(30);
+        cx.wait_for(handle, timeout, |window, _| {
+            window
+                .try_find(keyed_id("commit-row", head.to_string()))
+                .is_some()
+        })
+        .await;
+        let open = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| {
+                window.dispatch_action(Box::new(crate::ForcePushBranch { name: None }), cx)
+            })
+            .unwrap();
+        };
+        open(cx);
+        cx.wait_for(handle, timeout, |window, _| {
+            shows_text(window, "Force push topic to origin/review/topic?")
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            let short = |oid: ryft_git::Oid| oid.to_string()[..7].to_string();
+            assert!(shows_text(
+                window,
+                &format!("{} Published draft", short(published))
+            ));
+            assert!(shows_text(
+                window,
+                &format!(
+                    "topic at {} replaces origin/review/topic at {}",
+                    short(head),
+                    short(published)
+                )
+            ));
+            window.click("cancel", cx);
+        })
+        .unwrap();
+        // The cancelled confirmation is gone before the second one opens.
+        cx.wait_for(handle, timeout, |window, _| window.try_find("ok").is_none())
+            .await;
+        assert_eq!(remote_tip(), published.to_string());
+
+        open(cx);
+        cx.wait_for(handle, timeout, |window, _| window.try_find("ok").is_some())
+            .await;
+        cx.update_window(handle, |_, window, cx| window.click("ok", cx))
+            .unwrap();
+        cx.wait_for(handle, timeout, |_, _| remote_tip() == head.to_string())
+            .await;
+        assert!(
+            remote
+                .git(&["branch", "--list", "topic"])
+                .unwrap()
+                .trim()
+                .is_empty()
         );
     }
 

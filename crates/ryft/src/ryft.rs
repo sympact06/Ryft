@@ -159,6 +159,14 @@ pub struct PushBranch {
     pub name: SharedString,
 }
 
+/// Opens the force-push confirmation for the local branch `name`, or the
+/// current branch when `None`.
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct ForcePushBranch {
+    pub name: Option<SharedString>,
+}
+
 /// Opens the tag dialog at `oid`, or at the selected commit (else HEAD) when empty.
 #[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
 #[action(namespace = ryft, no_json)]

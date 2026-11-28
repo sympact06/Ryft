@@ -165,6 +165,16 @@ pub enum Operation {
         remote_branch: String,
         set_upstream: bool,
     },
+    /// Replaces `remote_branch` on `remote` with `expected_local`, the tip of
+    /// `local_branch` the user confirmed, only while the remote branch is
+    /// still at `expected_remote`, the upstream tip the confirmation showed.
+    PushWithLease {
+        remote: String,
+        local_branch: String,
+        remote_branch: String,
+        expected_local: Oid,
+        expected_remote: Oid,
+    },
     Merge {
         reference: String,
     },
@@ -296,6 +306,7 @@ impl Operation {
             Operation::FetchPullRequest { .. } => "fetch_pull_request",
             Operation::Pull(_) => "pull",
             Operation::Push { .. } => "push",
+            Operation::PushWithLease { .. } => "push_with_lease",
             Operation::Merge { .. } => "merge",
             Operation::Rebase { .. } => "rebase",
             Operation::InteractiveRebase { .. } => "interactive_rebase",
@@ -472,6 +483,7 @@ impl Operation {
             Operation::FetchPullRequest { number, .. } => format!("Fetch pull request #{number}"),
             Operation::Pull(_) => "Pull".into(),
             Operation::Push { .. } => "Push".into(),
+            Operation::PushWithLease { .. } => "Force push".into(),
             Operation::Merge { reference } => format!("Merge {reference}"),
             Operation::Rebase { onto } => format!("Rebase onto {onto}"),
             Operation::InteractiveRebase { .. } => "Interactive rebase".into(),
@@ -525,6 +537,7 @@ impl Operation {
                 | Operation::FetchPullRequest { .. }
                 | Operation::Pull(_)
                 | Operation::Push { .. }
+                | Operation::PushWithLease { .. }
                 | Operation::DeleteRemoteBranch { .. }
                 | Operation::PushTag { .. }
                 | Operation::DeleteRemoteTag { .. }
@@ -744,6 +757,47 @@ impl Operation {
                 arguments.push(remote);
                 arguments.push(&refspec);
                 runner.run(&arguments)?;
+            }
+            Operation::PushWithLease {
+                remote,
+                local_branch,
+                remote_branch,
+                expected_local,
+                expected_remote,
+            } => {
+                if remote_is_mirror(&location.workdir, remote)? {
+                    return Err(GitError::Invalid(format!(
+                        "{remote} is a mirror remote, so a push would publish every ref. Ryft didn't push."
+                    )));
+                }
+                require_unchanged(
+                    &location.workdir,
+                    &format!("refs/heads/{local_branch}"),
+                    Some(*expected_local),
+                    local_branch,
+                )?;
+                require_unchanged(
+                    &location.workdir,
+                    &format!("refs/remotes/{remote}/{remote_branch}"),
+                    Some(*expected_remote),
+                    &format!("{remote}/{remote_branch}"),
+                )?;
+                // The confirmed commit, not the branch, is the source, and
+                // the lease names the confirmed remote tip: a branch that
+                // moved since, locally or through a fetch, can't change
+                // what this push does.
+                let lease =
+                    format!("--force-with-lease=refs/heads/{remote_branch}:{expected_remote}");
+                let refspec = format!("{expected_local}:refs/heads/{remote_branch}");
+                runner.run(&[
+                    "push",
+                    "--progress",
+                    "--no-follow-tags",
+                    &lease,
+                    "--",
+                    remote,
+                    &refspec,
+                ])?;
             }
             Operation::Merge { reference } => {
                 runner.run(&["merge", "--no-edit", reference])?;
@@ -1057,6 +1111,17 @@ fn stash_oids(workdir: &Path) -> Result<Vec<Oid>, GitError> {
         true
     })?;
     Ok(oids)
+}
+
+/// Whether `remote` is configured with `mirror`, which makes a push publish
+/// every ref instead of the one named.
+fn remote_is_mirror(workdir: &Path, remote: &str) -> Result<bool, GitError> {
+    let config = git2::Repository::open(workdir)?.config()?;
+    match config.get_bool(&format!("remote.{remote}.mirror")) {
+        Ok(mirror) => Ok(mirror),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn changed_since_confirmed(what: &str) -> GitError {

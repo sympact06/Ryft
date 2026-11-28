@@ -26,8 +26,8 @@ use ryft_github::CheckState;
 use crate::{
     CheckoutBranch, CheckoutCommit, CheckoutPullRequest, CheckoutRemoteBranch, CompareWithHead,
     ControlWorkflowRun, CopyText, CreateBranchForIssue, CreatePullRequest, DeleteBranchPrompt,
-    DeleteRemoteBranchPrompt, DeleteRemoteTagPrompt, DeleteTagPrompt, MergeBranch, NewBranchAt,
-    NewWorktree, OpenRecentRepository, OpenUrl, PruneWorktrees, PushBranch, PushTag,
+    DeleteRemoteBranchPrompt, DeleteRemoteTagPrompt, DeleteTagPrompt, ForcePushBranch, MergeBranch,
+    NewBranchAt, NewWorktree, OpenRecentRepository, OpenUrl, PruneWorktrees, PushBranch, PushTag,
     RebaseOntoBranch, RemoveWorktreePrompt, RenameBranchPrompt, ResultExt as _, RevealPath,
     SignInToGitHub, StashActionKind, StashAt, UpdateSubmodule,
     github::{GitHubRepository, RunControl, check_icon, run_label},
@@ -1125,6 +1125,12 @@ fn leaf_menu(
                 "Push",
                 Box::new(PushBranch {
                     name: leaf.name.clone(),
+                }),
+            )
+            .menu(
+                "Force Push with Lease…",
+                Box::new(ForcePushBranch {
+                    name: Some(leaf.name.clone()),
                 }),
             )
             .when(has_github, |menu| {

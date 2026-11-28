@@ -155,6 +155,29 @@ pub fn load_compare(workdir: &Path, base: Oid, target: Oid) -> Result<CompareDet
     })
 }
 
+/// How many commits [`force_push_preview`] lists; one more is read to tell
+/// that there are others.
+pub const FORCE_PUSH_PREVIEW_COMMITS: usize = 10;
+
+/// The commits reachable from `upstream` but not from `local`, newest first:
+/// what pushing `local` over `upstream` takes off the remote branch. Reads
+/// at most [`FORCE_PUSH_PREVIEW_COMMITS`] plus one, which only tells that
+/// there are more. Empty when a normal push would do.
+pub fn force_push_preview(
+    workdir: &Path,
+    local: Oid,
+    upstream: Oid,
+) -> Result<Vec<CommitSummary>, GitError> {
+    let repository = Repository::open(workdir)?;
+    let mut walk = repository.revwalk()?;
+    walk.set_sorting(Sort::TOPOLOGICAL | Sort::TIME)?;
+    walk.push(upstream)?;
+    walk.hide(local)?;
+    walk.take(FORCE_PUSH_PREVIEW_COMMITS + 1)
+        .map(|oid| Ok(summarize(&repository.find_commit(oid?)?)))
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileHistoryEntry {
     pub commit: CommitSummary,

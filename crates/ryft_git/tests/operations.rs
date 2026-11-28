@@ -1780,3 +1780,139 @@ fn partial_staging_and_discarding_keep_non_utf8_bytes() {
         b"CAF\xc9\nmiddle\nr\xe9sum\xe9"
     );
 }
+
+/// `fixture.repo` has `topic` published as `origin/review/topic`, then
+/// amended locally, so only a force push can publish it.
+fn rewritten_topic(fixture: &Published) -> (ryft_git::Oid, ryft_git::Oid) {
+    let repo = &fixture.repo;
+    repo.git(&["switch", "-q", "-c", "topic"]).unwrap();
+    repo.write("topic.txt", "first draft\n").unwrap();
+    let published = repo.commit_all("Topic draft").unwrap();
+    repo.git(&["push", "-q", "-u", "origin", "topic:review/topic"])
+        .unwrap();
+    repo.write("topic.txt", "rewritten\n").unwrap();
+    repo.git(&["add", "-A"]).unwrap();
+    repo.git(&["commit", "-q", "--amend", "-m", "Topic rewritten"])
+        .unwrap();
+    (repo.head().unwrap(), published)
+}
+
+fn lease_push(local: ryft_git::Oid, remote: ryft_git::Oid) -> Operation {
+    Operation::PushWithLease {
+        remote: "origin".into(),
+        local_branch: "topic".into(),
+        remote_branch: "review/topic".into(),
+        expected_local: local,
+        expected_remote: remote,
+    }
+}
+
+#[test]
+fn git_workflow_force_push_with_lease_moves_only_the_confirmed_branch() {
+    let fixture = published();
+    let main_before = rev(&fixture.remote, "main");
+    let (local, published) = rewritten_topic(&fixture);
+    let normal = run(
+        &fixture.repo,
+        Operation::Push {
+            remote: "origin".into(),
+            local_branch: "topic".into(),
+            remote_branch: "review/topic".into(),
+            set_upstream: false,
+        },
+    );
+    assert_eq!(command_kind(normal), CommandErrorKind::Rejected);
+    // A tag that push.followTags would otherwise send along.
+    fixture
+        .repo
+        .git(&["tag", "-a", "-m", "Release", "v1"])
+        .unwrap();
+    fixture
+        .repo
+        .git(&["config", "push.followTags", "true"])
+        .unwrap();
+
+    let replaced = ryft_git::force_push_preview(fixture.repo.workdir(), local, published).unwrap();
+    assert_eq!(
+        replaced.iter().map(|commit| commit.oid).collect::<Vec<_>>(),
+        vec![published]
+    );
+    run(&fixture.repo, lease_push(local, published)).unwrap();
+    assert_eq!(rev(&fixture.remote, "review/topic"), local.to_string());
+    assert_eq!(rev(&fixture.remote, "main"), main_before);
+    assert!(
+        fixture
+            .remote
+            .git(&["tag", "--list"])
+            .unwrap()
+            .trim()
+            .is_empty()
+    );
+    assert!(
+        fixture
+            .remote
+            .git(&["branch", "--list", "topic"])
+            .unwrap()
+            .trim()
+            .is_empty()
+    );
+}
+
+#[test]
+fn git_workflow_force_push_refuses_a_remote_branch_that_moved_after_the_preview() {
+    let fixture = published();
+    let (local, published) = rewritten_topic(&fixture);
+    let operation = lease_push(local, published);
+    fixture.other.git(&["fetch", "-q"]).unwrap();
+    fixture
+        .other
+        .git(&["switch", "-q", "-c", "theirs", "origin/review/topic"])
+        .unwrap();
+    fixture.other.write("theirs.txt", "theirs\n").unwrap();
+    let theirs = fixture.other.commit_all("Their review fix").unwrap();
+    fixture
+        .other
+        .git(&["push", "-q", "origin", "theirs:review/topic"])
+        .unwrap();
+
+    // Without a fetch, the remote refuses the lease.
+    let result = run(&fixture.repo, operation.clone());
+    match &result {
+        Err(GitError::Command(error)) => {
+            assert_eq!(error.kind, CommandErrorKind::Rejected);
+            assert!(error.stderr.contains("stale info"), "{}", error.stderr);
+        }
+        other => panic!("expected a rejected push, got {other:?}"),
+    }
+    assert_eq!(rev(&fixture.remote, "review/topic"), theirs.to_string());
+
+    // A background fetch moves the tracking branch; the confirmed push
+    // still doesn't run.
+    fixture.repo.git(&["fetch", "-q"]).unwrap();
+    let result = run(&fixture.repo, operation);
+    assert!(matches!(result, Err(GitError::Invalid(_))), "{result:?}");
+    assert_eq!(rev(&fixture.remote, "review/topic"), theirs.to_string());
+}
+
+#[test]
+fn git_workflow_force_push_refuses_a_local_branch_that_moved_after_the_preview() {
+    let fixture = published();
+    let (local, published) = rewritten_topic(&fixture);
+    fixture.repo.write("later.txt", "later\n").unwrap();
+    fixture.repo.commit_all("Later work").unwrap();
+    let result = run(&fixture.repo, lease_push(local, published));
+    assert!(matches!(result, Err(GitError::Invalid(_))), "{result:?}");
+    assert_eq!(rev(&fixture.remote, "review/topic"), published.to_string());
+
+    fixture
+        .repo
+        .git(&["reset", "-q", "--hard", &local.to_string()])
+        .unwrap();
+    fixture
+        .repo
+        .git(&["config", "remote.origin.mirror", "true"])
+        .unwrap();
+    let result = run(&fixture.repo, lease_push(local, published));
+    assert!(matches!(result, Err(GitError::Invalid(_))), "{result:?}");
+    assert_eq!(rev(&fixture.remote, "review/topic"), published.to_string());
+}
