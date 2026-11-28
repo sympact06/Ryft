@@ -2,6 +2,24 @@
 
 Ryft's changes in each release, written by script/changelog.sh from the commit history. Ryft shows them in What's New.
 
+## 0.1.8 - 2026-11-29
+
+### New
+
+- Share anonymous usage data to help improve Ryft
+- Add Force Push with Lease for rewritten branches
+- Add Restore This Version to file history
+- Compare branches from their merge base
+- Add Recover from Reflog to create a branch where HEAD was
+- Choose how to merge: fast-forward only, merge commit or squash
+
+### Changed
+
+- Speed up opening a file's diff
+- Speed up the commit graph in large repositories
+- Poll GitHub less often and share its requests between tabs
+- Load restored tabs one at a time, starting with the shown one
+
 ## 0.1.7 - 2026-11-27
 
 ### New

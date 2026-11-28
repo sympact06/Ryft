@@ -6434,7 +6434,7 @@ dependencies = [
 
 [[package]]
 name = "ryft"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6462,7 +6462,7 @@ dependencies = [
 
 [[package]]
 name = "ryft_config"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "directories",
  "keyring",
@@ -6476,7 +6476,7 @@ dependencies = [
 
 [[package]]
 name = "ryft_git"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "git2",
  "ryft_git",
@@ -6490,7 +6490,7 @@ dependencies = [
 
 [[package]]
 name = "ryft_github"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "ryft_github",
  "serde",
@@ -6502,14 +6502,14 @@ dependencies = [
 
 [[package]]
 name = "ryft_graph"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "smallvec",
 ]
 
 [[package]]
 name = "ryft_telemetry"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "chrono",
  "ryft_github",
