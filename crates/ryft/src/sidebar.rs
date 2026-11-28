@@ -590,9 +590,13 @@ impl Sidebar {
                     this.rebuild(true, cx);
                 }
             }),
-            cx.subscribe(&tree, |this, _, event: &TreeEvent, _| match event {
+            cx.subscribe(&tree, |this, _, event: &TreeEvent, cx| match event {
                 TreeEvent::Expanded(id) => {
                     this.collapsed.remove(id);
+                    if id == SECTION_PULLS || id == SECTION_ISSUES {
+                        this.github
+                            .update(cx, |github, cx| github.refresh_lists_if_stale(cx));
+                    }
                 }
                 TreeEvent::Collapsed(id) => {
                     this.collapsed.insert(id.clone());

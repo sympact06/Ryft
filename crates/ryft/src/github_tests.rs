@@ -892,3 +892,136 @@ async fn a_sign_in_without_the_key_scope_asks_to_sign_in_again(cx: &mut TestAppC
     })
     .await;
 }
+
+const RUNS_PATH: &str = "/repos/acme/widgets/actions/runs?";
+const PULLS_PATH: &str = "/repos/acme/widgets/pulls?";
+const ISSUES_PATH: &str = "/repos/acme/widgets/issues?";
+
+fn count_requests(server: &MockServer, prefix: &str) -> usize {
+    server
+        .requests()
+        .iter()
+        .filter(|request| request.method == "GET" && request.path.starts_with(prefix))
+        .count()
+}
+
+/// The acme/widgets API with a workflow run that is still in progress.
+fn running_api(request: &Recorded, head: &str) -> Reply {
+    if request.path.starts_with(RUNS_PATH) {
+        let running = run_json(head)
+            .replace(r#""status":"completed""#, r#""status":"in_progress""#)
+            .replace(r#""conclusion":"failure""#, r#""conclusion":null"#);
+        return reply(
+            200,
+            &format!(r#"{{"total_count":1,"workflow_runs":[{running}]}}"#),
+        );
+    }
+    repository_api(request, head)
+}
+
+#[gpui_kit::test]
+async fn polling_a_running_workflow_fetches_only_runs(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let config_dir = tempfile::tempdir().unwrap();
+    cx.update(|cx| init_test_app(config_dir.path(), cx));
+    let repo = TestRepo::new().unwrap();
+    repo.write("a.txt", "one\n").unwrap();
+    let head = repo.commit_all("Add widgets").unwrap().to_string();
+    repo.git(&["remote", "add", "origin", REMOTE_URL]).unwrap();
+    let server =
+        Arc::new(MockServer::start(move |request, _| running_api(request, &head)).unwrap());
+    cx.update(|cx| sign_in_as_octo(&server, cx));
+
+    let (handle, _workspace) = open_workspace(&repo, cx);
+    cx.wait_for(handle, TIMEOUT, |window, _| {
+        window.try_find(keyed_id("branch-item", "pr:7")).is_some()
+            && window
+                .try_find(keyed_id("branch-item", "run:101"))
+                .is_some()
+    })
+    .await;
+    let pulls = count_requests(&server, PULLS_PATH);
+    let issues = count_requests(&server, ISSUES_PATH);
+    for tick in 1..=3 {
+        let runs = count_requests(&server, RUNS_PATH);
+        cx.executor().advance_clock(Duration::from_secs(10));
+        let poll_server = server.clone();
+        cx.wait_for(handle, TIMEOUT, move |_, _| {
+            count_requests(&poll_server, RUNS_PATH) > runs
+        })
+        .await;
+        assert_eq!(count_requests(&server, PULLS_PATH), pulls, "tick {tick}");
+        assert_eq!(count_requests(&server, ISSUES_PATH), issues, "tick {tick}");
+    }
+}
+
+#[gpui_kit::test]
+async fn tabs_of_one_github_repository_share_requests(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let config_dir = tempfile::tempdir().unwrap();
+    cx.update(|cx| init_test_app(config_dir.path(), cx));
+    let repos: Vec<TestRepo> = (0..2)
+        .map(|ix| {
+            let repo = TestRepo::new().unwrap();
+            repo.write("a.txt", &format!("{ix}\n")).unwrap();
+            repo.commit_all("Add widgets").unwrap();
+            repo.git(&["remote", "add", "origin", REMOTE_URL]).unwrap();
+            repo
+        })
+        .collect();
+    let head = repos[0].head().unwrap().to_string();
+    let server =
+        Arc::new(MockServer::start(move |request, _| repository_api(request, &head)).unwrap());
+    cx.update(|cx| sign_in_as_octo(&server, cx));
+
+    let (handle, workspace) = open_workspace(&repos[0], cx);
+    cx.wait_for(handle, TIMEOUT, |window, _| {
+        window.try_find(keyed_id("branch-item", "pr:7")).is_some()
+    })
+    .await;
+    let second = repos[1].workdir().to_path_buf();
+    cx.update_window(handle, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.open_path(second, window, cx))
+    })
+    .unwrap();
+    cx.wait_for(handle, TIMEOUT, |window, cx| {
+        workspace.read(cx).tab_count() == 2
+            && workspace
+                .read(cx)
+                .repository()
+                .is_some_and(|repository| repository.read(cx).workdir() == repos[1].workdir())
+            && window.try_find(keyed_id("branch-item", "pr:7")).is_some()
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(Box::new(crate::PreviousTab), cx)
+    })
+    .unwrap();
+    cx.wait_for(handle, TIMEOUT, |window, cx| {
+        workspace
+            .read(cx)
+            .repository()
+            .is_some_and(|repository| repository.read(cx).workdir() == repos[0].workdir())
+            && window.try_find(keyed_id("branch-item", "pr:7")).is_some()
+    })
+    .await;
+
+    let githubs = cx.update(|cx| workspace.read(cx).tab_githubs());
+    for github in &githubs {
+        cx.update(|cx| {
+            let github = github.read(cx);
+            assert_eq!(github.pulls().len(), 1);
+            assert_eq!(github.issues().len(), 1);
+            assert_eq!(github.runs().len(), 1);
+        });
+    }
+    assert_eq!(count_requests(&server, RUNS_PATH), 1);
+    assert_eq!(count_requests(&server, PULLS_PATH), 1);
+    assert_eq!(count_requests(&server, ISSUES_PATH), 1);
+    let repository_requests = server
+        .requests()
+        .iter()
+        .filter(|request| request.path == "/repos/acme/widgets")
+        .count();
+    assert_eq!(repository_requests, 1);
+}

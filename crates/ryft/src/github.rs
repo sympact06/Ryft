@@ -3,7 +3,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui_kit::component::{
@@ -45,9 +45,18 @@ use crate::{
 /// Ryft's GitHub OAuth app; device flow needs only the public client id.
 pub const CLIENT_ID: &str = "Ov23li9RYKggXBn0YVkN";
 pub const HOST: &str = "github.com";
+/// How often the shown tab checks whether its GitHub data is due.
 const POLL_TICK: Duration = Duration::from_secs(10);
-/// Without running workflows, refresh every `IDLE_TICKS` poll ticks.
-const IDLE_TICKS: u32 = 6;
+/// Workflow runs reload every tick while one runs, else this often.
+const RUNS_IDLE_INTERVAL: Duration = Duration::from_secs(60);
+/// Pull requests and issues change less often than runs, and pushes, the
+/// Refresh command and opening the lists reload them in between.
+const LISTS_INTERVAL: Duration = Duration::from_secs(180);
+/// A tab shown again, or a list opened, reuses data fetched this recently.
+const RECENT: Duration = Duration::from_secs(60);
+/// Polls reuse data another tab of the same GitHub repository fetched this
+/// recently: less than a tick, so a tab's own polling never skips a tick.
+const POLL_REUSE: Duration = Duration::from_secs(5);
 const TOKEN_SCOPES_URL: &str = "https://github.com/settings/tokens/new?scopes=repo,workflow,read:org,user:email,write:ssh_signing_key,write:gpg_key&description=Ryft";
 
 type Shared<T> = Arc<Mutex<T>>;
@@ -130,8 +139,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// App-wide GitHub state: endpoints, avatars, resolved SSH host aliases and
-/// the clone dialog's repository lists.
+/// App-wide GitHub state: endpoints, avatars, resolved SSH host aliases, the
+/// clone dialog's repository lists and the data tabs share.
 pub struct GitHubServices {
     pub endpoints: Endpoints,
     avatar_directory: PathBuf,
@@ -144,6 +153,7 @@ pub struct GitHubServices {
     repository_directory: PathBuf,
     /// By GitHub login.
     repository_lists: HashMap<String, Entity<RepositoryList>>,
+    feeds: Option<Entity<GitHubFeeds>>,
 }
 
 impl GitHubServices {
@@ -170,6 +180,7 @@ impl GitHubServices {
             signing_key_additions: 0,
             repository_directory: cache_directory.join("repositories"),
             repository_lists: HashMap::new(),
+            feeds: None,
         }
     }
 
@@ -186,6 +197,193 @@ impl GitHubServices {
 /// signed with that key may change.
 pub fn note_signing_key_added(cx: &mut App) {
     cx.global_mut::<AppServices>().github.signing_key_additions += 1;
+}
+
+/// The app's shared GitHub data cache, created at startup.
+pub fn feeds(cx: &mut App) -> Entity<GitHubFeeds> {
+    if let Some(feeds) = &AppServices::global(cx).github.feeds {
+        return feeds.clone();
+    }
+    let feeds = cx.new(|_| GitHubFeeds::default());
+    cx.global_mut::<AppServices>().github.feeds = Some(feeds.clone());
+    feeds
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FeedKind {
+    /// Workflow runs, which change while they run.
+    Runs,
+    /// Pull requests, issues and the default branch.
+    Lists,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FeedKey {
+    pub login: String,
+    pub slug: RepoSlug,
+    pub kind: FeedKind,
+}
+
+pub struct Lists {
+    pub pulls: Vec<PullRequest>,
+    pub issues: Vec<Issue>,
+    pub default_branch: String,
+}
+
+#[derive(Clone)]
+pub enum FeedData {
+    Runs(Arc<Vec<WorkflowRun>>),
+    Lists(Arc<Lists>),
+}
+
+#[derive(Clone)]
+pub struct FeedError {
+    pub unauthorized: bool,
+    pub message: SharedString,
+}
+
+#[derive(Clone)]
+pub struct FeedResult {
+    /// When the request started, so data counts as no newer than that.
+    pub started: Instant,
+    /// Counts the feed's results, so each tab applies each one once.
+    pub version: u64,
+    pub outcome: Result<FeedData, FeedError>,
+}
+
+#[derive(Default)]
+struct Feed {
+    latest: Option<FeedResult>,
+    /// When the request in flight started.
+    in_flight: Option<Instant>,
+    /// Someone asked for data newer than the request in flight: ask again
+    /// with these credentials once it ends.
+    again: Option<Credentials>,
+    task: Option<Task<()>>,
+}
+
+/// GitHub data shared by the tabs that show the same GitHub repository as
+/// the same account, such as clones or worktrees of it: they ask GitHub
+/// once, and a request in flight answers everyone who asks meanwhile.
+#[derive(Default)]
+pub struct GitHubFeeds {
+    feeds: HashMap<FeedKey, Feed>,
+}
+
+impl GitHubFeeds {
+    pub fn result(&self, key: &FeedKey) -> Option<&FeedResult> {
+        self.feeds.get(key)?.latest.as_ref()
+    }
+
+    pub fn in_flight(&self, key: &FeedKey) -> bool {
+        self.feeds
+            .get(key)
+            .is_some_and(|feed| feed.in_flight.is_some())
+    }
+
+    /// Fetches `key` unless a successful result started at most `max_age`
+    /// ago exists, or a request in flight started that recently.
+    pub fn request(
+        &mut self,
+        key: FeedKey,
+        credentials: Credentials,
+        max_age: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        let now = cx.background_executor().now();
+        let recent = |started: Instant| now.duration_since(started) <= max_age;
+        let feed = self.feeds.entry(key.clone()).or_default();
+        if let Some(started) = feed.in_flight {
+            if !recent(started) {
+                feed.again = Some(credentials);
+            }
+            return;
+        }
+        if feed
+            .latest
+            .as_ref()
+            .is_some_and(|result| result.outcome.is_ok() && recent(result.started))
+        {
+            return;
+        }
+        self.start(key, credentials, cx);
+    }
+
+    fn start(&mut self, key: FeedKey, credentials: Credentials, cx: &mut Context<Self>) {
+        let started = cx.background_executor().now();
+        let feed = self.feeds.entry(key.clone()).or_default();
+        // The default branch rarely changes; ask for it only once.
+        let default_branch = match &feed.latest {
+            Some(FeedResult {
+                outcome: Ok(FeedData::Lists(lists)),
+                ..
+            }) => Some(lists.default_branch.clone()),
+            _ => None,
+        };
+        let kind = key.kind;
+        let slug = key.slug.clone();
+        let fetch = cx
+            .background_spawn(async move { fetch_feed(kind, &credentials, &slug, default_branch) });
+        feed.in_flight = Some(started);
+        feed.task = Some(cx.spawn(async move |this, cx| {
+            let outcome = fetch.await.map_err(|error| FeedError {
+                unauthorized: matches!(error, GitHubError::Unauthorized),
+                message: error.to_string().into(),
+            });
+            this.update(cx, |this, cx| this.finish(key, started, outcome, cx))
+                .log_err();
+        }));
+        cx.notify();
+    }
+
+    fn finish(
+        &mut self,
+        key: FeedKey,
+        started: Instant,
+        outcome: Result<FeedData, FeedError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(feed) = self.feeds.get_mut(&key) else {
+            return;
+        };
+        let version = feed.latest.as_ref().map_or(0, |result| result.version) + 1;
+        feed.latest = Some(FeedResult {
+            started,
+            version,
+            outcome,
+        });
+        feed.in_flight = None;
+        if let Some(credentials) = feed.again.take() {
+            self.start(key, credentials, cx);
+        }
+        cx.notify();
+    }
+}
+
+fn fetch_feed(
+    kind: FeedKind,
+    credentials: &Credentials,
+    slug: &RepoSlug,
+    default_branch: Option<String>,
+) -> Result<FeedData, GitHubError> {
+    let client = credentials.client()?;
+    match kind {
+        FeedKind::Runs => Ok(FeedData::Runs(Arc::new(client.workflow_runs(slug)?))),
+        FeedKind::Lists => {
+            let pulls = client.pull_requests(slug)?;
+            // Repositories can turn issues off; that isn't an error worth showing.
+            let issues = client.issues(slug).log_err().unwrap_or_default();
+            let default_branch = match default_branch {
+                Some(branch) => branch,
+                None => client.repository(slug)?.default_branch,
+            };
+            Ok(FeedData::Lists(Arc::new(Lists {
+                pulls,
+                issues,
+                default_branch,
+            })))
+        }
+    }
 }
 
 fn keychain_error(error: ConfigError) -> GitHubError {
@@ -486,9 +684,11 @@ fn download_avatar(directory: &Path, login: &str, url: &str) -> Result<PathBuf, 
     })
 }
 
-/// Downloads avatars of signed-in profiles that aren't cached yet, such as
-/// after moving the configuration to another machine.
+/// Creates the shared GitHub data cache, and downloads avatars of signed-in
+/// profiles that aren't cached yet, such as after moving the configuration
+/// to another machine.
 pub fn init(cx: &mut App) {
+    feeds(cx);
     let services = AppServices::global(cx);
     let missing: Vec<GitHubAccount> = services
         .profiles
@@ -1054,7 +1254,8 @@ pub enum GitHubEvent {
 }
 
 /// The GitHub side of an open repository: its remote on github.com, pull
-/// requests, Actions runs and per-commit check states.
+/// requests, Actions runs and per-commit check states. Only the shown tab
+/// polls; the data comes from the app's shared `GitHubFeeds`.
 pub struct GitHubRepository {
     repository: Entity<Repository>,
     remote: Option<GitHubRemote>,
@@ -1083,48 +1284,46 @@ pub struct GitHubRepository {
     branch_verification_task: Task<()>,
     signing_key_additions: u64,
     default_branch: Option<String>,
+    /// A request for this tab's runs or lists is in flight.
     loading: bool,
     loaded: bool,
-    error: Option<SharedString>,
+    runs_error: Option<SharedString>,
+    lists_error: Option<SharedString>,
     jobs: HashMap<u64, JobsState>,
     log: Option<LogState>,
     version: u64,
-    generation: u64,
-    ticks: u32,
+    feeds: Entity<GitHubFeeds>,
+    /// The versions of the shared runs and lists results last applied.
+    applied_runs: u64,
+    applied_lists: u64,
+    /// When the requests behind the applied runs and lists started.
+    runs_fetched: Option<Instant>,
+    lists_fetched: Option<Instant>,
+    /// The selection last seen, so opening a pull request or issue reloads
+    /// stale lists once.
+    last_selection: Option<Selection>,
+    /// When the remote or account last changed: failures from before then
+    /// aren't shown.
+    cleared_at: Option<Instant>,
+    shown: bool,
     detect_task: Task<()>,
-    refresh_task: Task<()>,
     jobs_task: Task<()>,
     log_task: Task<()>,
-    _poll_task: Task<()>,
+    poll_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<GitHubEvent> for GitHubRepository {}
 
 impl GitHubRepository {
+    /// Creates the GitHub side of a hidden tab: `show` starts polling.
     pub fn new(repository: Entity<Repository>, cx: &mut Context<Self>) -> Self {
+        let feeds = feeds(cx);
         let subscriptions = vec![
             cx.observe(&repository, |this, _, cx| this.sync(cx)),
             cx.observe_global::<AppServices>(|this, cx| this.sync(cx)),
+            cx.observe(&feeds, |this, _, cx| this.apply_feeds(cx)),
         ];
-        let poll_task = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(POLL_TICK).await;
-                let polled = this.update(cx, |this, cx| {
-                    this.ticks += 1;
-                    let busy = this
-                        .runs
-                        .iter()
-                        .any(|run| run.state() == CheckState::Pending);
-                    if this.loaded && (busy || this.ticks % IDLE_TICKS == 0) {
-                        this.refresh(cx);
-                    }
-                });
-                if polled.is_err() {
-                    return;
-                }
-            }
-        });
         let mut github = Self {
             repository,
             remote: None,
@@ -1148,21 +1347,82 @@ impl GitHubRepository {
             default_branch: None,
             loading: false,
             loaded: false,
-            error: None,
+            runs_error: None,
+            lists_error: None,
             jobs: HashMap::new(),
             log: None,
             version: 0,
-            generation: 0,
-            ticks: 0,
+            feeds,
+            applied_runs: 0,
+            applied_lists: 0,
+            runs_fetched: None,
+            lists_fetched: None,
+            last_selection: None,
+            cleared_at: None,
+            shown: false,
             detect_task: Task::ready(()),
-            refresh_task: Task::ready(()),
             jobs_task: Task::ready(()),
             log_task: Task::ready(()),
-            _poll_task: poll_task,
+            poll_task: Task::ready(()),
             _subscriptions: subscriptions,
         };
         github.sync(cx);
         github
+    }
+
+    /// Starts polling when the tab is shown, and catches up on what changed
+    /// while it was hidden.
+    pub fn show(&mut self, cx: &mut Context<Self>) {
+        if self.shown {
+            return;
+        }
+        self.shown = true;
+        self.poll_task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL_TICK).await;
+                if this.update(cx, |this, cx| this.poll(cx)).is_err() {
+                    return;
+                }
+            }
+        });
+        let refs_changed = self.loaded
+            && self
+                .repository
+                .read(cx)
+                .snapshot()
+                .is_some_and(|snapshot| snapshot.refs_fingerprint != self.refs_fingerprint);
+        if refs_changed {
+            self.refresh(cx);
+        } else {
+            self.refresh_feeds(Some(POLL_TICK), Some(RECENT), cx);
+        }
+    }
+
+    /// Stops polling while the tab is hidden.
+    pub fn hide(&mut self) {
+        self.shown = false;
+        self.poll_task = Task::ready(());
+    }
+
+    /// One poll tick: runs while one runs, else once a minute; pull
+    /// requests and issues every few minutes.
+    pub(crate) fn poll(&mut self, cx: &mut Context<Self>) {
+        if !self.shown || self.sign_in_rejected {
+            return;
+        }
+        let now = cx.background_executor().now();
+        let due = |fetched: Option<Instant>, interval: Duration| {
+            fetched.is_none_or(|fetched| now.duration_since(fetched) >= interval)
+        };
+        let busy = self
+            .runs
+            .iter()
+            .any(|run| run.state() == CheckState::Pending);
+        let runs = (busy || due(self.runs_fetched, RUNS_IDLE_INTERVAL)).then_some(POLL_REUSE);
+        let lists = due(self.lists_fetched, LISTS_INTERVAL).then_some(POLL_REUSE);
+        if runs.is_some() || lists.is_some() {
+            self.refresh_feeds(runs, lists, cx);
+        }
     }
 
     pub fn remote(&self) -> Option<&GitHubRemote> {
@@ -1447,7 +1707,7 @@ impl GitHubRepository {
     }
 
     pub fn error(&self) -> Option<&SharedString> {
-        self.error.as_ref()
+        self.runs_error.as_ref().or(self.lists_error.as_ref())
     }
 
     /// Bumped whenever pull requests, runs or the connection state change.
@@ -1497,15 +1757,9 @@ impl GitHubRepository {
         let account_changed = account_key != self.account_key;
         if account_changed {
             self.account_key = account_key;
-            self.pulls.clear();
-            self.runs.clear();
-            self.checks = Arc::default();
-            self.verifications.clear();
-            self.branch_verification_head = None;
+            self.clear_feeds(cx);
             self.jobs.clear();
             self.log = None;
-            self.loaded = false;
-            self.error = None;
             self.sign_in_rejected = false;
             self.changed(cx);
         }
@@ -1513,21 +1767,34 @@ impl GitHubRepository {
             self.remotes_key = Some(remotes.clone());
             self.detect_remote(remotes, cx);
         } else if account_changed {
-            self.refresh(cx);
-        } else if snapshot.refs_fingerprint != self.refs_fingerprint && self.loaded {
-            self.refs_fingerprint = snapshot.refs_fingerprint;
-            // Commits GitHub didn't have may have been pushed since.
-            self.verifications
-                .retain(|_, verification| verification.is_some());
+            if self.shown {
+                self.refresh(cx);
+            } else {
+                self.apply_feeds(cx);
+            }
+        } else if self.shown && snapshot.refs_fingerprint != self.refs_fingerprint && self.loaded {
             self.refresh(cx);
         }
         if signing_key_additions != self.signing_key_additions {
             self.signing_key_additions = signing_key_additions;
             self.verifications.clear();
             self.branch_verification_head = None;
-            self.load_branch_verifications(cx);
+            if self.shown {
+                self.load_branch_verifications(cx);
+            }
         }
-        self.load_selected_verification(cx);
+        if self.shown {
+            self.load_selected_verification(cx);
+        }
+        if selection != self.last_selection {
+            self.last_selection = selection;
+            if matches!(
+                selection,
+                Some(Selection::PullRequest(_) | Selection::Issue(_))
+            ) {
+                self.refresh_lists_if_stale(cx);
+            }
+        }
         if let Some(Selection::WorkflowRun(run_id)) = selection
             && !self.jobs.contains_key(&run_id)
         {
@@ -1564,56 +1831,153 @@ impl GitHubRepository {
             this.update(cx, |this, cx| {
                 if this.remote != remote {
                     this.remote = remote;
-                    this.default_branch = None;
-                    this.pulls.clear();
-                    this.runs.clear();
-                    this.checks = Arc::default();
-                    this.verifications.clear();
-                    this.branch_verification_head = None;
-                    this.loaded = false;
+                    this.clear_feeds(cx);
                     this.changed(cx);
                 }
-                this.refresh(cx);
+                if this.shown {
+                    this.refresh_feeds(Some(POLL_TICK), Some(RECENT), cx);
+                } else {
+                    this.apply_feeds(cx);
+                }
             })
             .log_err();
         });
     }
 
+    /// Forgets the GitHub data of the previous remote or account.
+    fn clear_feeds(&mut self, cx: &App) {
+        self.default_branch = None;
+        self.pulls.clear();
+        self.issues.clear();
+        self.runs.clear();
+        self.checks = Arc::default();
+        self.verifications.clear();
+        self.branch_verification_head = None;
+        self.loaded = false;
+        self.runs_error = None;
+        self.lists_error = None;
+        self.applied_runs = 0;
+        self.applied_lists = 0;
+        self.runs_fetched = None;
+        self.lists_fetched = None;
+        self.cleared_at = Some(cx.background_executor().now());
+    }
+
+    /// Reloads runs, pull requests and issues from GitHub.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let (Some(remote), Some(credentials)) = (self.remote.clone(), Credentials::active(cx))
-        else {
-            return;
-        };
-        if let Some(snapshot) = self.repository.read(cx).snapshot() {
+        // Commits GitHub didn't have may have been pushed since.
+        self.verifications
+            .retain(|_, verification| verification.is_some());
+        self.refresh_feeds(Some(Duration::ZERO), Some(Duration::ZERO), cx);
+    }
+
+    /// Reloads pull requests and issues of the shown tab when they are
+    /// older than a minute, as when opening one of them.
+    pub fn refresh_lists_if_stale(&mut self, cx: &mut Context<Self>) {
+        if self.shown {
+            self.refresh_feeds(None, Some(RECENT), cx);
+        }
+    }
+
+    /// Requests the runs and the lists unless the shared data is at most as
+    /// old as the given ages; `None` leaves that feed alone.
+    fn refresh_feeds(
+        &mut self,
+        runs: Option<Duration>,
+        lists: Option<Duration>,
+        cx: &mut Context<Self>,
+    ) {
+        if lists.is_some()
+            && let Some(snapshot) = self.repository.read(cx).snapshot()
+        {
             self.refs_fingerprint = snapshot.refs_fingerprint;
         }
-        self.generation += 1;
-        let generation = self.generation;
-        self.loading = true;
-        let need_default = self.default_branch.is_none();
-        let task = cx.background_spawn(async move {
-            let client = credentials.client()?;
-            let runs = client.workflow_runs(&remote.slug)?;
-            let pulls = client.pull_requests(&remote.slug)?;
-            // Repositories can turn issues off; that isn't an error worth showing.
-            let issues = client.issues(&remote.slug).log_err().unwrap_or_default();
-            let default_branch = if need_default {
-                Some(client.repository(&remote.slug)?.default_branch)
-            } else {
-                None
-            };
-            Ok::<_, GitHubError>((runs, pulls, issues, default_branch))
-        });
-        self.refresh_task = cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| {
-                if this.generation != generation {
-                    return;
-                }
-                this.loading = false;
-                match result {
-                    Ok((runs, pulls, issues, default_branch)) => {
-                        this.checks = Arc::new(
+        if let Some(max_age) = runs {
+            self.request_feed(FeedKind::Runs, max_age, cx);
+        }
+        if let Some(max_age) = lists {
+            self.request_feed(FeedKind::Lists, max_age, cx);
+        }
+        self.apply_feeds(cx);
+        self.load_branch_verifications(cx);
+        self.load_selected_verification(cx);
+        cx.notify();
+    }
+
+    fn feed_key(&self, kind: FeedKind) -> Option<FeedKey> {
+        Some(FeedKey {
+            login: self.account_key.as_ref()?.1.clone(),
+            slug: self.remote.as_ref()?.slug.clone(),
+            kind,
+        })
+    }
+
+    fn request_feed(&mut self, kind: FeedKind, max_age: Duration, cx: &mut Context<Self>) {
+        let (Some(key), Some(credentials)) = (self.feed_key(kind), Credentials::active(cx)) else {
+            return;
+        };
+        self.feeds
+            .update(cx, |feeds, cx| feeds.request(key, credentials, max_age, cx));
+    }
+
+    /// Takes the shared results this tab hasn't applied yet.
+    fn apply_feeds(&mut self, cx: &mut Context<Self>) {
+        let feeds = self.feeds.read(cx);
+        let keys = [
+            self.feed_key(FeedKind::Runs),
+            self.feed_key(FeedKind::Lists),
+        ];
+        let loading = keys.iter().flatten().any(|key| feeds.in_flight(key));
+        let results: Vec<(FeedKind, FeedResult)> = keys
+            .iter()
+            .flatten()
+            .filter_map(|key| {
+                let applied = match key.kind {
+                    FeedKind::Runs => self.applied_runs,
+                    FeedKind::Lists => self.applied_lists,
+                };
+                let result = feeds.result(key)?;
+                // A failure from before a new sign-in or remote says nothing
+                // about them.
+                let current = result.outcome.is_ok()
+                    || self
+                        .cleared_at
+                        .is_none_or(|cleared| result.started >= cleared);
+                (result.version > applied && current).then(|| (key.kind, result.clone()))
+            })
+            .collect();
+        let loading_changed = loading != self.loading;
+        self.loading = loading;
+        if results.is_empty() {
+            if loading_changed {
+                cx.notify();
+            }
+            return;
+        }
+        for (kind, result) in results {
+            self.apply_result(kind, result, cx);
+        }
+        self.changed(cx);
+    }
+
+    fn apply_result(&mut self, kind: FeedKind, result: FeedResult, cx: &mut Context<Self>) {
+        match kind {
+            FeedKind::Runs => {
+                self.applied_runs = result.version;
+                self.runs_fetched = Some(result.started);
+            }
+            FeedKind::Lists => {
+                self.applied_lists = result.version;
+                self.lists_fetched = Some(result.started);
+            }
+        }
+        match result.outcome {
+            Ok(data) => {
+                self.loaded = true;
+                self.sign_in_rejected = false;
+                match data {
+                    FeedData::Runs(runs) => {
+                        self.checks = Arc::new(
                             ryft_github::commit_checks(&runs)
                                 .into_iter()
                                 .filter_map(|(sha, checks)| {
@@ -1621,35 +1985,36 @@ impl GitHubRepository {
                                 })
                                 .collect(),
                         );
-                        this.notify_finished_runs(&runs, cx);
-                        this.runs = runs;
-                        this.pulls = pulls;
-                        this.issues = issues;
-                        if default_branch.is_some() {
-                            this.default_branch = default_branch;
-                        }
-                        this.loaded = true;
-                        this.error = None;
-                        this.sign_in_rejected = false;
-                        this.refresh_selected_jobs(cx);
-                        if let Some(Selection::PullRequest(number)) =
-                            this.repository.read(cx).selection()
-                        {
-                            this.load_pull_detail(number, cx);
+                        self.notify_finished_runs(&runs, cx);
+                        self.runs = runs.as_ref().clone();
+                        self.runs_error = None;
+                        // Hidden tabs ask GitHub nothing.
+                        if self.shown {
+                            self.refresh_selected_jobs(cx);
                         }
                     }
-                    Err(error) => {
-                        this.sign_in_rejected = matches!(error, GitHubError::Unauthorized);
-                        this.error = Some(error.to_string().into());
+                    FeedData::Lists(lists) => {
+                        self.pulls = lists.pulls.clone();
+                        self.issues = lists.issues.clone();
+                        self.default_branch = Some(lists.default_branch.clone());
+                        self.lists_error = None;
+                        if self.shown
+                            && let Some(Selection::PullRequest(number)) =
+                                self.repository.read(cx).selection()
+                        {
+                            self.load_pull_detail(number, cx);
+                        }
                     }
                 }
-                this.changed(cx);
-            })
-            .log_err();
-        });
-        self.load_branch_verifications(cx);
-        self.load_selected_verification(cx);
-        cx.notify();
+            }
+            Err(error) => {
+                self.sign_in_rejected = error.unauthorized;
+                match kind {
+                    FeedKind::Runs => self.runs_error = Some(error.message),
+                    FeedKind::Lists => self.lists_error = Some(error.message),
+                }
+            }
+        }
     }
 
     /// Asks GitHub for its verdict on the selected commit's signature, once.
@@ -1874,7 +2239,7 @@ impl GitHubRepository {
                     }),
                 }
                 this.jobs.remove(&run_id);
-                this.refresh(cx);
+                this.refresh_feeds(Some(Duration::ZERO), None, cx);
             })
             .log_err();
         })
