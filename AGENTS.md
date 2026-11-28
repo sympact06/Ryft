@@ -2,6 +2,16 @@
 
 Follow [CONTRIBUTING.md](CONTRIBUTING.md): its setup, checks, code style and tests apply to agents too.
 
+## Never start the app
+
+Don't launch Ryft on the user's machine: no `cargo run -p ryft`, no `target/*/ryft` or `Ryft.app` binary, no `open`, not even briefly for a measurement. Every launch opens windows on the user's screen and can raise keychain password prompts. Verify and measure headless instead:
+
+- UI behavior: `#[gpui_kit::test]` tests with `workspace::tests::init_test_app` and `open_workspace`.
+- Layout: the offscreen screenshot harness in `crates/ryft/tests/screenshots.rs`.
+- Performance: tests or `#[ignore]`d benchmarks that time the code itself and count loads, watchers or requests; report what can't be measured that way as not measured.
+
+Tests that run the `ryft` binary as the askpass or editor helper (`CARGO_BIN_EXE_ryft` in helper mode) are fine; they open no window.
+
 ## Commits
 
 Commit subjects become the lines of What's New and the release notes (`script/changelog.sh` builds `CHANGELOG.md` from them), so the rules in [Commits](CONTRIBUTING.md#commits) are strict:
