@@ -84,6 +84,8 @@ use crate::{
 const DEFAULT_SIDEBAR_WIDTH: f32 = 260.;
 const DEFAULT_DETAIL_WIDTH: f32 = 400.;
 const TAB_MIN_WIDTH: f32 = 140.;
+/// How many hidden tabs read their repository at the same time.
+const HIDDEN_TAB_LOADS: usize = 1;
 
 static FALLBACK_PROFILE: LazyLock<Profile> = LazyLock::new(|| Profile {
     id: String::new(),
@@ -1059,6 +1061,22 @@ impl Workspace {
         self.projects.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn tab_repositories(&self) -> Vec<Entity<Repository>> {
+        self.projects
+            .iter()
+            .map(|project| project.repository.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tab_githubs(&self) -> Vec<Entity<GitHubRepository>> {
+        self.projects
+            .iter()
+            .map(|project| project.github.clone())
+            .collect()
+    }
+
     /// Opens `path` in a new tab, or shows the tab it is already open in.
     pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.open_paths(vec![path], Some(0), window, cx)
@@ -1133,7 +1151,7 @@ impl Workspace {
             return ix;
         }
         let workdir = location.workdir.clone();
-        let repository = cx.new(|cx| Repository::new(location, true, cx));
+        let repository = cx.new(|cx| Repository::new(location, cx));
         let github = cx.new(|cx| GitHubRepository::new(repository.clone(), cx));
         let log_view = cx.new(|cx| LogView::new(github.clone(), cx));
         let file_view = cx.new(|cx| FileView::new(repository.clone(), cx));
@@ -1159,6 +1177,7 @@ impl Workspace {
                         cx.notify();
                     });
                 }
+                this.load_hidden_tabs(cx);
                 cx.notify()
             }),
             cx.subscribe_in(
@@ -1237,17 +1256,61 @@ impl Workspace {
         ix
     }
 
-    /// Shows tab `ix` and focuses its graph.
+    /// Shows tab `ix` and focuses its graph. Only the shown tab is watched
+    /// and polls GitHub; the one it replaces stops.
     fn activate_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.projects.get(ix) else {
             return;
         };
-        self.active = Some(ix);
-        window.set_window_title(&format!("{} — Ryft", project.repository.read(cx).name()));
+        let (repository, github) = (project.repository.clone(), project.github.clone());
         let graph_focus = project.graph.read(cx).focus_handle().clone();
+        if let Some(previous) = self
+            .active
+            .filter(|active| *active != ix)
+            .and_then(|active| self.projects.get(active))
+        {
+            previous
+                .repository
+                .update(cx, |repository, _| repository.hide());
+            previous.github.update(cx, |github, _| github.hide());
+        }
+        self.active = Some(ix);
+        repository.update(cx, |repository, cx| repository.show(cx));
+        github.update(cx, |github, cx| github.show(cx));
+        window.set_window_title(&format!("{} — Ryft", repository.read(cx).name()));
         graph_focus.focus(window, cx);
         self.save_tabs(cx);
+        self.load_hidden_tabs(cx);
         cx.notify();
+    }
+
+    /// Reads hidden tabs one at a time once the shown tab's history is
+    /// ready: restoring many tabs doesn't hold up the one in front, and
+    /// switching to the others later needs only a refresh. One at a time
+    /// leaves the other cores to the shown tab's scrolling and diffs.
+    fn load_hidden_tabs(&mut self, cx: &mut Context<Self>) {
+        if self
+            .repository()
+            .is_some_and(|repository| !repository.read(cx).is_loaded())
+        {
+            return;
+        }
+        let mut loading = self
+            .projects
+            .iter()
+            .filter(|project| project.repository.read(cx).is_loading())
+            .count();
+        for project in &self.projects {
+            if loading >= HIDDEN_TAB_LOADS {
+                break;
+            }
+            if !project.repository.read(cx).load_started() {
+                project
+                    .repository
+                    .update(cx, |repository, cx| repository.load_in_background(cx));
+                loading += 1;
+            }
+        }
     }
 
     /// Closes tab `ix` unless an operation runs in it, since closing would
@@ -1527,6 +1590,12 @@ impl Workspace {
     /// Shows the welcome screen with the recent repositories; the tabs stay
     /// open.
     fn show_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = self.active_project() {
+            project
+                .repository
+                .update(cx, |repository, _| repository.hide());
+            project.github.update(cx, |github, _| github.hide());
+        }
         self.active = None;
         window.set_window_title("Ryft");
         self.focus_handle.focus(window, cx);
@@ -4906,6 +4975,85 @@ pub(crate) mod tests {
         cx.wait_for(handle, Duration::from_secs(30), |_, cx| {
             workspace.read(cx).tab_count() == 2
                 && active_workdir(&workspace, cx).as_deref() == Some(second.workdir())
+        })
+        .await;
+    }
+
+    #[gpui_kit::test]
+    async fn restored_tabs_load_the_shown_one_first(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        let repos: Vec<TestRepo> = (0..4)
+            .map(|ix| {
+                let repo = TestRepo::new().unwrap();
+                repo.write("a.txt", &format!("{ix}\n")).unwrap();
+                repo.commit_all("Initial").unwrap();
+                repo
+            })
+            .collect();
+        let tabs: Vec<std::path::PathBuf> = repos
+            .iter()
+            .map(|repo| repo.workdir().to_path_buf())
+            .collect();
+        let shown = 2;
+        let active = tabs[shown].clone();
+        cx.update(|cx| {
+            init_test_app(config_dir.path(), cx);
+            let profile_id = AppServices::global(cx).active_profile().id.clone();
+            AppServices::update_state(cx, |state| {
+                state.open_tabs.insert(
+                    profile_id,
+                    OpenTabs {
+                        repositories: tabs.clone(),
+                        active: Some(active),
+                    },
+                );
+            });
+        });
+
+        let (handle, workspace) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Workspace::new(None, Vec::new(), window, cx))
+            })
+            .unwrap()
+        });
+        // Hidden tabs wait for the shown tab's history, then load one at a
+        // time without watching.
+        cx.wait_for(handle, Duration::from_secs(30), |_, cx| {
+            let repositories = workspace.read(cx).tab_repositories();
+            if repositories.len() < tabs.len() {
+                return false;
+            }
+            let shown_loaded = repositories[shown].read(cx).is_loaded();
+            let hidden: Vec<&crate::repository::Repository> = repositories
+                .iter()
+                .enumerate()
+                .filter(|(ix, _)| *ix != shown)
+                .map(|(_, repository)| repository.read(cx))
+                .collect();
+            assert!(shown_loaded || hidden.iter().all(|hidden| !hidden.load_started()));
+            assert!(hidden.iter().filter(|hidden| hidden.is_loading()).count() <= 1);
+            assert!(hidden.iter().all(|hidden| !hidden.is_watching()));
+            assert!(repositories[shown].read(cx).is_watching());
+            hidden.iter().all(|hidden| hidden.is_loaded())
+        })
+        .await;
+        cx.update_window(handle, |_, window, _| {
+            for tab in &tabs {
+                window.find(keyed_id("tab", tab.display().to_string()));
+            }
+        })
+        .unwrap();
+
+        // Showing a tab watches it; the tab it replaces stops.
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::NextTab), cx)
+        })
+        .unwrap();
+        cx.wait_for(handle, Duration::from_secs(30), |_, cx| {
+            let repositories = workspace.read(cx).tab_repositories();
+            repositories[shown + 1].read(cx).is_watching()
+                && !repositories[shown].read(cx).is_watching()
         })
         .await;
     }

@@ -42,7 +42,8 @@ const RETAINED_ROWS: usize = 4096;
 const MAX_UNDO_ENTRIES: usize = 50;
 
 /// Removes the undo pins an earlier session left, once: when the repository
-/// opens, or before its first operation pins anything if that comes first.
+/// is first read, or before its first operation pins anything if that comes
+/// first.
 type StaleUndoPins = Arc<LazyLock<(), Box<dyn FnOnce() + Send>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -325,7 +326,15 @@ pub struct Repository {
     operation_task: Task<()>,
     after_operation: Option<AfterOperation>,
     watcher: Option<(notify::RecommendedWatcher, Task<()>)>,
-    _auto_fetch_task: Task<()>,
+    /// Whether the repository's tab is shown. Hidden tabs aren't watched:
+    /// showing one re-reads it instead.
+    shown: bool,
+    /// A repository restored in a hidden tab stays unread until it is shown
+    /// or loaded in the background.
+    load_started: bool,
+    /// Starts when the tab is first shown, so restoring many tabs doesn't
+    /// fetch them all at once.
+    auto_fetch_task: Option<Task<()>>,
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
     stale_undo_pins: StaleUndoPins,
@@ -471,7 +480,9 @@ fn load_summary_chunks(
 }
 
 impl Repository {
-    pub fn new(location: RepoLocation, watch: bool, cx: &mut Context<Self>) -> Self {
+    /// Creates the repository without reading it: `show` or
+    /// `load_in_background` starts that.
+    pub fn new(location: RepoLocation, cx: &mut Context<Self>) -> Self {
         let signatures_digest = cx.try_global::<AppServices>().map_or(0, |services| {
             signing::signing_digest(&services.profiles.profiles, &services.signing_tools)
         });
@@ -481,12 +492,7 @@ impl Repository {
         let stale_undo_pins: StaleUndoPins = Arc::new(LazyLock::new(Box::new(move || {
             ryft_git::clear_undo_pins(&workdir).log_err();
         })));
-        let cleanup = stale_undo_pins.clone();
-        cx.background_spawn(async move {
-            LazyLock::force(&cleanup);
-        })
-        .detach();
-        let mut repository = Self {
+        Self {
             location,
             snapshot: None,
             status: Arc::default(),
@@ -507,7 +513,9 @@ impl Repository {
             operation_task: Task::ready(()),
             after_operation: None,
             watcher: None,
-            _auto_fetch_task: Task::ready(()),
+            shown: false,
+            load_started: false,
+            auto_fetch_task: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             stale_undo_pins,
@@ -516,13 +524,7 @@ impl Repository {
             signatures_digest,
             signature_task: Task::ready(()),
             _subscriptions: subscriptions,
-        };
-        if watch {
-            repository.watcher = repository.start_watcher(cx).log_err();
-            repository._auto_fetch_task = Self::start_auto_fetch(cx);
         }
-        repository.refresh(RefreshScope::ALL, cx);
-        repository
     }
 
     /// Fetches once after opening when `fetch_on_open` is set, then every
@@ -692,6 +694,14 @@ impl Repository {
     }
 
     pub fn refresh(&mut self, scope: RefreshScope, cx: &mut Context<Self>) {
+        if !self.load_started {
+            self.load_started = true;
+            let cleanup = self.stale_undo_pins.clone();
+            cx.background_spawn(async move {
+                LazyLock::force(&cleanup);
+            })
+            .detach();
+        }
         self.generation += 1;
         let generation = self.generation;
         let workdir = self.location.workdir.clone();
@@ -1421,6 +1431,10 @@ impl Repository {
         cx: &mut Context<Self>,
     ) {
         self.operation = None;
+        // A hidden tab stays watched only while an operation runs in it.
+        if !self.shown {
+            self.watcher = None;
+        }
         let OperationRun {
             result,
             pending_sequence,
@@ -1629,6 +1643,62 @@ impl Repository {
 
     pub fn background_error(&self) -> Option<&SharedString> {
         self.background_error.as_ref()
+    }
+
+    /// Shows the repository's tab: watches it, and loads it or re-reads the
+    /// refs and status that may have changed while it was hidden.
+    pub fn show(&mut self, cx: &mut Context<Self>) {
+        if self.shown {
+            return;
+        }
+        self.shown = true;
+        if self.watcher.is_none() {
+            self.watcher = self.start_watcher(cx).log_err();
+        }
+        if self.auto_fetch_task.is_none() {
+            self.auto_fetch_task = Some(Self::start_auto_fetch(cx));
+        }
+        // A first load still running reads the current state anyway.
+        if !self.is_loading() {
+            self.refresh(RefreshScope::ALL, cx);
+        }
+    }
+
+    /// Hides the repository's tab and stops watching it, unless an operation
+    /// runs in it, whose end refreshes it and stops the watcher.
+    pub fn hide(&mut self) {
+        self.shown = false;
+        if self.operation.is_none() {
+            self.watcher = None;
+        }
+    }
+
+    /// Reads a hidden repository without watching it, so showing it later
+    /// needs only a refresh.
+    pub fn load_in_background(&mut self, cx: &mut Context<Self>) {
+        if !self.load_started {
+            self.refresh(RefreshScope::ALL, cx);
+        }
+    }
+
+    pub fn load_started(&self) -> bool {
+        self.load_started
+    }
+
+    /// Whether the first load finished: the first history batch is laid out,
+    /// or reading the repository failed.
+    pub fn is_loaded(&self) -> bool {
+        self.load_error.is_some() || self.history.error.is_some() || self.history.topology.is_some()
+    }
+
+    /// Whether the first load started and hasn't finished.
+    pub fn is_loading(&self) -> bool {
+        self.load_started && !self.is_loaded()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_watching(&self) -> bool {
+        self.watcher.is_some()
     }
 
     fn start_watcher(
