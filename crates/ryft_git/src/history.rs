@@ -129,28 +129,67 @@ fn summarize(commit: &git2::Commit<'_>) -> CommitSummary {
     }
 }
 
+/// What a comparison of two commits starts from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CompareMode {
+    /// The base commit itself, like `git diff base target`.
+    #[default]
+    Direct,
+    /// The best common ancestor of both commits, like `git diff base...target`:
+    /// only what the target added since the two diverged.
+    MergeBase,
+}
+
 /// Two commits and the files that differ between them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompareDetails {
+    /// The base the user chose.
     pub base: CommitSummary,
     pub target: CommitSummary,
+    /// The common ancestor the changes start from when comparing from the
+    /// merge base.
+    pub merge_base: Option<CommitSummary>,
     pub files: Vec<ChangedFile>,
 }
 
-/// The changes from `base`'s tree to `target`'s, like `git diff base target`.
-pub fn load_compare(workdir: &Path, base: Oid, target: Oid) -> Result<CompareDetails, GitError> {
+impl CompareDetails {
+    /// The commit whose tree the changes start from.
+    pub fn from(&self) -> &CommitSummary {
+        self.merge_base.as_ref().unwrap_or(&self.base)
+    }
+}
+
+/// The changes from `base`'s tree to `target`'s, like `git diff base target`,
+/// or with [`CompareMode::MergeBase`] from their merge base's tree.
+pub fn load_compare(
+    workdir: &Path,
+    base: Oid,
+    target: Oid,
+    mode: CompareMode,
+) -> Result<CompareDetails, GitError> {
     let repository = Repository::open(workdir)?;
     let base_commit = repository.find_commit(base)?;
     let target_commit = repository.find_commit(target)?;
-    let mut diff = repository.diff_tree_to_tree(
-        Some(&base_commit.tree()?),
-        Some(&target_commit.tree()?),
-        None,
-    )?;
+    let merge_base = match mode {
+        CompareMode::Direct => None,
+        CompareMode::MergeBase => match repository.merge_base(base, target) {
+            Ok(oid) => Some(repository.find_commit(oid)?),
+            Err(error) if error.code() == git2::ErrorCode::NotFound => {
+                return Err(GitError::Invalid(
+                    "No common ancestor found in this repository.".to_string(),
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        },
+    };
+    let from = merge_base.as_ref().unwrap_or(&base_commit);
+    let mut diff =
+        repository.diff_tree_to_tree(Some(&from.tree()?), Some(&target_commit.tree()?), None)?;
     diff.find_similar(Some(DiffFindOptions::new().renames(true)))?;
     Ok(CompareDetails {
         base: summarize(&base_commit),
         target: summarize(&target_commit),
+        merge_base: merge_base.as_ref().map(summarize),
         files: changed_files(&diff)?,
     })
 }

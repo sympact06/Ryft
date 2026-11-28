@@ -26,7 +26,7 @@ use gpui_kit::{
     UniformListScrollHandle, Window, canvas, div, fill, point, prelude::FluentBuilder as _, px,
     size, uniform_list,
 };
-use ryft_git::{RefKind, RefLabel, RepoSnapshot, ResetMode, search_commits};
+use ryft_git::{CompareMode, RefKind, RefLabel, RepoSnapshot, ResetMode, search_commits};
 use ryft_graph::{GraphRow, Half};
 
 use crate::{
@@ -766,20 +766,21 @@ impl GraphView {
 fn commit_selected(selection: Option<Selection>, oid: ryft_git::Oid) -> bool {
     match selection {
         Some(Selection::Commit(selected)) => selected == oid,
-        Some(Selection::Compare { base, target }) => base == oid || target == oid,
+        Some(Selection::Compare { base, target, .. }) => base == oid || target == oid,
         _ => false,
     }
 }
 
 /// The selection after a ⌘-click (Ctrl-click elsewhere) on `clicked`: it is
-/// compared with the selected commit, or with the base of the current
-/// comparison. Clicking the base again ends the comparison.
+/// compared directly with the selected commit, or with the base of the
+/// current comparison. Clicking the base again ends the comparison.
 fn compare_selection(current: Option<Selection>, clicked: ryft_git::Oid) -> Selection {
     match current {
         Some(Selection::Commit(base) | Selection::Compare { base, .. }) if base != clicked => {
             Selection::Compare {
                 base,
                 target: clicked,
+                mode: CompareMode::Direct,
             }
         }
         _ => Selection::Commit(clicked),
@@ -1304,7 +1305,7 @@ impl Render for GraphView {
 #[cfg(test)]
 mod tests {
     use chrono::{Duration, Local, TimeZone as _};
-    use ryft_git::Oid;
+    use ryft_git::{CompareMode, Oid};
 
     use super::{compare_selection, relative_date_from};
     use crate::repository::Selection;
@@ -1314,7 +1315,18 @@ mod tests {
         let a = Oid::from_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
         let b = Oid::from_str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
         let c = Oid::from_str("cccccccccccccccccccccccccccccccccccccccc").unwrap();
-        let compare = |base, target| Selection::Compare { base, target };
+        let compare = |base, target| Selection::Compare {
+            base,
+            target,
+            mode: CompareMode::Direct,
+        };
+        let from_merge_base = Selection::Compare {
+            base: a,
+            target: b,
+            mode: CompareMode::MergeBase,
+        };
+        // A fresh ⌘-click compares directly, whatever the shown comparison.
+        assert_eq!(compare_selection(Some(from_merge_base), c), compare(a, c));
         assert_eq!(
             compare_selection(Some(Selection::Commit(a)), b),
             compare(a, b)
@@ -1372,7 +1384,14 @@ mod tests {
         let repository = cx.update(|cx| workspace.read(cx).repository().cloned().unwrap());
         cx.update(|cx| {
             repository.update(cx, |repository, cx| {
-                repository.select(Selection::Compare { base, target }, cx)
+                repository.select(
+                    Selection::Compare {
+                        base,
+                        target,
+                        mode: CompareMode::Direct,
+                    },
+                    cx,
+                )
             })
         });
         cx.wait_for(handle, timeout, |window, _| {
@@ -1386,6 +1405,7 @@ mod tests {
                 == Some(Selection::Compare {
                     base: target,
                     target: base,
+                    mode: CompareMode::Direct,
                 })
         })
         .await;
@@ -1410,6 +1430,132 @@ mod tests {
                 && !window.find_all(("line", 0usize)).is_empty()
         })
         .await;
+    }
+
+    #[gpui_kit::test]
+    async fn git_workflow_branch_changes_compare_from_the_merge_base(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::time::Duration;
+
+        use gpui_kit::{
+            AppContext as _,
+            test::{TestAppContextExt as _, TestWindowExt as _},
+        };
+        use ryft_git::test_support::TestRepo;
+
+        use crate::{
+            keyed_id,
+            repository::{FileSource, OpenFile},
+            workspace::tests::{init_test_app, open_workspace},
+        };
+
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_app(config_dir.path(), cx));
+        let repo = TestRepo::new().unwrap();
+        repo.write("shared.txt", "shared\n").unwrap();
+        let fork = repo.commit_all("Shared").unwrap();
+        repo.git(&["branch", "topic"]).unwrap();
+        repo.write("base-only.txt", "base line\n").unwrap();
+        let main = repo.commit_all("Main work").unwrap();
+        repo.git(&["switch", "-q", "topic"]).unwrap();
+        repo.write("topic-only.txt", "topic line\n").unwrap();
+        let topic = repo.commit_all("Topic work").unwrap();
+
+        let (handle, workspace) = open_workspace(&repo, cx);
+        let timeout = Duration::from_secs(30);
+        cx.wait_for(handle, timeout, |window, _| {
+            window
+                .try_find(keyed_id("commit-row", topic.to_string()))
+                .is_some()
+        })
+        .await;
+        let repository = cx.update(|cx| workspace.read(cx).repository().cloned().unwrap());
+        let lists = |window: &mut gpui_kit::Window, path: &str| {
+            window.try_find(keyed_id("commit-file", path)).is_some()
+        };
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_action(
+                Box::new(crate::CompareBranchChanges {
+                    base: main.to_string().into(),
+                }),
+                cx,
+            )
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |window, _| {
+            lists(window, "topic-only.txt") && !lists(window, "base-only.txt")
+        })
+        .await;
+        cx.update(|cx| {
+            assert_eq!(
+                repository.read(cx).selection(),
+                Some(Selection::Compare {
+                    base: main,
+                    target: topic,
+                    mode: CompareMode::MergeBase,
+                })
+            )
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.click(keyed_id("commit-file", "topic-only.txt"), cx)
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |window, cx| {
+            repository.read(cx).open_file()
+                == Some(&OpenFile {
+                    source: FileSource::Compare {
+                        base: fork,
+                        target: topic,
+                    },
+                    path: "topic-only.txt".into(),
+                    force: false,
+                })
+                && !window.find_all(("line", 0usize)).is_empty()
+        })
+        .await;
+
+        cx.update_window(handle, |_, window, cx| {
+            window.click("compare-mode-direct", cx)
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |window, cx| {
+            lists(window, "base-only.txt") && repository.read(cx).open_file().is_none()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.click("compare-mode-merge-base", cx)
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |window, _| {
+            lists(window, "topic-only.txt") && !lists(window, "base-only.txt")
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| window.click("compare-swap", cx))
+            .unwrap();
+        cx.wait_for(handle, timeout, |window, cx| {
+            repository.read(cx).selection()
+                == Some(Selection::Compare {
+                    base: topic,
+                    target: main,
+                    mode: CompareMode::MergeBase,
+                })
+                && lists(window, "base-only.txt")
+                && !lists(window, "topic-only.txt")
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| window.click("compare-close", cx))
+            .unwrap();
+        cx.wait_for(handle, timeout, |_, cx| {
+            repository.read(cx).selection() == Some(Selection::Commit(main))
+        })
+        .await;
+        assert_eq!(repo.head().unwrap(), topic);
+        assert_eq!(
+            repo.git(&["branch", "--show-current"]).unwrap().trim(),
+            "topic"
+        );
     }
 
     #[gpui_kit::test]

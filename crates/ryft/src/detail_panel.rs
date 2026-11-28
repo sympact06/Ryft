@@ -2,8 +2,9 @@ use std::{ops::Range, path::Path, sync::Arc};
 
 use chrono::{Local, TimeZone as _};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, WindowExt as _,
-    button::{Button, ButtonVariant, ButtonVariants as _},
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
+    WindowExt as _,
+    button::{Button, ButtonGroup, ButtonVariant, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
@@ -24,8 +25,8 @@ use gpui_kit::{
 };
 use ryft_config::{AppState, Profile};
 use ryft_git::{
-    ChangeKind, ChangedFile, CommitDetails, CommitSummary, CompareDetails, HeadState, Operation,
-    RepoSnapshot, SequenceKind, SequenceState, StatusEntry, load_commit_details,
+    ChangeKind, ChangedFile, CommitDetails, CommitSummary, CompareDetails, CompareMode, HeadState,
+    Oid, Operation, RepoSnapshot, SequenceKind, SequenceState, StatusEntry, load_commit_details,
 };
 
 use crate::{
@@ -419,9 +420,53 @@ impl DetailPanel {
             .into_any_element()
     }
 
-    fn render_compare(&self, details: Arc<CompareDetails>, cx: &mut Context<Self>) -> AnyElement {
+    fn select_compare(&mut self, selection: Selection, cx: &mut Context<Self>) {
+        self.repository
+            .update(cx, |repository, cx| repository.select(selection, cx));
+    }
+
+    /// Switches between comparing the two commits directly and comparing from
+    /// their merge base; `base` and `target` are the commits the user chose.
+    fn render_compare_mode(
+        &self,
+        base: Oid,
+        target: Oid,
+        mode: CompareMode,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        ButtonGroup::new("compare-mode")
+            .small()
+            .outline()
+            .child(
+                Button::new("compare-mode-direct")
+                    .label("Direct")
+                    .selected(mode == CompareMode::Direct),
+            )
+            .child(
+                Button::new("compare-mode-merge-base")
+                    .label("From Merge Base")
+                    .selected(mode == CompareMode::MergeBase),
+            )
+            .on_click(cx.listener(move |this, selected: &Vec<usize>, _, cx| {
+                let mode = if selected.first() == Some(&1) {
+                    CompareMode::MergeBase
+                } else {
+                    CompareMode::Direct
+                };
+                this.select_compare(Selection::Compare { base, target, mode }, cx);
+            }))
+            .into_any_element()
+    }
+
+    fn render_compare(
+        &self,
+        details: Arc<CompareDetails>,
+        mode: CompareMode,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let base = details.base.oid;
         let target = details.target.oid;
+        let mode_switch = self.render_compare_mode(base, target, mode, cx);
         let commit_row = |id: &'static str, label: &'static str, summary: &CommitSummary| {
             h_flex()
                 .id(id)
@@ -430,7 +475,7 @@ impl DetailPanel {
                 .text_sm()
                 .child(
                     div()
-                        .w(px(36.))
+                        .w(px(72.))
                         .flex_none()
                         .text_color(cx.theme().muted_foreground)
                         .child(label),
@@ -468,15 +513,14 @@ impl DetailPanel {
                             .label("Swap")
                             .tooltip("Show the changes the other way round")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.repository.update(cx, |repository, cx| {
-                                    repository.select(
-                                        Selection::Compare {
-                                            base: target,
-                                            target: base,
-                                        },
-                                        cx,
-                                    )
-                                });
+                                this.select_compare(
+                                    Selection::Compare {
+                                        base: target,
+                                        target: base,
+                                        mode,
+                                    },
+                                    cx,
+                                );
                             })),
                     )
                     .child(
@@ -485,18 +529,26 @@ impl DetailPanel {
                             .small()
                             .label("Close")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.repository.update(cx, |repository, cx| {
-                                    repository.select(Selection::Commit(target), cx)
-                                });
+                                this.select_compare(Selection::Commit(target), cx);
                             })),
                     ),
             )
+            .child(mode_switch)
             .child(commit_row("compare-base", "From", &details.base))
-            .child(commit_row("compare-target", "To", &details.target));
+            .child(commit_row("compare-target", "To", &details.target))
+            .when_some(details.merge_base.as_ref(), |this, merge_base| {
+                this.child(commit_row("compare-merge-base", "Merge base", merge_base))
+            });
         let [files_header, files_body] = self.render_file_list(
             Arc::new(details.files.clone()),
-            FileSource::Compare { base, target },
-            "The two commits have the same files",
+            FileSource::Compare {
+                base: details.from().oid,
+                target,
+            },
+            match mode {
+                CompareMode::Direct => "The two commits have the same files",
+                CompareMode::MergeBase => "No changes since the merge base",
+            },
             cx,
         );
         v_flex()
@@ -1602,20 +1654,26 @@ impl Render for DetailPanel {
             }
             Some(Selection::Issue(number)) => github_view::render_issue(&self.github, number, cx),
             Some(selection) => {
-                let compare = matches!(selection, Selection::Compare { .. });
-                let error = if compare {
+                let compare = match selection {
+                    Selection::Compare { base, target, mode } => Some((base, target, mode)),
+                    _ => None,
+                };
+                let error = if compare.is_some() {
                     repository.compare().error.clone()
                 } else {
                     details_state.error.clone()
                 };
                 let compare_details = repository.compare().details.clone();
                 if let Some(error) = error {
+                    // A comparison from the merge base can fall back to a
+                    // direct one, for example when there is no common ancestor.
+                    let direct = compare.filter(|(_, _, mode)| *mode == CompareMode::MergeBase);
                     v_flex()
                         .size_full()
                         .items_center()
                         .justify_center()
                         .gap_3()
-                        .child(div().font_semibold().child(if compare {
+                        .child(div().font_semibold().child(if compare.is_some() {
                             "Couldn't compare these commits"
                         } else {
                             "Couldn't load this commit"
@@ -1627,18 +1685,44 @@ impl Render for DetailPanel {
                                 .child(error),
                         )
                         .child(
-                            Button::new("details-retry")
-                                .outline()
-                                .label("Retry")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.repository
-                                        .update(cx, |repository, cx| repository.reload_details(cx));
-                                })),
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("details-retry")
+                                        .outline()
+                                        .label("Retry")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.repository.update(cx, |repository, cx| {
+                                                repository.reload_details(cx)
+                                            });
+                                        })),
+                                )
+                                .when_some(direct, |this, (base, target, _)| {
+                                    this.child(
+                                        Button::new("compare-directly")
+                                            .outline()
+                                            .label("Compare Directly")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.select_compare(
+                                                    Selection::Compare {
+                                                        base,
+                                                        target,
+                                                        mode: CompareMode::Direct,
+                                                    },
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                }),
                         )
                         .into_any_element()
-                } else if compare && let Some(details) = compare_details {
-                    self.render_compare(details, cx)
-                } else if !compare && let Some(details) = details_state.details.clone() {
+                } else if let Some((_, _, mode)) = compare
+                    && let Some(details) = compare_details
+                {
+                    self.render_compare(details, mode, cx)
+                } else if compare.is_none()
+                    && let Some(details) = details_state.details.clone()
+                {
                     let source = match selection {
                         Selection::Stash { oid, .. } => FileSource::Stash(oid),
                         _ => FileSource::Commit(details.oid),

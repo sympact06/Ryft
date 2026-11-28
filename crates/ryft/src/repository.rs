@@ -8,10 +8,11 @@ use std::{
 use gpui_kit::{AppContext as _, Context, EventEmitter, SharedString, Subscription, Task};
 use notify::Watcher as _;
 use ryft_git::{
-    CommandErrorKind, CommitDetails, CommitSummary, CompareDetails, GitError, IgnoreChecker, Oid,
-    Operation, OperationOutcome, PendingUndo, Progress, RepoLocation, RepoSnapshot, RunOptions,
-    SequenceState, SwitchTarget, Topology, UndoEntry, WorkingTreeStatus, load_commit_details,
-    load_commit_summaries, load_compare, load_snapshot, load_status, load_topology,
+    CommandErrorKind, CommitDetails, CommitSummary, CompareDetails, CompareMode, GitError,
+    IgnoreChecker, Oid, Operation, OperationOutcome, PendingUndo, Progress, RepoLocation,
+    RepoSnapshot, RunOptions, SequenceState, SwitchTarget, Topology, UndoEntry, WorkingTreeStatus,
+    load_commit_details, load_commit_summaries, load_compare, load_snapshot, load_status,
+    load_topology,
 };
 use ryft_graph::{GraphBuilder, GraphRow};
 use ryft_telemetry::{
@@ -61,10 +62,13 @@ pub enum Selection {
         index: usize,
         oid: Oid,
     },
-    /// The changes from `base` to `target`.
+    /// The changes from `base` to `target`, or with
+    /// [`CompareMode::MergeBase`] from their merge base to `target`. `base`
+    /// and `target` are the commits the user chose either way.
     Compare {
         base: Oid,
         target: Oid,
+        mode: CompareMode,
     },
     PullRequest(u64),
     WorkflowRun(u64),
@@ -306,7 +310,6 @@ pub struct DetailsState {
 
 #[derive(Default)]
 pub struct CompareState {
-    pub key: Option<(Oid, Oid)>,
     pub details: Option<Arc<CompareDetails>>,
     pub loading: bool,
     pub error: Option<SharedString>,
@@ -1103,9 +1106,20 @@ impl Repository {
         if self.selection == Some(selection) {
             return;
         }
+        // A file opened from a comparison belongs to its pair of trees, which
+        // another direction or mode replaces.
+        if matches!(
+            self.open_file,
+            Some(OpenFile {
+                source: FileSource::Compare { .. },
+                ..
+            })
+        ) {
+            self.open_file = None;
+        }
         self.selection = Some(selection);
-        if let Selection::Compare { base, target } = selection {
-            self.load_compare(base, target, cx);
+        if let Selection::Compare { base, target, mode } = selection {
+            self.load_compare(base, target, mode, cx);
             cx.notify();
             return;
         }
@@ -1123,7 +1137,9 @@ impl Repository {
 
     pub fn reload_details(&mut self, cx: &mut Context<Self>) {
         match self.selection {
-            Some(Selection::Compare { base, target }) => self.load_compare(base, target, cx),
+            Some(Selection::Compare { base, target, mode }) => {
+                self.load_compare(base, target, mode, cx)
+            }
             selection => {
                 if let Some(oid) = selection.and_then(|selection| selection.oid()) {
                     self.load_details(oid, cx);
@@ -1134,18 +1150,17 @@ impl Repository {
 
     /// Shares `details_generation` with `load_details`, so whichever of the
     /// two was started last wins.
-    fn load_compare(&mut self, base: Oid, target: Oid, cx: &mut Context<Self>) {
+    fn load_compare(&mut self, base: Oid, target: Oid, mode: CompareMode, cx: &mut Context<Self>) {
         self.details_generation += 1;
         let generation = self.details_generation;
         self.details = DetailsState::default();
         self.compare = CompareState {
-            key: Some((base, target)),
             details: None,
             loading: true,
             error: None,
         };
         let workdir = self.location.workdir.clone();
-        let task = cx.background_spawn(async move { load_compare(&workdir, base, target) });
+        let task = cx.background_spawn(async move { load_compare(&workdir, base, target, mode) });
         self.details_task = cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {

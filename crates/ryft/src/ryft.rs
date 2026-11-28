@@ -332,6 +332,14 @@ pub struct CompareWithHead {
     pub oid: SharedString,
 }
 
+/// Shows what HEAD added since it forked from the commit `base`, the tip of
+/// a branch when the menu was opened.
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct CompareBranchChanges {
+    pub base: SharedString,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CommitEdit {
     Reword,

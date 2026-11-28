@@ -1,11 +1,11 @@
 use std::{sync::atomic::AtomicBool, time::Instant};
 
 use ryft_git::{
-    ChangeKind, EditRefusal, FilePatch, HeadState, ImageKind, PatchOptions, PatchScope, RefKind,
-    SequenceState, SubmoduleInfo, SubmoduleState, blame_file, commit_file_patch,
-    compare_file_patch, file_history, is_lfs_path, load_commit_details, load_commit_summaries,
-    load_compare, load_edit_range, load_snapshot, load_status, load_topology, search_commits,
-    staged_file_patch,
+    ChangeKind, CompareMode, EditRefusal, FilePatch, GitError, HeadState, ImageKind, Oid,
+    PatchOptions, PatchScope, RefKind, SequenceState, SubmoduleInfo, SubmoduleState, blame_file,
+    commit_file_patch, compare_file_patch, file_history, is_lfs_path, load_commit_details,
+    load_commit_summaries, load_compare, load_edit_range, load_snapshot, load_status,
+    load_topology, search_commits, staged_file_patch,
     test_support::{TestRepo, file_url},
     unstaged_file_patch, uses_lfs,
 };
@@ -193,8 +193,9 @@ fn compare_lists_changes_between_two_commits() {
     repo.write("x.txt", "one\ntwo\n").unwrap();
     let c2 = repo.commit_all("Add y, change x").unwrap();
 
-    let compare = load_compare(repo.workdir(), c1, c2).unwrap();
+    let compare = load_compare(repo.workdir(), c1, c2, CompareMode::Direct).unwrap();
     assert_eq!((compare.base.oid, compare.target.oid), (c1, c2));
+    assert_eq!(compare.from().oid, c1);
     let files: Vec<_> = compare
         .files
         .iter()
@@ -220,6 +221,76 @@ fn compare_lists_changes_between_two_commits() {
     };
     let patch = String::from_utf8(patch).unwrap();
     assert!(patch.contains("+two"), "{patch}");
+}
+
+fn compared_paths(repo: &TestRepo, base: Oid, target: Oid, mode: CompareMode) -> Vec<String> {
+    load_compare(repo.workdir(), base, target, mode)
+        .unwrap()
+        .files
+        .into_iter()
+        .map(|file| file.path)
+        .collect()
+}
+
+#[test]
+fn git_workflow_compare_from_the_merge_base_lists_only_one_side() {
+    let repo = TestRepo::new().unwrap();
+    repo.write("shared.txt", "shared\n").unwrap();
+    let fork = repo.commit_all("Shared").unwrap();
+    repo.git(&["branch", "topic"]).unwrap();
+    repo.git(&["branch", "behind"]).unwrap();
+    repo.write("base-only.txt", "base line\n").unwrap();
+    let main = repo.commit_all("Main work").unwrap();
+    repo.git(&["switch", "-q", "topic"]).unwrap();
+    repo.write("topic-only.txt", "topic line\n").unwrap();
+    let topic = repo.commit_all("Topic work").unwrap();
+
+    assert_eq!(
+        compared_paths(&repo, main, topic, CompareMode::Direct),
+        ["base-only.txt", "topic-only.txt"]
+    );
+    let details = load_compare(repo.workdir(), main, topic, CompareMode::MergeBase).unwrap();
+    assert_eq!((details.base.oid, details.target.oid), (main, topic));
+    assert_eq!(
+        details.merge_base.as_ref().map(|commit| commit.oid),
+        Some(fork)
+    );
+    assert_eq!(details.from().oid, fork);
+    assert_eq!(
+        compared_paths(&repo, main, topic, CompareMode::MergeBase),
+        ["topic-only.txt"]
+    );
+    let FilePatch::Text(patch) = compare_file_patch(
+        repo.workdir(),
+        details.from().oid,
+        topic,
+        "topic-only.txt",
+        &PatchScope::File,
+        PatchOptions::default(),
+    )
+    .unwrap() else {
+        panic!("expected a text patch");
+    };
+    assert!(String::from_utf8(patch).unwrap().contains("+topic line"));
+    assert_eq!(
+        compared_paths(&repo, topic, main, CompareMode::MergeBase),
+        ["base-only.txt"]
+    );
+    // A branch that adds nothing shows nothing, not the base's changes.
+    let behind = repo.git(&["rev-parse", "behind"]).unwrap();
+    let behind = Oid::from_str(behind.trim()).unwrap();
+    assert!(compared_paths(&repo, main, behind, CompareMode::MergeBase).is_empty());
+
+    repo.git(&["switch", "-q", "--orphan", "unrelated"])
+        .unwrap();
+    repo.write("other.txt", "other root\n").unwrap();
+    let unrelated = repo.commit_all("Unrelated root").unwrap();
+    match load_compare(repo.workdir(), main, unrelated, CompareMode::MergeBase) {
+        Err(GitError::Invalid(message)) => {
+            assert_eq!(message, "No common ancestor found in this repository.")
+        }
+        other => panic!("expected no common ancestor, got {other:?}"),
+    }
 }
 
 #[test]

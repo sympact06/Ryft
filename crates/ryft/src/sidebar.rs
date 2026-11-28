@@ -24,12 +24,13 @@ use ryft_git::{HeadState, Oid, RepoSnapshot, SubmoduleState};
 use ryft_github::CheckState;
 
 use crate::{
-    CheckoutBranch, CheckoutCommit, CheckoutPullRequest, CheckoutRemoteBranch, CompareWithHead,
-    ControlWorkflowRun, CopyText, CreateBranchForIssue, CreatePullRequest, DeleteBranchPrompt,
-    DeleteRemoteBranchPrompt, DeleteRemoteTagPrompt, DeleteTagPrompt, ForcePushBranch, MergeBranch,
-    NewBranchAt, NewWorktree, OpenRecentRepository, OpenUrl, PruneWorktrees, PushBranch, PushTag,
-    RebaseOntoBranch, RemoveWorktreePrompt, RenameBranchPrompt, ResultExt as _, RevealPath,
-    SignInToGitHub, StashActionKind, StashAt, UpdateSubmodule,
+    CheckoutBranch, CheckoutCommit, CheckoutPullRequest, CheckoutRemoteBranch,
+    CompareBranchChanges, CompareWithHead, ControlWorkflowRun, CopyText, CreateBranchForIssue,
+    CreatePullRequest, DeleteBranchPrompt, DeleteRemoteBranchPrompt, DeleteRemoteTagPrompt,
+    DeleteTagPrompt, ForcePushBranch, MergeBranch, NewBranchAt, NewWorktree, OpenRecentRepository,
+    OpenUrl, PruneWorktrees, PushBranch, PushTag, RebaseOntoBranch, RemoveWorktreePrompt,
+    RenameBranchPrompt, ResultExt as _, RevealPath, SignInToGitHub, StashActionKind, StashAt,
+    UpdateSubmodule,
     github::{GitHubRepository, RunControl, check_icon, run_label},
     graph_view::{DraggedBranch, drag_preview, drop_on_branch, drop_target_style},
     keyed_id,
@@ -1080,6 +1081,7 @@ fn leaf_checkout_action(leaf: &Leaf) -> Option<Box<dyn Action>> {
 fn leaf_menu(
     leaf: &Leaf,
     head: Option<&SharedString>,
+    head_has_commit: bool,
     has_github: bool,
     focus: FocusHandle,
     menu: PopupMenu,
@@ -1092,9 +1094,16 @@ fn leaf_menu(
         reference: leaf.oid.to_string().into(),
         label: leaf.name.clone(),
     });
-    let compare_label = format!("Compare with {}", head.map_or("HEAD", |head| head.as_ref()));
+    let head_label = head.map_or("HEAD", |head| head.as_ref());
+    let compare_label = format!("Compare with {head_label}");
     let compare = Box::new(CompareWithHead {
         oid: leaf.oid.to_string().into(),
+    });
+    let changes_label = format!("Changes on {head_label} since {}", leaf.name);
+    // The tip the menu shows, so a branch that moves later doesn't change
+    // what is compared.
+    let changes = Box::new(CompareBranchChanges {
+        base: leaf.oid.to_string().into(),
     });
     match &leaf.kind {
         LeafKind::Local { is_head, .. } => menu
@@ -1165,6 +1174,7 @@ fn leaf_menu(
                 *is_head || head.is_none(),
             )
             .menu_with_disabled(compare_label, compare, *is_head)
+            .menu_with_disabled(changes_label, changes, !head_has_commit)
             .separator()
             .menu(
                 "New Worktree…",
@@ -1192,6 +1202,7 @@ fn leaf_menu(
             )
             .separator()
             .menu(compare_label, compare)
+            .menu_with_disabled(changes_label, changes, !head_has_commit)
             .menu("Copy Name", copy),
         LeafKind::Tag => menu
             .menu(
@@ -1326,6 +1337,9 @@ impl Render for Sidebar {
         let head_branch: Option<SharedString> = repository
             .snapshot()
             .and_then(|snapshot| snapshot.head_branch().map(|name| name.to_string().into()));
+        let head_has_commit = repository
+            .snapshot()
+            .is_some_and(|snapshot| snapshot.head_oid().is_some());
         let has_github = self.github.read(cx).remote().is_some();
         v_flex()
             .id("sidebar")
@@ -1418,6 +1432,7 @@ impl Render for Sidebar {
                             Some(leaf) if !entry.is_folder() => leaf_menu(
                                 leaf,
                                 head_branch.as_ref(),
+                                head_has_commit,
                                 has_github,
                                 focus.clone(),
                                 menu,

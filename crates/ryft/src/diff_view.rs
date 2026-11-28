@@ -288,14 +288,14 @@ fn patch_scope(repository: &Repository, source: FileSource, path: &str) -> Patch
             .as_ref()
             .filter(|details| details.oid == oid)
             .and_then(|details| changed(&details.files)),
-        FileSource::Compare { base, target } => {
-            let compare = repository.compare();
-            compare
-                .details
-                .as_ref()
-                .filter(|_| compare.key == Some((base, target)))
-                .and_then(|details| changed(&details.files))
-        }
+        FileSource::Compare { base, target } => repository
+            .compare()
+            .details
+            .as_ref()
+            // The rename metadata must come from the same two trees as the
+            // patch: the comparison's starting point, not the chosen base.
+            .filter(|details| details.from().oid == base && details.target.oid == target)
+            .and_then(|details| changed(&details.files)),
         FileSource::Staged => entry(&repository.status().staged),
         FileSource::Unstaged => entry(&repository.status().unstaged),
         FileSource::Conflict | FileSource::PullRequest(_) => None,

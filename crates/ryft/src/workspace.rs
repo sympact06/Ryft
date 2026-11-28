@@ -46,8 +46,8 @@ use ryft_config::{
     WindowPlacement,
 };
 use ryft_git::{
-    CommandErrorKind, GitCli, GitError, HeadState, Oid, Operation, Progress, PullStrategy,
-    RepoLocation, ResetMode, RunOptions, SequenceState, SigningTools, SwitchTarget,
+    CommandErrorKind, CompareMode, GitCli, GitError, HeadState, Oid, Operation, Progress,
+    PullStrategy, RepoLocation, ResetMode, RunOptions, SequenceState, SigningTools, SwitchTarget,
 };
 use ryft_telemetry::event::{
     ActionName, ActionSource, ErrorArea, Hosting, Outcome as TelemetryOutcome, RepositorySource,
@@ -2710,8 +2710,15 @@ impl Workspace {
     }
 
     /// Shows the changes from HEAD to `oid`, or HEAD's own details when they
-    /// are the same commit.
-    fn compare_with_head(&mut self, oid: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// are the same commit. With `since_fork`, shows instead what HEAD added
+    /// since it forked from `oid`, even when that is nothing.
+    fn compare_with_head(
+        &mut self,
+        oid: &str,
+        since_fork: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(project) = self.active_project() else {
             return;
         };
@@ -2731,12 +2738,19 @@ impl Workspace {
         let Ok(oid) = Oid::from_str(oid) else {
             return;
         };
-        let selection = if oid == head {
+        let selection = if since_fork {
+            Selection::Compare {
+                base: oid,
+                target: head,
+                mode: CompareMode::MergeBase,
+            }
+        } else if oid == head {
             Selection::Commit(oid)
         } else {
             Selection::Compare {
                 base: head,
                 target: oid,
+                mode: CompareMode::Direct,
             }
         };
         repository.update(cx, |repository, cx| repository.select(selection, cx));
@@ -4313,7 +4327,12 @@ impl Render for Workspace {
             )
             .on_action(
                 cx.listener(|this, action: &crate::CompareWithHead, window, cx| {
-                    this.compare_with_head(&action.oid, window, cx)
+                    this.compare_with_head(&action.oid, false, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, action: &crate::CompareBranchChanges, window, cx| {
+                    this.compare_with_head(&action.base, true, window, cx)
                 }),
             )
             .on_action(cx.listener(|this, action: &crate::DropBranch, window, cx| {

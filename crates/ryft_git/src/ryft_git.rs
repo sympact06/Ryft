@@ -28,7 +28,7 @@ pub use diff::{
 };
 pub use git2::Oid;
 pub use history::{
-    BlameLine, CommitDetails, CommitSummary, CompareDetails, EditRange, EditRefusal,
+    BlameLine, CommitDetails, CommitSummary, CompareDetails, CompareMode, EditRange, EditRefusal,
     FORCE_PUSH_PREVIEW_COMMITS, FileHistoryEntry, RangeCommit, Signature, Topology, blame_file,
     edit_entries, file_history, force_push_preview, load_commit_details, load_commit_summaries,
     load_compare, load_edit_range, load_rebase_range, load_topology, parent_count, search_commits,
