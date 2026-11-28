@@ -26,9 +26,19 @@ use crate::{
 
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
 
-pub const HISTORY_BATCH: usize = 2000;
+/// Rows laid out per step as the list scrolls toward the end of the layout.
+/// Lane layout reads no commits, so it runs far ahead of the summaries.
+const LAYOUT_BATCH: usize = 2000;
 pub const WIP_ID: u32 = u32::MAX;
+/// Rows above and below the visible range that are laid out and whose
+/// summaries are read before they scroll into view.
 const PREFETCH_ROWS: usize = 500;
+/// Commit summaries are read and dropped in chunks of this many rows.
+const SUMMARY_CHUNK: usize = 256;
+/// Once more summaries than this are held, those of rows further than this
+/// from the visible range are dropped, which bounds the memory a long scroll
+/// or a deep jump leaves behind.
+const RETAINED_ROWS: usize = 4096;
 const MAX_UNDO_ENTRIES: usize = 50;
 
 /// Removes the undo pins an earlier session left, once: when the repository
@@ -89,23 +99,37 @@ impl RefreshScope {
 #[derive(Default)]
 pub struct HistoryState {
     pub topology: Option<Arc<Topology>>,
+    /// The lane layout of the rows laid out so far, the WIP row first when
+    /// there is one.
     pub rows: Vec<GraphRow>,
-    pub commits: Vec<CommitSummary>,
+    /// Commit summaries by chunk (topology row / `SUMMARY_CHUNK`), read only
+    /// for rows near the visible range.
+    summaries: HashMap<usize, Vec<CommitSummary>>,
+    summary_task: Option<Task<()>>,
     builder: Option<GraphBuilder<u32>>,
-    pub loaded: usize,
+    /// Topology rows laid out, so `rows` holds this many plus the WIP row.
+    laid_out: usize,
     pub has_wip: bool,
     pub head_row: Option<u32>,
     pub loading: bool,
+    /// A topology walk is running; it lays out the WIP row itself.
+    reloading: bool,
     pub max_lane_count: u16,
     pub error: Option<SharedString>,
+    /// Topology rows the list showed last.
+    visible: std::ops::Range<usize>,
     generation: u64,
+    #[cfg(test)]
+    pub topology_loads: usize,
 }
 
 pub enum RowContent<'a> {
     Wip,
     Commit {
         row: u32,
-        summary: &'a CommitSummary,
+        oid: Oid,
+        /// `None` until the chunk holding the row has been read.
+        summary: Option<&'a CommitSummary>,
     },
 }
 
@@ -123,10 +147,33 @@ impl HistoryState {
             return Some(RowContent::Wip);
         }
         let row = display.checked_sub(self.wip_offset())?;
-        self.commits.get(row).map(|summary| RowContent::Commit {
+        if row >= self.laid_out {
+            return None;
+        }
+        let oid = *self.topology.as_ref()?.oids.get(row)?;
+        Some(RowContent::Commit {
             row: row as u32,
-            summary,
+            oid,
+            summary: self.summary(row),
         })
+    }
+
+    /// The summary of a topology row, when its chunk is loaded.
+    pub fn summary(&self, row: usize) -> Option<&CommitSummary> {
+        self.summaries
+            .get(&(row / SUMMARY_CHUNK))?
+            .get(row % SUMMARY_CHUNK)
+    }
+
+    /// The summary of `oid`, when the chunk holding its row is loaded.
+    pub fn summary_of(&self, oid: Oid) -> Option<&CommitSummary> {
+        let row = *self.topology.as_ref()?.row_by_oid.get(&oid)?;
+        self.summary(row as usize)
+    }
+
+    #[cfg(test)]
+    pub fn summary_count(&self) -> usize {
+        self.summaries.values().map(Vec::len).sum()
     }
 
     pub fn display_of_row(&self, row: u32) -> usize {
@@ -162,7 +209,7 @@ impl HistoryState {
     }
 
     pub fn has_more(&self) -> bool {
-        self.loaded < self.total_rows()
+        self.laid_out < self.total_rows()
     }
 
     pub fn parent_count(&self, row: u32) -> usize {
@@ -170,6 +217,46 @@ impl HistoryState {
             .as_ref()
             .and_then(|topology| topology.parents.get(row as usize))
             .map_or(0, |parents| parents.len())
+    }
+
+    fn apply_layout(&mut self, layout: Layout, has_wip: bool) {
+        self.max_lane_count = layout
+            .rows
+            .iter()
+            .map(|row| row.lane_count)
+            .max()
+            .unwrap_or(0);
+        self.rows = layout.rows;
+        self.builder = Some(layout.builder);
+        self.laid_out = layout.laid_out;
+        self.has_wip = has_wip;
+    }
+
+    /// Chunks holding the rows around `rows` that aren't loaded yet.
+    fn missing_chunks(&self, rows: &std::ops::Range<usize>) -> Vec<usize> {
+        let end = (rows.end + PREFETCH_ROWS).min(self.total_rows());
+        let first = rows.start.saturating_sub(PREFETCH_ROWS) / SUMMARY_CHUNK;
+        (first..end.div_ceil(SUMMARY_CHUNK))
+            .filter(|chunk| !self.summaries.contains_key(chunk))
+            .collect()
+    }
+
+    /// Drops the summaries far from `rows` once too many are held, except
+    /// HEAD's, which dialogs about the current commit look up, and the top
+    /// rows', which the list renders to measure a row. Evicting only above
+    /// the cap keeps two far-apart ranges rendered in turn from evicting each
+    /// other's summaries forever.
+    fn evict_summaries(&mut self, rows: &std::ops::Range<usize>) {
+        if self.summaries.len() * SUMMARY_CHUNK <= 2 * RETAINED_ROWS {
+            return;
+        }
+        let first = rows.start.saturating_sub(RETAINED_ROWS) / SUMMARY_CHUNK;
+        let last = (rows.end + RETAINED_ROWS) / SUMMARY_CHUNK;
+        let top_chunks = PREFETCH_ROWS.div_ceil(SUMMARY_CHUNK);
+        let head_chunk = self.head_row.map(|row| row as usize / SUMMARY_CHUNK);
+        self.summaries.retain(|&chunk, _| {
+            (first..=last).contains(&chunk) || chunk <= top_chunks || Some(chunk) == head_chunk
+        });
     }
 }
 
@@ -322,32 +409,65 @@ struct OperationRun {
     pending_sequence: Option<PendingUndo>,
 }
 
-struct Batch {
+struct Layout {
     rows: Vec<GraphRow>,
-    commits: Vec<CommitSummary>,
     builder: GraphBuilder<u32>,
-    loaded: usize,
+    laid_out: usize,
 }
 
-fn load_batches(
-    workdir: &Path,
+/// Lays out topology rows `start..end` after the rows `builder` has seen.
+/// It only reads `topology.parents`, so it costs no git reads.
+fn lay_out(
     topology: &Topology,
     start: usize,
     end: usize,
     mut builder: GraphBuilder<u32>,
-) -> Result<Batch, GitError> {
+) -> Layout {
     let end = end.min(topology.oids.len());
     let mut rows = Vec::with_capacity(end.saturating_sub(start));
     for (row, parents) in topology.parents.iter().enumerate().take(end).skip(start) {
         rows.push(builder.push(row as u32, parents));
     }
-    let commits = load_commit_summaries(workdir, &topology.oids[start..end])?;
-    Ok(Batch {
+    Layout {
         rows,
-        commits,
         builder,
-        loaded: end,
-    })
+        laid_out: end,
+    }
+}
+
+/// Lays out the WIP row, when there is one, and topology rows `..end`. The
+/// WIP row takes a lane above HEAD and so shifts the lanes below it.
+fn lay_out_from_top(
+    topology: &Topology,
+    head_row: Option<u32>,
+    has_wip: bool,
+    end: usize,
+) -> Layout {
+    let mut builder = GraphBuilder::new();
+    let wip_row = has_wip.then(|| builder.push(WIP_ID, head_row.as_slice()));
+    let mut layout = lay_out(topology, 0, end, builder);
+    if let Some(wip_row) = wip_row {
+        layout.rows.insert(0, wip_row);
+    }
+    layout
+}
+
+fn load_summary_chunks(
+    workdir: &Path,
+    topology: &Topology,
+    chunks: &[usize],
+) -> Result<Vec<(usize, Vec<CommitSummary>)>, GitError> {
+    chunks
+        .iter()
+        .map(|&chunk| {
+            let start = (chunk * SUMMARY_CHUNK).min(topology.oids.len());
+            let end = (start + SUMMARY_CHUNK).min(topology.oids.len());
+            Ok((
+                chunk,
+                load_commit_summaries(workdir, &topology.oids[start..end])?,
+            ))
+        })
+        .collect()
 }
 
 impl Repository {
@@ -607,14 +727,13 @@ impl Repository {
         cx: &mut Context<Self>,
     ) {
         let first_load = self.snapshot.is_none();
-        let mut needs_history = false;
+        let mut refs_changed = false;
         match snapshot {
             Some(Ok(snapshot)) => {
-                let changed = self
+                refs_changed = self
                     .snapshot
                     .as_ref()
                     .is_none_or(|previous| previous.refs_fingerprint != snapshot.refs_fingerprint);
-                needs_history |= changed;
                 // A sequence finished or aborted outside Ryft leaves nothing for
                 // Continue to finish.
                 if snapshot.state == SequenceState::Clean {
@@ -629,24 +748,27 @@ impl Repository {
             None => {}
         }
         match status {
-            Some(Ok(status)) => {
-                let had_wip = !self.status.is_clean();
-                needs_history |= had_wip == status.is_clean() && !first_load;
-                self.status = status;
-            }
+            Some(Ok(status)) => self.status = status,
             Some(Err(error)) => {
                 self.load_error = Some(error.to_string().into());
             }
             None => {}
         }
-        if self.snapshot.is_some()
-            && (needs_history || first_load || self.history.topology.is_none())
-        {
-            self.reload_history(cx);
+        if self.snapshot.is_some() {
+            // A walk that is already running for the first load is still
+            // current, so only a refs change restarts it.
+            let missing = self.history.topology.is_none() && !self.history.reloading;
+            if refs_changed || first_load || missing {
+                self.reload_history(cx);
+            } else {
+                self.sync_wip_row(cx);
+            }
         }
         cx.notify();
     }
 
+    /// Walks the whole history again, for a refs change or a setting that
+    /// changes which refs are shown.
     pub fn reload_history(&mut self, cx: &mut Context<Self>) {
         let Some(snapshot) = self.snapshot.clone() else {
             return;
@@ -654,22 +776,39 @@ impl Repository {
         self.history.generation += 1;
         let generation = self.history.generation;
         self.history.loading = true;
+        self.history.reloading = true;
+        #[cfg(test)]
+        {
+            self.history.topology_loads += 1;
+        }
         let workdir = self.location.workdir.clone();
         let include_remotes = cx
             .try_global::<AppServices>()
             .is_none_or(|services| services.settings.show_remote_branches);
         let has_wip = !self.status.is_clean();
         let head_oid = snapshot.head_oid();
+        // Laying out and reading what the list showed before keeps a refresh
+        // from shortening the list or flashing placeholder rows.
+        let visible = self.history.visible.clone();
+        let layout_end = self
+            .history
+            .laid_out
+            .max(visible.end + PREFETCH_ROWS)
+            .max(LAYOUT_BATCH);
         let task = cx.background_spawn(async move {
             let topology = Arc::new(load_topology(&workdir, include_remotes)?);
             let head_row = head_oid.and_then(|oid| topology.row_by_oid.get(&oid).copied());
-            let mut builder = GraphBuilder::new();
-            let wip_row = has_wip.then(|| match head_row {
-                Some(head_row) => builder.push(WIP_ID, &[head_row]),
-                None => builder.push(WIP_ID, &[]),
-            });
-            let batch = load_batches(&workdir, &topology, 0, HISTORY_BATCH, builder)?;
-            Ok::<_, GitError>((topology, head_row, wip_row, batch))
+            let layout = lay_out_from_top(&topology, head_row, has_wip, layout_end);
+            let mut chunks: Vec<usize> = (0..PREFETCH_ROWS.div_ceil(SUMMARY_CHUNK)).collect();
+            let around_visible = visible.start.saturating_sub(PREFETCH_ROWS) / SUMMARY_CHUNK
+                ..(visible.end + PREFETCH_ROWS).div_ceil(SUMMARY_CHUNK);
+            for chunk in around_visible {
+                if !chunks.contains(&chunk) {
+                    chunks.push(chunk);
+                }
+            }
+            let summaries = load_summary_chunks(&workdir, &topology, &chunks)?;
+            Ok::<_, GitError>((topology, head_row, layout, summaries))
         });
         self.history_task = cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -679,42 +818,18 @@ impl Repository {
                 }
                 let history = &mut this.history;
                 history.loading = false;
+                history.reloading = false;
                 match result {
-                    Ok((topology, head_row, wip_row, batch)) => {
-                        history.rows = wip_row.into_iter().chain(batch.rows).collect();
-                        history.max_lane_count = history
-                            .rows
-                            .iter()
-                            .map(|row| row.lane_count)
-                            .max()
-                            .unwrap_or(0);
-                        history.commits = batch.commits;
-                        history.builder = Some(batch.builder);
-                        history.loaded = batch.loaded;
-                        history.has_wip = has_wip;
+                    Ok((topology, head_row, layout, summaries)) => {
+                        history.apply_layout(layout, has_wip);
                         history.head_row = head_row;
-                        // A rebase or reset can drop the selected commit from history.
-                        let orphaned = matches!(
-                            &this.selection,
-                            Some(Selection::Commit(oid)) if !topology.row_by_oid.contains_key(oid)
-                        );
+                        // Rows of the new topology don't match the old ones.
+                        history.summary_task = None;
+                        history.summaries = summaries.into_iter().collect();
                         history.topology = Some(topology);
                         history.error = None;
-                        if this.selection.is_none() || orphaned {
-                            let initial = if has_wip {
-                                Some(Selection::Wip)
-                            } else {
-                                head_oid.map(Selection::Commit)
-                            };
-                            if let Some(selection) = initial {
-                                this.select(selection, cx);
-                            }
-                        } else if this.selection == Some(Selection::Wip)
-                            && !has_wip
-                            && let Some(oid) = head_oid
-                        {
-                            this.select(Selection::Commit(oid), cx);
-                        }
+                        this.fix_selection_after_layout(cx);
+                        this.sync_wip_row(cx);
                     }
                     Err(error) => history.error = Some(error.to_string().into()),
                 }
@@ -725,28 +840,100 @@ impl Repository {
         cx.notify();
     }
 
-    /// Called while rendering the visible range; only starts work when needed.
-    pub fn request_more_rows(&mut self, visible_end: usize, cx: &mut Context<Self>) {
-        if self.history.loading
-            || !self.history.has_more()
-            || visible_end + PREFETCH_ROWS <= self.history.display_count()
+    /// Adds or removes the WIP row after the working tree turned dirty or
+    /// clean. The topology and the loaded summaries stay; only the lanes are
+    /// laid out again, since the WIP row shifts them.
+    fn sync_wip_row(&mut self, cx: &mut Context<Self>) {
+        let has_wip = !self.status.is_clean();
+        // A running walk lays out the WIP row and calls this when it lands.
+        if self.history.reloading || has_wip == self.history.has_wip {
+            return;
+        }
+        let Some(topology) = self.history.topology.clone() else {
+            return;
+        };
+        self.history.generation += 1;
+        let generation = self.history.generation;
+        self.history.loading = true;
+        let head_row = self.history.head_row;
+        let end = self.history.laid_out;
+        let task =
+            cx.background_spawn(async move { lay_out_from_top(&topology, head_row, has_wip, end) });
+        self.history_task = cx.spawn(async move |this, cx| {
+            let layout = task.await;
+            this.update(cx, |this, cx| {
+                if this.history.generation != generation {
+                    return;
+                }
+                this.history.loading = false;
+                this.history.apply_layout(layout, has_wip);
+                this.fix_selection_after_layout(cx);
+                // The working tree may have changed again meanwhile.
+                this.sync_wip_row(cx);
+                cx.notify();
+            })
+            .log_err();
+        });
+    }
+
+    /// Selects WIP or HEAD on the first load and when the selected commit
+    /// left the history (a rebase or reset can drop it), and moves the
+    /// selection from WIP to HEAD when the WIP row disappears.
+    fn fix_selection_after_layout(&mut self, cx: &mut Context<Self>) {
+        let history = &self.history;
+        let Some(topology) = history.topology.as_ref() else {
+            return;
+        };
+        let head_oid = history
+            .head_row
+            .and_then(|row| topology.oids.get(row as usize).copied());
+        let orphaned = matches!(
+            &self.selection,
+            Some(Selection::Commit(oid)) if !topology.row_by_oid.contains_key(oid)
+        );
+        if self.selection.is_none() || orphaned {
+            let initial = if history.has_wip {
+                Some(Selection::Wip)
+            } else {
+                head_oid.map(Selection::Commit)
+            };
+            if let Some(selection) = initial {
+                self.select(selection, cx);
+            }
+        } else if self.selection == Some(Selection::Wip)
+            && !history.has_wip
+            && let Some(oid) = head_oid
         {
-            return;
+            self.select(Selection::Commit(oid), cx);
         }
-        let target = self.history.loaded + HISTORY_BATCH;
-        self.load_rows_until(target, cx);
     }
 
-    /// Loads batches until `row` (a topology row) is laid out.
-    pub fn ensure_rows_loaded(&mut self, row: usize, cx: &mut Context<Self>) {
-        if row < self.history.loaded || self.history.loading {
-            return;
+    /// Called while rendering the visible display rows; lays out rows ahead
+    /// of them and reads the summaries around them, only when needed.
+    pub fn request_rows(&mut self, visible: std::ops::Range<usize>, cx: &mut Context<Self>) {
+        let offset = self.history.wip_offset();
+        let rows = visible.start.saturating_sub(offset)..visible.end.saturating_sub(offset);
+        self.history.visible = rows.clone();
+        if !self.history.loading
+            && self.history.has_more()
+            && rows.end + PREFETCH_ROWS > self.history.laid_out
+        {
+            self.lay_out_until(self.history.laid_out + LAYOUT_BATCH, cx);
         }
-        let target = (row / HISTORY_BATCH + 1) * HISTORY_BATCH;
-        self.load_rows_until(target, cx);
+        self.load_summaries(rows, cx);
     }
 
-    fn load_rows_until(&mut self, target: usize, cx: &mut Context<Self>) {
+    /// Lays out rows until `row` (a topology row) is laid out, without
+    /// reading the commits on the way.
+    pub fn ensure_row_laid_out(&mut self, row: usize, cx: &mut Context<Self>) {
+        if row < self.history.laid_out || self.history.loading {
+            return;
+        }
+        let target = (row / LAYOUT_BATCH + 1) * LAYOUT_BATCH;
+        self.lay_out_until(target, cx);
+    }
+
+    fn lay_out_until(&mut self, target: usize, cx: &mut Context<Self>) {
         let (Some(topology), Some(builder)) =
             (self.history.topology.clone(), self.history.builder.take())
         else {
@@ -754,39 +941,75 @@ impl Repository {
         };
         self.history.loading = true;
         let generation = self.history.generation;
-        let start = self.history.loaded;
-        let workdir = self.location.workdir.clone();
-        let task = cx.background_spawn(async move {
-            load_batches(&workdir, &topology, start, target, builder)
-        });
+        let start = self.history.laid_out;
+        let task = cx.background_spawn(async move { lay_out(&topology, start, target, builder) });
         self.history_task = cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let layout = task.await;
             this.update(cx, |this, cx| {
                 if this.history.generation != generation {
                     return;
                 }
                 let history = &mut this.history;
                 history.loading = false;
+                history.max_lane_count = layout
+                    .rows
+                    .iter()
+                    .map(|row| row.lane_count)
+                    .max()
+                    .unwrap_or(0)
+                    .max(history.max_lane_count);
+                history.rows.extend(layout.rows);
+                history.builder = Some(layout.builder);
+                history.laid_out = layout.laid_out;
+                cx.notify();
+            })
+            .log_err();
+        });
+    }
+
+    /// Reads the summaries of the rows around `rows` (topology rows) that
+    /// aren't loaded, one batch at a time, and drops those far away.
+    fn load_summaries(&mut self, rows: std::ops::Range<usize>, cx: &mut Context<Self>) {
+        let history = &mut self.history;
+        // After a failed read the list shows the error instead of retrying
+        // on every frame; the next reload clears it.
+        if history.summary_task.is_some() || history.error.is_some() {
+            return;
+        }
+        let Some(topology) = history.topology.clone() else {
+            return;
+        };
+        let chunks = history.missing_chunks(&rows);
+        if chunks.is_empty() {
+            return;
+        }
+        history.evict_summaries(&rows);
+        let workdir = self.location.workdir.clone();
+        let task = cx.background_spawn({
+            let topology = topology.clone();
+            async move { load_summary_chunks(&workdir, &topology, &chunks) }
+        });
+        self.history.summary_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                let history = &mut this.history;
+                // A reload replaced the topology and dropped this task's rows.
+                if !history
+                    .topology
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &topology))
+                {
+                    return;
+                }
+                history.summary_task = None;
                 match result {
-                    Ok(batch) => {
-                        history.max_lane_count = batch
-                            .rows
-                            .iter()
-                            .map(|row| row.lane_count)
-                            .max()
-                            .unwrap_or(0)
-                            .max(history.max_lane_count);
-                        history.rows.extend(batch.rows);
-                        history.commits.extend(batch.commits);
-                        history.builder = Some(batch.builder);
-                        history.loaded = batch.loaded;
-                    }
+                    Ok(chunks) => history.summaries.extend(chunks),
                     Err(error) => history.error = Some(error.to_string().into()),
                 }
                 cx.notify();
             })
             .log_err();
-        });
+        }));
     }
 
     pub fn select(&mut self, selection: Selection, cx: &mut Context<Self>) {

@@ -276,7 +276,7 @@ impl GraphView {
             Some(display) => {
                 let row = display.saturating_sub(usize::from(history.has_wip));
                 self.repository
-                    .update(cx, |repository, cx| repository.ensure_rows_loaded(row, cx));
+                    .update(cx, |repository, cx| repository.ensure_row_laid_out(row, cx));
             }
             None if history.topology.is_some() && !history.loading => self.pending_scroll = None,
             None => {}
@@ -286,11 +286,10 @@ impl GraphView {
     /// Compares the clicked commit with the selected one, see `compare_selection`.
     fn compare_display(&mut self, display: usize, cx: &mut Context<Self>) {
         let repository = self.repository.read(cx);
-        let Some(RowContent::Commit { summary, .. }) = repository.history().row_content(display)
-        else {
+        let Some(RowContent::Commit { oid, .. }) = repository.history().row_content(display) else {
             return;
         };
-        let selection = compare_selection(repository.selection(), summary.oid);
+        let selection = compare_selection(repository.selection(), oid);
         self.last_selection = Some(selection);
         self.pending_scroll = None;
         self.repository
@@ -300,7 +299,7 @@ impl GraphView {
     fn select_display(&mut self, display: usize, cx: &mut Context<Self>) {
         let selection = match self.repository.read(cx).history().row_content(display) {
             Some(RowContent::Wip) => Selection::Wip,
-            Some(RowContent::Commit { summary, .. }) => Selection::Commit(summary.oid),
+            Some(RowContent::Commit { oid, .. }) => Selection::Commit(oid),
             None => return,
         };
         self.last_selection = Some(selection);
@@ -498,9 +497,8 @@ impl GraphView {
         graph_width: Pixels,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let visible_end = range.end;
         self.repository.update(cx, |repository, cx| {
-            repository.request_more_rows(visible_end, cx)
+            repository.request_rows(range.clone(), cx)
         });
         let repository = self.repository.read(cx);
         let history = repository.history();
@@ -569,14 +567,68 @@ impl GraphView {
                         this.select_display(display, cx);
                     }))
                     .into_any_element(),
-                RowContent::Commit { summary, .. } => {
-                    let selected = match selection {
-                        Some(Selection::Commit(oid)) => oid == summary.oid,
-                        Some(Selection::Compare { base, target }) => {
-                            base == summary.oid || target == summary.oid
-                        }
-                        _ => false,
-                    };
+                // The chunk holding this row is still being read: the lanes,
+                // refs and SHA come from the topology, the text follows.
+                RowContent::Commit {
+                    oid, summary: None, ..
+                } => {
+                    let labels = snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.labels_by_oid.get(&oid))
+                        .cloned()
+                        .unwrap_or_default();
+                    ListItem::new(keyed_id("pending-row", oid.to_string()))
+                        .selected(commit_selected(selection, oid))
+                        .w_full()
+                        .h(ROW_HEIGHT)
+                        .px_2()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .h_full()
+                                .gap_2()
+                                .text_sm()
+                                .child(
+                                    h_flex()
+                                        .w(REFS_WIDTH)
+                                        .min_w(REFS_MIN_WIDTH)
+                                        .overflow_hidden()
+                                        .child(render_ref_pills(
+                                            &labels,
+                                            Some(node_color),
+                                            snapshot.as_deref(),
+                                            cx,
+                                        )),
+                                )
+                                .child(graph)
+                                .child(div().flex_1().min_w(MESSAGE_MIN_WIDTH))
+                                .child(div().w(AUTHOR_WIDTH).flex_none())
+                                .child(div().w(DATE_WIDTH).flex_none())
+                                .child(
+                                    div()
+                                        .w(SHA_WIDTH)
+                                        .flex_none()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(short_sha(oid)),
+                                ),
+                        )
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            this.focus_handle.focus(window, cx);
+                            if event.modifiers().secondary(cx) {
+                                this.compare_display(display, cx);
+                            } else {
+                                this.select_display(display, cx);
+                            }
+                        }))
+                        .into_any_element()
+                }
+                RowContent::Commit {
+                    summary: Some(summary),
+                    ..
+                } => {
+                    let selected = commit_selected(selection, summary.oid);
                     let labels = snapshot
                         .as_ref()
                         .and_then(|snapshot| snapshot.labels_by_oid.get(&summary.oid))
@@ -706,6 +758,16 @@ impl GraphView {
             rows.push(element);
         }
         rows
+    }
+}
+
+/// Whether the row of `oid` shows as selected: it is the selected commit or
+/// one side of the comparison.
+fn commit_selected(selection: Option<Selection>, oid: ryft_git::Oid) -> bool {
+    match selection {
+        Some(Selection::Commit(selected)) => selected == oid,
+        Some(Selection::Compare { base, target }) => base == oid || target == oid,
+        _ => false,
     }
 }
 
@@ -1472,6 +1534,190 @@ mod tests {
                 .unwrap()
                 .trim(),
             "origin/topic"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn working_tree_changes_keep_the_topology_and_summaries(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::{sync::Arc, time::Duration};
+
+        use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
+        use ryft_git::test_support::TestRepo;
+
+        use crate::{
+            keyed_id,
+            repository::RefreshScope,
+            workspace::tests::{init_test_app, open_workspace},
+        };
+
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_app(config_dir.path(), cx));
+        let repo = TestRepo::new().unwrap();
+        repo.write("a.txt", "one\n").unwrap();
+        repo.commit_all("First").unwrap();
+        repo.write("a.txt", "two\n").unwrap();
+        let head = repo.commit_all("Second").unwrap();
+
+        let (handle, workspace) = open_workspace(&repo, cx);
+        let timeout = Duration::from_secs(30);
+        cx.wait_for(handle, timeout, |window, _| {
+            window
+                .try_find(keyed_id("commit-row", head.to_string()))
+                .is_some()
+        })
+        .await;
+        let repository = cx.update(|cx| workspace.read(cx).repository().cloned().unwrap());
+        let (topology, loads) = cx.update(|cx| {
+            let history = repository.read(cx).history();
+            (history.topology.clone().unwrap(), history.topology_loads)
+        });
+        let refresh_status = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update(|cx| {
+                repository.update(cx, |repository, cx| {
+                    repository.refresh(
+                        RefreshScope {
+                            refs: false,
+                            status: true,
+                        },
+                        cx,
+                    )
+                })
+            })
+        };
+        let assert_kept = |cx: &mut gpui_kit::TestAppContext, rows: usize| {
+            cx.update(|cx| {
+                let history = repository.read(cx).history();
+                assert_eq!(history.topology_loads, loads);
+                assert!(Arc::ptr_eq(history.topology.as_ref().unwrap(), &topology));
+                assert_eq!(history.summary(0).map(|summary| summary.oid), Some(head));
+                assert_eq!(history.display_count(), rows);
+            })
+        };
+
+        repo.write("a.txt", "dirty\n").unwrap();
+        refresh_status(cx);
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find("wip-row").is_some()
+        })
+        .await;
+        assert_kept(cx, 3);
+        assert_eq!(
+            cx.update(|cx| repository.read(cx).selection()),
+            Some(Selection::Commit(head))
+        );
+
+        cx.update(|cx| {
+            repository.update(cx, |repository, cx| repository.select(Selection::Wip, cx))
+        });
+        repo.write("a.txt", "two\n").unwrap();
+        refresh_status(cx);
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find("wip-row").is_none()
+        })
+        .await;
+        assert_kept(cx, 2);
+        assert_eq!(
+            cx.update(|cx| repository.read(cx).selection()),
+            Some(Selection::Commit(head))
+        );
+    }
+
+    /// What opening a repository of `commits` generated commits and then
+    /// selecting its last commit costs.
+    struct DeepJump {
+        first_paint: std::time::Duration,
+        jump: std::time::Duration,
+        summaries: usize,
+        rows: usize,
+        middle_loaded: bool,
+    }
+
+    async fn jump_to_the_last_commit(
+        commits: usize,
+        cx: &mut gpui_kit::TestAppContext,
+    ) -> DeepJump {
+        use std::time::{Duration, Instant};
+
+        use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
+        use ryft_git::test_support::TestRepo;
+
+        use crate::{
+            keyed_id,
+            workspace::tests::{init_test_app, open_workspace},
+        };
+
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_app(config_dir.path(), cx));
+        let repo = TestRepo::new().unwrap();
+        ryft_git::test_support::generate_large_history(repo.workdir(), commits).unwrap();
+        let topology = ryft_git::load_topology(repo.workdir(), true).unwrap();
+        let head = topology.oids[0];
+        let middle = topology.oids[topology.oids.len() / 2];
+        let last = *topology.oids.last().unwrap();
+
+        let start = Instant::now();
+        let (handle, workspace) = open_workspace(&repo, cx);
+        let timeout = Duration::from_secs(300);
+        cx.wait_for(handle, timeout, |window, _| {
+            window
+                .try_find(keyed_id("commit-row", head.to_string()))
+                .is_some()
+        })
+        .await;
+        let first_paint = start.elapsed();
+
+        let repository = cx.update(|cx| workspace.read(cx).repository().cloned().unwrap());
+        let start = Instant::now();
+        cx.update(|cx| {
+            repository.update(cx, |repository, cx| {
+                repository.select(Selection::Commit(last), cx)
+            })
+        });
+        cx.wait_for(handle, timeout, |window, _| {
+            window
+                .try_find(keyed_id("commit-row", last.to_string()))
+                .is_some()
+        })
+        .await;
+        let jump = start.elapsed();
+        cx.update(|cx| {
+            let history = repository.read(cx).history();
+            DeepJump {
+                first_paint,
+                jump,
+                summaries: history.summary_count(),
+                rows: history.display_count(),
+                middle_loaded: history.summary_of(middle).is_some(),
+            }
+        })
+    }
+
+    #[gpui_kit::test]
+    async fn jumping_far_down_reads_only_the_summaries_around_the_target(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let commits = 6000;
+        let result = jump_to_the_last_commit(commits, cx).await;
+        assert_eq!(result.rows, commits);
+        assert!(!result.middle_loaded);
+        assert!(
+            result.summaries < 2000,
+            "{} summaries held after the jump",
+            result.summaries
+        );
+    }
+
+    #[gpui_kit::test]
+    #[ignore = "generates a 100k-commit repository; run with --release -- --ignored"]
+    async fn large_history_graph_performance(cx: &mut gpui_kit::TestAppContext) {
+        let result = jump_to_the_last_commit(100_000, cx).await;
+        println!(
+            "first paint {:?}, jump to the last commit {:?}, {} summaries held, {} rows laid out",
+            result.first_paint, result.jump, result.summaries, result.rows
         );
     }
 

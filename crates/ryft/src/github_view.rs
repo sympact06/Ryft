@@ -1219,9 +1219,7 @@ pub fn open_create_pull_request(
     let summary = repository
         .read(cx)
         .history()
-        .commits
-        .iter()
-        .find(|commit| commit.oid == local.oid)
+        .summary_of(local.oid)
         .map(|commit| commit.summary.clone())
         .unwrap_or_else(|| branch.replace(['-', '_', '/'], " "));
     let title = cx.new(|cx| InputState::new(window, cx).default_value(summary));

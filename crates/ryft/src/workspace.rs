@@ -2437,9 +2437,7 @@ impl Workspace {
                 repository
                     .read(cx)
                     .history()
-                    .commits
-                    .iter()
-                    .find(|commit| commit.oid == oid)
+                    .summary_of(oid)
                     .map(|commit| commit.summary.clone())
             })
             .unwrap_or_default();

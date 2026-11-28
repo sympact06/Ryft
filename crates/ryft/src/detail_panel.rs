@@ -712,9 +712,7 @@ impl DetailPanel {
         };
         let head_summary = repository
             .history()
-            .commits
-            .iter()
-            .find(|commit| commit.oid == head)
+            .summary_of(head)
             .map(|commit| commit.summary.clone())
             .unwrap_or_default();
         let mut description = format!("This rewrites {} “{}”.", short_sha(head), head_summary);
