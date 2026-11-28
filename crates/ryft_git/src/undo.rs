@@ -10,7 +10,8 @@ use std::{
 use git2::{ConfigLevel, Delta, ErrorCode, ObjectType, Oid, Repository, RepositoryState, Tree};
 
 use crate::{
-    ExecContext, GitCli, GitError, Operation, PatchKind, RepoLocation, ResetMode, RunOptions,
+    ExecContext, GitCli, GitError, MergeMode, Operation, PatchKind, RepoLocation, ResetMode,
+    RunOptions,
 };
 
 pub(crate) const MAX_SAVED_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -142,6 +143,16 @@ enum Change {
         after: Option<String>,
     },
     Config(Vec<ConfigChange>),
+    /// A squash merge: the index and the files it changed, with the
+    /// worktree's `SQUASH_MSG`, while HEAD stays at `head`.
+    Squash {
+        branch: Option<String>,
+        head: Oid,
+        before_tree: Oid,
+        after_tree: Oid,
+        before_message: Option<Vec<u8>>,
+        after_message: Option<Vec<u8>>,
+    },
 }
 
 enum Before {
@@ -180,6 +191,12 @@ enum Before {
         url: Option<String>,
     },
     Config(Vec<(String, Option<String>)>),
+    Squash {
+        branch: Option<String>,
+        head: Oid,
+        tree: Oid,
+        message: Option<Vec<u8>>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -223,6 +240,11 @@ pub fn prepare_undo(
             mode: ResetMode::Mixed,
             ..
         } => head_before(&repository, HeadMode::Mixed)?,
+        // A squash moves no HEAD; it changes the index and working tree.
+        Operation::Merge {
+            mode: MergeMode::Squash,
+            ..
+        } => squash_before(&repository)?,
         Operation::Merge { .. }
         | Operation::Rebase { .. }
         | Operation::InteractiveRebase { .. }
@@ -440,6 +462,33 @@ impl PendingUndo {
                     .any(|change| change.before != change.after)
                     .then_some(Change::Config(changes))
             }
+            Before::Squash {
+                branch,
+                head,
+                tree,
+                message,
+            } => {
+                let mut index = repository.index()?;
+                let head_kept = head_position(&repository)? == (branch.clone(), Some(head));
+                if !head_kept || index.has_conflicts() {
+                    None
+                } else {
+                    let after_tree = index.write_tree()?;
+                    // An "Already up to date" squash staged nothing to undo.
+                    if after_tree == tree {
+                        None
+                    } else {
+                        Some(Change::Squash {
+                            branch,
+                            head,
+                            before_tree: tree,
+                            after_tree,
+                            before_message: message,
+                            after_message: squash_message(&repository)?,
+                        })
+                    }
+                }
+            }
         };
         let Some(change) = change else {
             return Ok(None);
@@ -499,6 +548,12 @@ impl Change {
             }
             Change::StashPush { oid } | Change::StashDrop { oid, .. } => objects.push(*oid),
             Change::RenameBranch { .. } | Change::Remote { .. } | Change::Config(_) => {}
+            Change::Squash {
+                head,
+                before_tree,
+                after_tree,
+                ..
+            } => objects.extend([*head, *before_tree, *after_tree]),
         }
         (blobs, objects)
     }
@@ -791,6 +846,46 @@ impl UndoEntry {
                 }
                 Ok(())
             }
+            Change::Squash {
+                branch,
+                head,
+                before_tree,
+                after_tree,
+                before_message,
+                after_message,
+            } => {
+                let (expected_tree, target_tree) = direction.sides(*before_tree, *after_tree);
+                let (expected_message, target_message) =
+                    direction.sides(before_message, after_message);
+                require(head_position(&repository)? == (branch.clone(), Some(*head)))?;
+                require(repository.state() == RepositoryState::Clean)?;
+                let mut index = repository.index()?;
+                require(!index.has_conflicts())?;
+                require(index.write_tree()? == expected_tree)?;
+                require(squash_message(&repository)? == *expected_message)?;
+                let expected = repository.find_tree(expected_tree)?;
+                let target = repository.find_tree(target_tree)?;
+                // Only the paths the squash changed are swapped, and only
+                // while they hold exactly what it left: no later edits and no
+                // untracked or ignored files in their place.
+                require(!worktree_differs(&repository, &expected, &target)?)?;
+                let head_tree = repository.find_commit(*head)?.tree()?;
+                require(!untracked_in_the_way(
+                    &repository,
+                    &location.workdir,
+                    &[expected.clone(), head_tree],
+                    &expected,
+                    &target,
+                )?)?;
+                run(&[
+                    "read-tree",
+                    "-m",
+                    "-u",
+                    &expected_tree.to_string(),
+                    &target_tree.to_string(),
+                ])?;
+                write_squash_message(&repository, target_message.as_deref())
+            }
         }
     }
 }
@@ -1000,6 +1095,85 @@ fn stash_trees(repository: &Repository, stash: Oid) -> Result<(Oid, Oid), GitErr
 fn has_staged_changes(repository: &Repository) -> Result<bool, GitError> {
     let head = repository.head()?.peel_to_tree()?;
     let diff = repository.diff_tree_to_index(Some(&head), None, None)?;
+    Ok(diff.deltas().len() > 0)
+}
+
+/// Whether HEAD is born and the index holds changes it doesn't.
+pub fn index_differs_from_head(workdir: &Path) -> Result<bool, GitError> {
+    let repository = Repository::open(workdir)?;
+    if head_position(&repository)?.1.is_none() {
+        return Ok(false);
+    }
+    has_staged_changes(&repository)
+}
+
+fn squash_before(repository: &Repository) -> Result<Option<Before>, GitError> {
+    let (branch, Some(head)) = head_position(repository)? else {
+        return Ok(None);
+    };
+    let mut index = repository.index()?;
+    // The squash refuses a conflicted index before running.
+    if index.has_conflicts() {
+        return Ok(None);
+    }
+    Ok(Some(Before::Squash {
+        branch,
+        head,
+        tree: index.write_tree()?,
+        message: squash_message(repository)?,
+    }))
+}
+
+/// The worktree's `SQUASH_MSG`, which `git commit` uses for a squash.
+fn squash_message(repository: &Repository) -> Result<Option<Vec<u8>>, GitError> {
+    match fs::read(repository.path().join("SQUASH_MSG")) {
+        Ok(message) => Ok(Some(message)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn write_squash_message(repository: &Repository, message: Option<&[u8]>) -> Result<(), GitError> {
+    let path = repository.path().join("SQUASH_MSG");
+    match message {
+        Some(message) => fs::write(path, message)?,
+        None => match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        },
+    }
+    Ok(())
+}
+
+/// Whether a path `expected` and `target` differ in holds anything but its
+/// `expected` version in the working tree.
+fn worktree_differs(
+    repository: &Repository,
+    expected: &Tree,
+    target: &Tree,
+) -> Result<bool, GitError> {
+    let changed = repository.diff_tree_to_tree(Some(expected), Some(target), None)?;
+    let mut options = git2::DiffOptions::new();
+    let mut any = false;
+    for delta in changed.deltas() {
+        for file in [delta.old_file(), delta.new_file()] {
+            if let Some(path) = file.path_bytes() {
+                options.pathspec(path);
+                any = true;
+            }
+        }
+    }
+    if !any {
+        return Ok(false);
+    }
+    options
+        .disable_pathspec_match(true)
+        .include_untracked(true)
+        .include_ignored(true)
+        .recurse_untracked_dirs(true)
+        .include_typechange(true);
+    let diff = repository.diff_tree_to_workdir(Some(expected), Some(&mut options))?;
     Ok(diff.deltas().len() > 0)
 }
 

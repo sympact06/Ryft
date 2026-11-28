@@ -2696,13 +2696,9 @@ impl Workspace {
     }
 
     fn merge_branch(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
-        let head = self.head_name(cx);
-        self.confirm_run(
-            dialogs::Confirmation::new(format!("Merge {name} into {head}?"), "Merge"),
-            Operation::Merge { reference: name },
-            window,
-            cx,
-        );
+        if let Some(repository) = self.repository().cloned() {
+            dialogs::open_merge(repository, name, window, cx);
+        }
     }
 
     fn rebase_onto(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {

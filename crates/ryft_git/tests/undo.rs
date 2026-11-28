@@ -1,7 +1,7 @@
 use ryft_git::{
-    GitError, Oid, Operation, OperationOutcome, ResetMode, RestoreContent, RestoreFileKind,
-    RestorePreview, RunOptions, SwitchTarget, UndoEntry, clear_undo_pins, prepare_undo,
-    preview_file_restore, release_undo_pins, test_support::TestRepo,
+    GitError, MergeMode, Oid, Operation, OperationOutcome, ResetMode, RestoreContent,
+    RestoreFileKind, RestorePreview, RunOptions, SwitchTarget, UndoEntry, clear_undo_pins,
+    prepare_undo, preview_file_restore, release_undo_pins, test_support::TestRepo,
 };
 
 fn run(repo: &TestRepo, operation: Operation) -> Option<UndoEntry> {
@@ -354,9 +354,7 @@ fn merge_undo_returns_to_the_previous_head() {
 
     let entry = run(
         &repo,
-        Operation::Merge {
-            reference: "other".into(),
-        },
+        repo.merge_operation("other", MergeMode::Default).unwrap(),
     )
     .unwrap();
     let merged = repo.head().unwrap();
@@ -823,4 +821,98 @@ fn git_workflow_restore_keeps_the_file_when_the_checkout_filter_fails() {
         .filter(|entry| entry.file_name().to_string_lossy().starts_with(".ryft-"))
         .collect();
     assert!(leftovers.is_empty());
+}
+
+/// `main` with `notes.txt`, and `topic` changing `a.txt` and adding
+/// `topic.txt`; `notes.txt` has an unstaged edit the squash doesn't touch.
+fn squashable() -> TestRepo {
+    let repo = committed_repo();
+    repo.write("notes.txt", "notes\n").unwrap();
+    repo.commit_all("Notes").unwrap();
+    repo.git(&["switch", "-q", "-c", "topic"]).unwrap();
+    repo.write("a.txt", "one\ntopic\n").unwrap();
+    repo.write("topic.txt", "topic\n").unwrap();
+    repo.commit_all("Topic one").unwrap();
+    repo.write("topic.txt", "topic\nmore\n").unwrap();
+    repo.commit_all("Topic two").unwrap();
+    repo.git(&["switch", "-q", "main"]).unwrap();
+    repo.write("notes.txt", "my unstaged notes\n").unwrap();
+    repo
+}
+
+#[test]
+fn git_workflow_squash_stages_the_branch_and_undoes_only_its_paths() {
+    let repo = squashable();
+    let head = repo.head().unwrap();
+    let squash_message = repo.location.git_dir.join("SQUASH_MSG");
+    let entry = run(
+        &repo,
+        repo.merge_operation("topic", MergeMode::Squash).unwrap(),
+    )
+    .unwrap();
+    assert!(!entry.moves_head());
+    assert_eq!(repo.head().unwrap(), head);
+    assert_eq!(staged_paths(&repo), ["a.txt", "topic.txt"]);
+    assert_eq!(repo.read("topic.txt").unwrap(), "topic\nmore\n");
+    assert_eq!(repo.read("notes.txt").unwrap(), "my unstaged notes\n");
+    assert!(squash_message.exists());
+
+    undo(&repo, &entry).unwrap();
+    assert!(staged_paths(&repo).is_empty());
+    assert_eq!(repo.read("a.txt").unwrap(), "one\n");
+    assert!(!repo.workdir().join("topic.txt").exists());
+    assert_eq!(repo.read("notes.txt").unwrap(), "my unstaged notes\n");
+    assert!(!squash_message.exists());
+    assert_eq!(repo.head().unwrap(), head);
+
+    redo(&repo, &entry).unwrap();
+    assert_eq!(staged_paths(&repo), ["a.txt", "topic.txt"]);
+    assert_eq!(repo.read("notes.txt").unwrap(), "my unstaged notes\n");
+    assert!(squash_message.exists());
+}
+
+#[test]
+fn git_workflow_squash_refuses_staged_work_and_records_nothing_when_up_to_date() {
+    let repo = squashable();
+    repo.git(&["add", "notes.txt"]).unwrap();
+    let operation = repo.merge_operation("topic", MergeMode::Squash).unwrap();
+    assert!(matches!(
+        run_result(&repo, &operation),
+        Err(GitError::Invalid(_))
+    ));
+    assert_eq!(staged_paths(&repo), ["notes.txt"]);
+    repo.git(&["commit", "-q", "-m", "Notes"]).unwrap();
+
+    // `main` already has everything of `old`.
+    repo.git(&["branch", "old", "HEAD~1"]).unwrap();
+    let entry = run(
+        &repo,
+        repo.merge_operation("old", MergeMode::Squash).unwrap(),
+    );
+    assert!(entry.is_none());
+    assert!(staged_paths(&repo).is_empty());
+}
+
+#[test]
+fn git_workflow_squash_undo_refuses_a_squashed_path_edited_since() {
+    let repo = squashable();
+    let entry = run(
+        &repo,
+        repo.merge_operation("topic", MergeMode::Squash).unwrap(),
+    )
+    .unwrap();
+    repo.write("topic.txt", "edited after the squash\n")
+        .unwrap();
+    assert!(undo(&repo, &entry).is_err());
+    assert_eq!(repo.read("topic.txt").unwrap(), "edited after the squash\n");
+    assert_eq!(staged_paths(&repo), ["a.txt", "topic.txt"]);
+
+    // Back as the squash left it, undo works; an untracked file where redo
+    // would put one stops redo.
+    repo.write("topic.txt", "topic\nmore\n").unwrap();
+    undo(&repo, &entry).unwrap();
+    repo.write("topic.txt", "untracked since\n").unwrap();
+    assert!(redo(&repo, &entry).is_err());
+    assert_eq!(repo.read("topic.txt").unwrap(), "untracked since\n");
+    assert!(staged_paths(&repo).is_empty());
 }

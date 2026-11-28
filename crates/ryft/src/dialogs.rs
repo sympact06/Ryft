@@ -25,7 +25,7 @@ use gpui_kit::{
 };
 use ryft_config::SigningFormat;
 use ryft_git::{
-    HeadReflogEntry, Oid, Operation, RepoSnapshot, SequenceKind, SwitchTarget,
+    HeadReflogEntry, MergeMode, Oid, Operation, RepoSnapshot, SequenceKind, SwitchTarget,
     branch_name_is_valid, tag_name_is_valid,
 };
 
@@ -1043,13 +1043,111 @@ pub fn confirm_operation(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BranchDropChoice {
-    Merge,
+    Merge(MergeMode),
     Rebase,
 }
 
-/// Asks whether to merge `source` into `target` or rebase `source` onto it,
-/// after `source` was dropped on the local branch `target`. The branch that
-/// changes is checked out first when it isn't the current branch `head`.
+/// What merging `source` into `target` with `mode` does, for the dialog.
+fn merge_meaning(mode: MergeMode, source: &str, target: &str) -> String {
+    match mode {
+        MergeMode::Default => format!(
+            "Merges {source} into {target} as Git is configured to: a fast-forward when possible, otherwise a merge commit."
+        ),
+        MergeMode::FastForwardOnly => format!(
+            "Moves {target} forward to {source}. Nothing changes if the branches have diverged."
+        ),
+        MergeMode::NoFastForward => format!(
+            "Records a merge commit of {source} on {target}, even when {target} could just move forward."
+        ),
+        MergeMode::Squash => format!(
+            "Stages all changes of {source} on {target} without committing them; {target} stays where it is. Commit to finish."
+        ),
+    }
+}
+
+fn merge_mode_select(window: &mut Window, cx: &mut App) -> Entity<SelectState<Vec<SharedString>>> {
+    let labels: Vec<SharedString> = MergeMode::ALL
+        .iter()
+        .map(|mode| SharedString::from(mode.label()))
+        .collect();
+    cx.new(|cx| SelectState::new(labels, Some(IndexPath::default()), window, cx))
+}
+
+fn selected_row(select: &Entity<SelectState<Vec<SharedString>>>, cx: &App) -> usize {
+    select
+        .read(cx)
+        .selected_index(cx)
+        .map_or(0, |index| index.row)
+}
+
+/// Asks how to merge the local branch `source` into the checked-out branch.
+/// The merge requires both tips and the checked-out branch to be as shown.
+pub fn open_merge(
+    repository: Entity<Repository>,
+    source: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(snapshot) = repository.read(cx).snapshot().cloned() else {
+        return;
+    };
+    let Some(expected_source) = snapshot.local_branch(&source).map(|branch| branch.oid) else {
+        return;
+    };
+    let target_branch = snapshot.head_branch().map(str::to_string);
+    let expected_target = snapshot.head_oid();
+    let target: SharedString = target_branch
+        .clone()
+        .unwrap_or_else(|| "HEAD".into())
+        .into();
+    let reference = format!("refs/heads/{source}");
+    let select = merge_mode_select(window, cx);
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let mode = MergeMode::ALL
+            .get(selected_row(&select, cx))
+            .copied()
+            .unwrap_or_default();
+        let ok_select = select.clone();
+        let repository = repository.clone();
+        let reference = reference.clone();
+        let target_branch = target_branch.clone();
+        dialog
+            .title(format!("Merge {source} into {target}"))
+            .w(px(460.))
+            .child(
+                v_flex()
+                    .gap_3()
+                    .child(Select::new(&select).id("merge-mode"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(Label::new(merge_meaning(mode, &source, &target))),
+                    ),
+            )
+            .footer(dialog_buttons("Merge"))
+            .on_ok(move |_, _, cx| {
+                let mode = MergeMode::ALL
+                    .get(selected_row(&ok_select, cx))
+                    .copied()
+                    .unwrap_or_default();
+                let operation = Operation::Merge {
+                    reference: reference.clone(),
+                    mode,
+                    expected_source,
+                    target_branch: target_branch.clone(),
+                    expected_target,
+                };
+                repository.update(cx, |repository, cx| repository.run(operation, cx));
+                true
+            })
+    });
+}
+
+/// Asks whether and how to merge `source` into `target`, or to rebase
+/// `source` onto it, after `source` was dropped on the local branch `target`.
+/// The branch that changes is checked out first when it isn't the current
+/// branch `head`. Both tips shown are the ones the merge requires.
 pub fn open_branch_drop(
     repository: Entity<Repository>,
     source: SharedString,
@@ -1059,10 +1157,39 @@ pub fn open_branch_drop(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let mut choices = vec![(
-        BranchDropChoice::Merge,
-        SharedString::from(format!("Merge {source} into {target}")),
-    )];
+    let reference = if source_remote {
+        format!("refs/remotes/{source}")
+    } else {
+        format!("refs/heads/{source}")
+    };
+    let expected_source = repository.read(cx).snapshot().and_then(|snapshot| {
+        snapshot
+            .local_branches
+            .iter()
+            .map(|branch| (&branch.full_name, branch.oid))
+            .chain(
+                snapshot
+                    .remote_branches
+                    .iter()
+                    .map(|branch| (&branch.full_name, branch.oid)),
+            )
+            .find(|(full_name, _)| **full_name == reference)
+            .map(|(_, oid)| oid)
+    });
+    let (Some(expected_source), Some(expected_target)) =
+        (expected_source, shown_branch_tip(&repository, &target, cx))
+    else {
+        return;
+    };
+    let mut choices: Vec<(BranchDropChoice, SharedString)> = MergeMode::ALL
+        .iter()
+        .map(|mode| {
+            (
+                BranchDropChoice::Merge(*mode),
+                SharedString::from(mode.label()),
+            )
+        })
+        .collect();
     if !source_remote {
         choices.push((
             BranchDropChoice::Rebase,
@@ -1073,9 +1200,29 @@ pub fn open_branch_drop(
     let select = cx.new(|cx| SelectState::new(labels, Some(IndexPath::default()), window, cx));
     let title: SharedString = format!("Drop {source} on {target}").into();
     window.open_dialog(cx, move |dialog, _, cx| {
+        let chosen = |select: &Entity<SelectState<Vec<SharedString>>>, cx: &App| {
+            choices.get(selected_row(select, cx)).map_or(
+                BranchDropChoice::Merge(MergeMode::Default),
+                |(choice, _)| *choice,
+            )
+        };
+        let choice = chosen(&select, cx);
+        let (checkout, meaning) = match choice {
+            BranchDropChoice::Merge(mode) => (&target, merge_meaning(mode, &source, &target)),
+            BranchDropChoice::Rebase => (
+                &source,
+                format!("Replays the commits of {source} on top of {target}."),
+            ),
+        };
+        let note = if head.as_ref() == Some(checkout) {
+            meaning
+        } else {
+            format!("{meaning} {checkout} is checked out first.")
+        };
         let ok_select = select.clone();
+        let ok_choices = choices.clone();
         let repository = repository.clone();
-        let choices = choices.clone();
+        let reference = reference.clone();
         let (source, target, head) = (source.clone(), target.clone(), head.clone());
         dialog
             .title(title.clone())
@@ -1083,30 +1230,32 @@ pub fn open_branch_drop(
             .child(
                 v_flex()
                     .gap_3()
+                    .child(Select::new(&select).id("branch-drop-choice"))
                     .child(
                         div()
-                            .text_xs()
+                            .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child("The branch that changes is checked out first."),
-                    )
-                    .child(Select::new(&select).id("branch-drop-choice")),
+                            .child(Label::new(note)),
+                    ),
             )
             .footer(dialog_buttons("Continue"))
             .on_ok(move |_, _, cx| {
-                let index = ok_select
-                    .read(cx)
-                    .selected_index(cx)
-                    .map_or(0, |index| index.row);
-                let choice = choices
-                    .get(index)
-                    .map_or(BranchDropChoice::Merge, |(choice, _)| *choice);
+                let choice = ok_choices.get(selected_row(&ok_select, cx)).map_or(
+                    BranchDropChoice::Merge(MergeMode::Default),
+                    |(choice, _)| *choice,
+                );
                 // The switch and the merge or rebase run as two operations, so
-                // each can be undone, and a failed switch stops the chain.
+                // each can be undone, and a failed switch stops the chain. The
+                // merge then requires the dropped-on branch at its shown tip.
                 let (checkout, operation) = match choice {
-                    BranchDropChoice::Merge => (
+                    BranchDropChoice::Merge(mode) => (
                         target.clone(),
                         Operation::Merge {
-                            reference: source.to_string(),
+                            reference: reference.clone(),
+                            mode,
+                            expected_source,
+                            target_branch: Some(target.to_string()),
+                            expected_target: Some(expected_target),
                         },
                     ),
                     BranchDropChoice::Rebase => (

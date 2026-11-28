@@ -812,7 +812,7 @@ mod tests {
         AppContext as _, TestAppContext,
         test::{TestAppContextExt as _, TestWindowExt as _},
     };
-    use ryft_git::{Operation, test_support::TestRepo};
+    use ryft_git::{MergeMode, test_support::TestRepo};
 
     use crate::{
         keyed_id,
@@ -843,16 +843,8 @@ mod tests {
         })
         .await;
         let repository = cx.update(|cx| workspace.read(cx).repository().cloned().unwrap());
-        cx.update(|cx| {
-            repository.update(cx, |repository, cx| {
-                repository.run(
-                    Operation::Merge {
-                        reference: "other".into(),
-                    },
-                    cx,
-                )
-            })
-        });
+        let merge = repo.merge_operation("other", MergeMode::Default).unwrap();
+        cx.update(|cx| repository.update(cx, |repository, cx| repository.run(merge, cx)));
         cx.wait_for(handle, timeout, |window, _| {
             window.try_find("wip-row").is_some()
         })

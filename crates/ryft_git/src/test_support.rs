@@ -8,7 +8,10 @@ use std::{
 use git2::Oid;
 use tempfile::TempDir;
 
-use crate::{ExecContext, GitCli, GitError, RepoLocation, RunOptions, discover_repository};
+use crate::{
+    ExecContext, GitCli, GitError, MergeMode, Operation, RepoLocation, RunOptions,
+    discover_repository,
+};
 
 const BASE_TIME: i64 = 1_700_000_000;
 
@@ -98,6 +101,23 @@ impl TestRepo {
     pub fn head(&self) -> Result<Oid, GitError> {
         let output = self.git(&["rev-parse", "HEAD"])?;
         Ok(Oid::from_str(output.trim())?)
+    }
+
+    /// The merge of the local branch `branch` into HEAD the way the interface
+    /// confirms it: with both tips and the checked-out branch pinned.
+    pub fn merge_operation(&self, branch: &str, mode: MergeMode) -> Result<Operation, GitError> {
+        let snapshot = crate::load_snapshot(self.workdir())?;
+        let source = snapshot
+            .local_branch(branch)
+            .ok_or_else(|| GitError::Invalid(format!("There's no branch {branch}")))?
+            .oid;
+        Ok(Operation::Merge {
+            reference: format!("refs/heads/{branch}"),
+            mode,
+            expected_source: source,
+            target_branch: snapshot.head_branch().map(str::to_string),
+            expected_target: snapshot.head_oid(),
+        })
     }
 
     /// Creates a bare repository, registers it as `origin` and returns it.

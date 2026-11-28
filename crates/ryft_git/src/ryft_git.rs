@@ -35,10 +35,10 @@ pub use history::{
     load_topology, parent_count, search_commits,
 };
 pub use operations::{
-    ConflictSide, HelperCommands, Operation, OperationOutcome, PatchKind, PullStrategy,
+    ConflictSide, HelperCommands, MergeMode, Operation, OperationOutcome, PatchKind, PullStrategy,
     REBASE_TODO_FILE, REWORD_DIRECTORY, RebaseAction, RebaseEntry, ResetMode, SequenceKind,
     SwitchTarget, clear_rebase_plan, clone_repository, folder_name, ignore_patterns,
-    init_repository,
+    init_repository, short_ref_name,
 };
 pub use refs::{
     BranchInfo, HeadState, RefKind, RefLabel, RemoteBranchInfo, RemoteInfo, RepoSnapshot,
@@ -58,7 +58,8 @@ pub use signing::{
 };
 pub use status::{ChangeKind, ChangedFile, StatusEntry, WorkingTreeStatus, load_status};
 pub use undo::{
-    PendingUndo, UndoEntry, clear_undo_pins, prepare_undo, release_undo_pins, sequence_finished,
+    PendingUndo, UndoEntry, clear_undo_pins, index_differs_from_head, prepare_undo,
+    release_undo_pins, sequence_finished,
 };
 
 pub fn branch_name_is_valid(name: &str) -> bool {

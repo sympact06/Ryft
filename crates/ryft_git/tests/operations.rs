@@ -2,10 +2,10 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 use ryft_git::{
     ChangeKind, CommandErrorKind, ConflictSide, ExecContext, FilePatch, GitError, HeadState,
-    Identity, Operation, OperationOutcome, ParsedPatch, PatchKind, PatchOptions, PatchScope,
-    Progress, PullStrategy, ResetMode, RunOptions, SequenceKind, SequenceState, StatusEntry,
-    SubmoduleState, SwitchTarget, clone_repository, discover_repository, init_repository,
-    load_snapshot, load_status, parse_patch, partial_patch, staged_file_patch,
+    Identity, MergeMode, Operation, OperationOutcome, ParsedPatch, PatchKind, PatchOptions,
+    PatchScope, Progress, PullStrategy, ResetMode, RunOptions, SequenceKind, SequenceState,
+    StatusEntry, SubmoduleState, SwitchTarget, clone_repository, discover_repository,
+    init_repository, load_snapshot, load_status, parse_patch, partial_patch, staged_file_patch,
     test_support::{TestRepo, file_url},
     unstaged_file_patch,
 };
@@ -1108,9 +1108,7 @@ fn clean_merge_creates_a_merge_commit() {
     repo.commit_all("Main").unwrap();
     run(
         &repo,
-        Operation::Merge {
-            reference: "topic".into(),
-        },
+        repo.merge_operation("topic", MergeMode::Default).unwrap(),
     )
     .unwrap();
     assert_eq!(rev(&repo, "HEAD^2"), rev(&repo, "topic"));
@@ -1124,9 +1122,7 @@ fn clean_merge_creates_a_merge_commit() {
 fn merge_conflicts_can_be_aborted_or_resolved_and_continued() {
     let repo = conflicting_branches();
     let ours = rev(&repo, "HEAD");
-    let merge = Operation::Merge {
-        reference: "other".into(),
-    };
+    let merge = repo.merge_operation("other", MergeMode::Default).unwrap();
     assert_eq!(
         command_kind(run(&repo, merge.clone())),
         CommandErrorKind::Conflict
@@ -1172,9 +1168,7 @@ fn merge_conflicts_can_be_aborted_or_resolved_and_continued() {
 #[test]
 fn take_side_resolves_with_one_version() {
     let repo = conflicting_branches();
-    let merge = Operation::Merge {
-        reference: "other".into(),
-    };
+    let merge = repo.merge_operation("other", MergeMode::Default).unwrap();
     assert_eq!(command_kind(run(&repo, merge)), CommandErrorKind::Conflict);
     run(
         &repo,
@@ -1968,4 +1962,180 @@ fn git_workflow_reflog_recovers_an_abandoned_commit_into_a_new_branch() {
     );
     assert!(duplicate.is_err());
     assert_eq!(rev(&repo, "refs/heads/main"), main.to_string());
+}
+
+fn parents(repo: &TestRepo, revision: &str) -> usize {
+    repo.git(&["rev-list", "--parents", "-n", "1", revision])
+        .unwrap()
+        .split_whitespace()
+        .count()
+        - 1
+}
+
+fn assert_refused(result: Result<OperationOutcome, GitError>, message: &str) {
+    match result {
+        Err(GitError::Invalid(refusal)) => assert_eq!(refusal, message),
+        other => panic!("expected “{message}”, got {other:?}"),
+    }
+}
+
+#[test]
+fn git_workflow_merge_modes_choose_how_a_linear_branch_is_merged() {
+    let repo = base_repo();
+    let base = repo.head().unwrap();
+    repo.git(&["switch", "-q", "-c", "topic"]).unwrap();
+    repo.write("topic.txt", "topic\n").unwrap();
+    let topic = repo.commit_all("Topic").unwrap();
+    repo.git(&["switch", "-q", "main"]).unwrap();
+
+    run(
+        &repo,
+        repo.merge_operation("topic", MergeMode::FastForwardOnly)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(repo.head().unwrap(), topic);
+
+    repo.git(&["reset", "-q", "--hard", &base.to_string()])
+        .unwrap();
+    run(
+        &repo,
+        repo.merge_operation("topic", MergeMode::NoFastForward)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(parents(&repo, "HEAD"), 2);
+    assert_eq!(rev(&repo, "HEAD^2"), topic.to_string());
+    // Merging it again changes nothing, not even with a merge commit.
+    let merged = repo.head().unwrap();
+    run(
+        &repo,
+        repo.merge_operation("topic", MergeMode::NoFastForward)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(repo.head().unwrap(), merged);
+
+    repo.git(&["reset", "-q", "--hard", &base.to_string()])
+        .unwrap();
+    repo.git(&["config", "merge.ff", "false"]).unwrap();
+    run(
+        &repo,
+        repo.merge_operation("topic", MergeMode::Default).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(parents(&repo, "HEAD"), 2);
+}
+
+#[test]
+fn git_workflow_fast_forward_only_refuses_diverged_branches() {
+    let repo = conflicting_branches();
+    let ours = repo.head().unwrap();
+    let index = std::fs::read(repo.location.git_dir.join("index")).unwrap();
+    assert_refused(
+        run(
+            &repo,
+            repo.merge_operation("other", MergeMode::FastForwardOnly)
+                .unwrap(),
+        ),
+        "Can't fast-forward: the branches have diverged.",
+    );
+    assert_eq!(repo.head().unwrap(), ours);
+    assert_eq!(
+        std::fs::read(repo.location.git_dir.join("index")).unwrap(),
+        index
+    );
+}
+
+#[test]
+fn git_workflow_merge_refuses_branches_that_moved_after_confirming() {
+    let repo = base_repo();
+    repo.git(&["switch", "-q", "-c", "topic"]).unwrap();
+    repo.write("topic.txt", "topic\n").unwrap();
+    repo.commit_all("Topic").unwrap();
+    repo.git(&["switch", "-q", "main"]).unwrap();
+    let main = repo.head().unwrap();
+    let changed = "The branches changed. Review the merge again.";
+
+    let merge = repo.merge_operation("topic", MergeMode::Default).unwrap();
+    repo.git(&["switch", "-q", "topic"]).unwrap();
+    repo.write("topic.txt", "more\n").unwrap();
+    repo.commit_all("More topic").unwrap();
+    repo.git(&["switch", "-q", "main"]).unwrap();
+    assert_refused(run(&repo, merge), changed);
+
+    // Another branch at the same commit isn't the confirmed target.
+    let merge = repo.merge_operation("topic", MergeMode::Default).unwrap();
+    repo.git(&["switch", "-q", "-c", "twin"]).unwrap();
+    assert_refused(run(&repo, merge), changed);
+    assert_eq!(repo.head().unwrap(), main);
+    assert_eq!(rev(&repo, "main"), main.to_string());
+}
+
+#[test]
+fn git_workflow_squash_conflicts_leave_no_merge_in_progress() {
+    let repo = conflicting_branches();
+    let ours = repo.head().unwrap();
+    let result = run(
+        &repo,
+        repo.merge_operation("other", MergeMode::Squash).unwrap(),
+    );
+    assert_eq!(command_kind(result), CommandErrorKind::Conflict);
+    assert_eq!(repo.head().unwrap(), ours);
+    assert!(!repo.location.git_dir.join("MERGE_HEAD").exists());
+    assert_eq!(
+        load_snapshot(repo.workdir()).unwrap().state,
+        SequenceState::Clean
+    );
+    let conflicted = load_status(repo.workdir()).unwrap().conflicted;
+    assert_eq!(
+        conflicted
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        ["f.txt"]
+    );
+}
+
+#[test]
+fn git_workflow_squash_keeps_an_ignored_file_in_the_way() {
+    let repo = base_repo();
+    repo.git(&["switch", "-q", "-c", "topic"]).unwrap();
+    repo.write("build.log", "from topic\n").unwrap();
+    repo.git(&["add", "-f", "build.log"]).unwrap();
+    repo.git(&["commit", "-q", "-m", "Track the log"]).unwrap();
+    repo.git(&["switch", "-q", "main"]).unwrap();
+    repo.write(".git/info/exclude", "*.log\n").unwrap();
+    repo.write("build.log", "mine, ignored\n").unwrap();
+    let result = run(
+        &repo,
+        repo.merge_operation("topic", MergeMode::Squash).unwrap(),
+    );
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(repo.read("build.log").unwrap(), "mine, ignored\n");
+    assert!(
+        repo.git(&["diff", "--cached", "--name-only"])
+            .unwrap()
+            .trim()
+            .is_empty()
+    );
+}
+
+#[test]
+fn git_workflow_merge_takes_the_branch_when_a_tag_has_its_name() {
+    let repo = base_repo();
+    let base = repo.head().unwrap();
+    repo.git(&["tag", "topic", &base.to_string()]).unwrap();
+    repo.git(&["switch", "-q", "-c", "topic"]).unwrap();
+    repo.write("topic.txt", "topic\n").unwrap();
+    let topic = repo.commit_all("Topic").unwrap();
+    repo.git(&["switch", "-q", "main"]).unwrap();
+    repo.write("main.txt", "main\n").unwrap();
+    repo.commit_all("Main").unwrap();
+    run(
+        &repo,
+        repo.merge_operation("topic", MergeMode::Default).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rev(&repo, "HEAD^2"), topic.to_string());
 }

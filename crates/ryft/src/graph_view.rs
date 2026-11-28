@@ -1620,6 +1620,128 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn git_workflow_dropping_a_branch_merges_with_the_chosen_mode(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::time::Duration;
+
+        use gpui_kit::{
+            AppContext as _,
+            test::{TestAppContextExt as _, TestWindowExt as _},
+        };
+        use ryft_git::test_support::TestRepo;
+
+        use crate::{
+            keyed_id,
+            workspace::tests::{init_test_app, open_workspace},
+        };
+
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            init_test_app(config_dir.path(), cx);
+        });
+        let repo = TestRepo::new().unwrap();
+        repo.write("a.txt", "one\n").unwrap();
+        let base = repo.commit_all("Base").unwrap();
+        repo.git(&["branch", "release"]).unwrap();
+        repo.git(&["switch", "-q", "-c", "other"]).unwrap();
+        repo.write("c.txt", "other\n").unwrap();
+        let other = repo.commit_all("Other").unwrap();
+        repo.git(&["switch", "-q", "-c", "feature", &base.to_string()])
+            .unwrap();
+        repo.write("b.txt", "feature\n").unwrap();
+        let feature = repo.commit_all("Feature").unwrap();
+        repo.git(&["switch", "-q", "main"]).unwrap();
+        let rev = |revision: &str| {
+            repo.git(&["rev-parse", revision])
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+
+        let (handle, workspace) = open_workspace(&repo, cx);
+        let timeout = Duration::from_secs(30);
+        cx.wait_for(handle, timeout, |window, _| {
+            window
+                .try_find(keyed_id("ref-pill", "refs/heads/feature"))
+                .is_some()
+                && window
+                    .try_find(keyed_id("ref-pill", "refs/heads/release"))
+                    .is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.drag_to(
+                keyed_id("ref-pill", "refs/heads/feature"),
+                keyed_id("ref-pill", "refs/heads/release"),
+                cx,
+            )
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find("branch-drop-choice").is_some()
+        })
+        .await;
+        // Row 2 of the choices, Create a merge commit, where Git would
+        // fast-forward.
+        cx.update_window(handle, |_, window, cx| {
+            window.click("branch-drop-choice", cx);
+            window.press("down", cx);
+            window.press("down", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.click("dialog-ok", cx))
+            .unwrap();
+        cx.wait_for(handle, timeout, |_, _| {
+            repo.git(&["rev-parse", "release^2"])
+                .is_ok_and(|parent| parent.trim() == feature.to_string())
+        })
+        .await;
+        assert_eq!(rev("release^1"), base.to_string());
+        assert_eq!(
+            repo.git(&["branch", "--show-current"]).unwrap().trim(),
+            "release"
+        );
+
+        // The target moves while the dialog is open: the switch runs, the
+        // merge doesn't.
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find("dialog-ok").is_none()
+                && window
+                    .try_find(keyed_id("ref-pill", "refs/heads/main"))
+                    .is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.drag_to(
+                keyed_id("ref-pill", "refs/heads/feature"),
+                keyed_id("ref-pill", "refs/heads/main"),
+                cx,
+            )
+        })
+        .unwrap();
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find("dialog-ok").is_some()
+        })
+        .await;
+        repo.git(&["branch", "-f", "main", &other.to_string()])
+            .unwrap();
+        cx.update_window(handle, |_, window, cx| window.click("dialog-ok", cx))
+            .unwrap();
+        let repository = cx.update(|cx| workspace.read(cx).repository().cloned().unwrap());
+        cx.wait_for(handle, timeout, |_, cx| {
+            repo.git(&["branch", "--show-current"]).unwrap().trim() == "main"
+                && repository.read(cx).operation().is_none()
+        })
+        .await;
+        assert_eq!(rev("main"), other.to_string());
+    }
+
+    #[gpui_kit::test]
     async fn double_clicking_a_branch_pill_switches_to_it(cx: &mut gpui_kit::TestAppContext) {
         use std::time::Duration;
 

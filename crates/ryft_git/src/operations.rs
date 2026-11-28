@@ -23,6 +23,49 @@ pub enum PullStrategy {
     Rebase,
 }
 
+/// How a local merge combines the branches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MergeMode {
+    /// Whatever Git's configuration says, such as `merge.ff`.
+    #[default]
+    Default,
+    FastForwardOnly,
+    /// A merge commit even when a fast-forward is possible.
+    NoFastForward,
+    /// The changes staged on the current branch, without a commit or a move
+    /// of HEAD.
+    Squash,
+}
+
+impl MergeMode {
+    pub const ALL: [MergeMode; 4] = [
+        MergeMode::Default,
+        MergeMode::FastForwardOnly,
+        MergeMode::NoFastForward,
+        MergeMode::Squash,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MergeMode::Default => "Git default",
+            MergeMode::FastForwardOnly => "Fast-forward only",
+            MergeMode::NoFastForward => "Create a merge commit",
+            MergeMode::Squash => "Squash into staged changes",
+        }
+    }
+
+    fn flags(self) -> &'static [&'static str] {
+        match self {
+            MergeMode::Default => &[],
+            MergeMode::FastForwardOnly => &["--ff-only"],
+            MergeMode::NoFastForward => &["--no-ff"],
+            // `--ff` overrides a `merge.ff = false` that refuses a squash;
+            // an ignored file in the way stops it instead of being replaced.
+            MergeMode::Squash => &["--squash", "--ff", "--no-overwrite-ignore"],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SequenceKind {
     Merge,
@@ -175,8 +218,16 @@ pub enum Operation {
         expected_local: Oid,
         expected_remote: Oid,
     },
+    /// Merges `reference`, a full ref such as `refs/heads/topic`, into the
+    /// checked-out branch. The merge runs only while `reference` is still at
+    /// `expected_source` and HEAD is still `target_branch` (`None`: detached)
+    /// at `expected_target` (`None`: unborn), the state the user confirmed.
     Merge {
         reference: String,
+        mode: MergeMode,
+        expected_source: Oid,
+        target_branch: Option<String>,
+        expected_target: Option<Oid>,
     },
     Rebase {
         onto: String,
@@ -495,7 +546,12 @@ impl Operation {
             Operation::Pull(_) => "Pull".into(),
             Operation::Push { .. } => "Push".into(),
             Operation::PushWithLease { .. } => "Force push".into(),
-            Operation::Merge { reference } => format!("Merge {reference}"),
+            Operation::Merge {
+                reference,
+                mode: MergeMode::Squash,
+                ..
+            } => format!("Squash {}", short_ref_name(reference)),
+            Operation::Merge { reference, .. } => format!("Merge {}", short_ref_name(reference)),
             Operation::Rebase { onto } => format!("Rebase onto {onto}"),
             Operation::InteractiveRebase { .. } => "Interactive rebase".into(),
             Operation::CherryPick { .. } => "Cherry-pick".into(),
@@ -811,8 +867,26 @@ impl Operation {
                     &refspec,
                 ])?;
             }
-            Operation::Merge { reference } => {
-                runner.run(&["merge", "--no-edit", reference])?;
+            Operation::Merge {
+                reference,
+                mode,
+                expected_source,
+                target_branch,
+                expected_target,
+            } => {
+                check_merge(
+                    &location.workdir,
+                    reference,
+                    *mode,
+                    *expected_source,
+                    target_branch,
+                    *expected_target,
+                )?;
+                let name = merge_name(&location.workdir, reference)?;
+                let mut arguments = vec!["merge", "--no-edit"];
+                arguments.extend(mode.flags());
+                arguments.push(name);
+                runner.run(&arguments)?;
             }
             Operation::Rebase { onto } => {
                 runner.run(&["rebase", onto])?;
@@ -1150,6 +1224,103 @@ fn remote_is_mirror(workdir: &Path, remote: &str) -> Result<bool, GitError> {
         Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(false),
         Err(error) => Err(error.into()),
     }
+}
+
+/// The name Git shows for the full ref `reference`: `topic` for
+/// `refs/heads/topic`, `origin/main` for `refs/remotes/origin/main`.
+pub fn short_ref_name(reference: &str) -> &str {
+    ["refs/heads/", "refs/remotes/", "refs/tags/"]
+        .iter()
+        .find_map(|prefix| reference.strip_prefix(prefix))
+        .unwrap_or(reference)
+}
+
+/// The name to give `git merge` for the full ref `reference`: its short
+/// name, which Git puts in the merge message, unless another ref has that
+/// name too and Git would pick that one; then the full ref.
+fn merge_name<'a>(workdir: &Path, reference: &'a str) -> Result<&'a str, GitError> {
+    let short = short_ref_name(reference);
+    if short == reference {
+        return Ok(reference);
+    }
+    let repository = git2::Repository::open(workdir)?;
+    // The refs Git tries for a short name, in its order.
+    let candidates = [
+        format!("refs/{short}"),
+        format!("refs/tags/{short}"),
+        format!("refs/heads/{short}"),
+        format!("refs/remotes/{short}"),
+        format!("refs/remotes/{short}/HEAD"),
+    ];
+    let ambiguous = repository.path().join(short).is_file()
+        || candidates
+            .iter()
+            .filter(|candidate| candidate.as_str() != reference)
+            .any(|candidate| repository.find_reference(candidate).is_ok());
+    Ok(if ambiguous { reference } else { short })
+}
+
+/// Refuses a merge whose branches moved since the user confirmed it, and a
+/// fast-forward or squash that can't run cleanly, before Git changes
+/// anything.
+fn check_merge(
+    workdir: &Path,
+    reference: &str,
+    mode: MergeMode,
+    expected_source: Oid,
+    target_branch: &Option<String>,
+    expected_target: Option<Oid>,
+) -> Result<(), GitError> {
+    let repository = git2::Repository::open(workdir)?;
+    let source = match repository.refname_to_id(reference) {
+        Ok(oid) => Some(oid),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    // Another branch at the same commit isn't the confirmed target.
+    if source != Some(expected_source)
+        || crate::undo::head_position(&repository)? != (target_branch.clone(), expected_target)
+    {
+        return Err(GitError::Invalid(
+            "The branches changed. Review the merge again.".to_string(),
+        ));
+    }
+    match mode {
+        MergeMode::FastForwardOnly => {
+            if let Some(target) = expected_target
+                && target != expected_source
+                && !repository.graph_descendant_of(expected_source, target)?
+                && !repository.graph_descendant_of(target, expected_source)?
+            {
+                return Err(GitError::Invalid(
+                    "Can't fast-forward: the branches have diverged.".to_string(),
+                ));
+            }
+        }
+        MergeMode::Squash => {
+            let refuse = |message: &str| Err(GitError::Invalid(message.to_string()));
+            let Some(target) = expected_target else {
+                return refuse("Commit something before squashing a branch into it.");
+            };
+            if repository.state() != git2::RepositoryState::Clean {
+                return refuse("Finish or abort what is in progress before squashing a branch.");
+            }
+            let index = repository.index()?;
+            if index.has_conflicts() {
+                return refuse("Resolve the conflicts before squashing a branch.");
+            }
+            // The squash's changes would mix with work staged before it.
+            let head_tree = repository.find_commit(target)?.tree()?;
+            let staged = repository.diff_tree_to_index(Some(&head_tree), Some(&index), None)?;
+            if staged.deltas().len() > 0 {
+                return refuse(
+                    "Commit or unstage your staged changes first, so the squash stages only its own.",
+                );
+            }
+        }
+        MergeMode::Default | MergeMode::NoFastForward => {}
+    }
+    Ok(())
 }
 
 fn changed_since_confirmed(what: &str) -> GitError {

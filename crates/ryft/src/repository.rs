@@ -9,10 +9,10 @@ use gpui_kit::{AppContext as _, Context, EventEmitter, SharedString, Subscriptio
 use notify::Watcher as _;
 use ryft_git::{
     CommandErrorKind, CommitDetails, CommitSummary, CompareDetails, CompareMode, GitError,
-    IgnoreChecker, Oid, Operation, OperationOutcome, PendingUndo, Progress, RepoLocation,
-    RepoSnapshot, RunOptions, SequenceState, SwitchTarget, Topology, UndoEntry, WorkingTreeStatus,
-    load_commit_details, load_commit_summaries, load_compare, load_snapshot, load_status,
-    load_topology,
+    IgnoreChecker, MergeMode, Oid, Operation, OperationOutcome, PendingUndo, Progress,
+    RepoLocation, RepoSnapshot, RunOptions, SequenceState, SwitchTarget, Topology, UndoEntry,
+    WorkingTreeStatus, load_commit_details, load_commit_summaries, load_compare, load_snapshot,
+    load_status, load_topology,
 };
 use ryft_graph::{GraphBuilder, GraphRow};
 use ryft_telemetry::{
@@ -454,6 +454,8 @@ impl EventEmitter<RepositoryEvent> for Repository {}
 struct OperationResult {
     outcome: OperationOutcome,
     head: Option<Oid>,
+    /// Whether a squash merge staged changes.
+    squash_staged: bool,
     pending_tokens: Vec<PendingToken>,
     pending_passphrases: Vec<PendingPassphrase>,
     undo_entry: Option<UndoEntry>,
@@ -1490,6 +1492,13 @@ impl Repository {
                     Operation::Commit { .. } => ryft_git::head_oid(&location.workdir)?,
                     _ => None,
                 };
+                let squash_staged = match background_operation {
+                    Operation::Merge {
+                        mode: MergeMode::Squash,
+                        ..
+                    } => ryft_git::index_differs_from_head(&location.workdir)?,
+                    _ => false,
+                };
                 let (pending_tokens, pending_passphrases) = session
                     .map(|session| {
                         (
@@ -1501,6 +1510,7 @@ impl Repository {
                 Ok::<_, GitError>(OperationResult {
                     outcome,
                     head,
+                    squash_staged,
                     pending_tokens,
                     pending_passphrases,
                     undo_entry,
@@ -1586,6 +1596,7 @@ impl Repository {
             Ok(OperationResult {
                 outcome: OperationOutcome::Done,
                 head,
+                squash_staged,
                 pending_tokens,
                 pending_passphrases,
                 undo_entry,
@@ -1599,7 +1610,7 @@ impl Repository {
                 let action = self.record_undo(&operation, undo_entry, cx);
                 if !interactive {
                     self.background_error = None;
-                } else if let Some(message) = success_message(&operation, head) {
+                } else if let Some(message) = success_message(&operation, head, squash_staged) {
                     cx.emit(RepositoryEvent::OperationSucceeded {
                         message: message.into(),
                         action,
@@ -1614,6 +1625,17 @@ impl Repository {
                 }
                 let kind = error.command_kind();
                 match (kind, &operation) {
+                    // A squash leaves no merge to continue: the conflicts are
+                    // resolved in the index and committed like any change.
+                    (
+                        Some(CommandErrorKind::Conflict),
+                        Operation::Merge {
+                            mode: MergeMode::Squash,
+                            ..
+                        },
+                    ) => cx.emit(RepositoryEvent::Warning(
+                        "Resolve the conflicts, then commit the squash.".into(),
+                    )),
                     (Some(CommandErrorKind::Conflict), _) => cx.emit(RepositoryEvent::Warning(
                         format!("{label} stopped with conflicts").into(),
                     )),
@@ -1956,6 +1978,11 @@ impl Repository {
 fn sequence_paused(operation: &Operation, error: &GitError) -> bool {
     match operation {
         Operation::Continue(..) => true,
+        // A conflicted squash makes no MERGE_HEAD, so nothing continues it.
+        Operation::Merge {
+            mode: MergeMode::Squash,
+            ..
+        } => false,
         Operation::Merge { .. }
         | Operation::Rebase { .. }
         | Operation::InteractiveRebase { .. }
@@ -2024,7 +2051,13 @@ fn classify_git_change(path: &Path, relative: &Path, own: bool) -> RefreshScope 
     }
 }
 
-fn success_message(operation: &Operation, head: Option<Oid>) -> Option<String> {
+/// The notification after `operation` succeeded; `squash_staged` tells
+/// whether a squash merge staged anything.
+fn success_message(
+    operation: &Operation,
+    head: Option<Oid>,
+    squash_staged: bool,
+) -> Option<String> {
     match operation {
         Operation::ApplyPatch {
             kind: ryft_git::PatchKind::Discard,
@@ -2088,7 +2121,17 @@ fn success_message(operation: &Operation, head: Option<Oid>) -> Option<String> {
         } => Some(format!(
             "Force-pushed {local_branch} to {remote}/{remote_branch}"
         )),
-        Operation::Merge { reference } => Some(format!("Merged {reference}")),
+        Operation::Merge {
+            mode: MergeMode::Squash,
+            ..
+        } => Some(if squash_staged {
+            "Changes staged. Commit to finish the squash.".to_string()
+        } else {
+            "Already up to date.".to_string()
+        }),
+        Operation::Merge { reference, .. } => {
+            Some(format!("Merged {}", ryft_git::short_ref_name(reference)))
+        }
         Operation::Rebase { onto } => Some(format!("Rebased onto {onto}")),
         Operation::InteractiveRebase { .. } => Some("Interactive rebase finished".to_string()),
         Operation::CherryPick { oid, .. } => Some(format!("Cherry-picked {}", short_sha(*oid))),
