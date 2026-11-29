@@ -1003,8 +1003,10 @@ mod tests {
         cx.update(|cx| assert_eq!(repository.read(cx).open_file(), None));
         cx.update_window(handle, |_, window, cx| window.click("dialog-ok", cx))
             .unwrap();
+        // Ryft's Git checks the version out with the line endings its
+        // configuration asks for, such as `core.autocrlf` on Windows.
         cx.wait_for(handle, timeout, |_, _| {
-            repo.read("new.txt").unwrap() == "from A\n"
+            repo.read("new.txt").unwrap().replace("\r\n", "\n") == "from A\n"
         })
         .await;
         assert_eq!(repo.git(&["show", ":new.txt"]).unwrap(), "staged\n");
