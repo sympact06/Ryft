@@ -2,6 +2,21 @@
 
 Ryft's changes in each release, written by script/changelog.sh from the commit history. Ryft shows them in What's New.
 
+## 0.1.9 - 2026-11-30
+
+### New
+
+- Connect your ChatGPT plan to a profile in Settings → Profiles
+- Generate a commit message from your staged changes with ChatGPT
+- Draft a pull request from the branch diff with ChatGPT
+- Compose staged changes into a series of commits with ChatGPT
+- Send a reviewed error report when an AI draft fails
+- Show the source code, third-party licenses and copyright in About
+
+### Fixed
+
+- Stop showing the old branch in the toolbar and sidebar after switching
+
 ## 0.1.8 - 2026-11-29
 
 ### New
