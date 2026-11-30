@@ -87,6 +87,10 @@ pub struct ReleaseAsset {
     pub name: String,
     pub browser_download_url: String,
     pub size: u64,
+    /// `sha256:<hex>` of the uploaded file. GitHub computes it for uploads
+    /// since mid-2025; other servers of this shape may leave it out.
+    #[serde(default)]
+    pub digest: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -720,9 +724,27 @@ pub fn download(url: &str) -> Result<Vec<u8>, GitHubError> {
 /// The newest published release of a public repository. A repository without
 /// releases answers `GitHubError::Api { status: 404, .. }`.
 pub fn latest_release(endpoints: &Endpoints, slug: &RepoSlug) -> Result<Release, GitHubError> {
+    get_release(endpoints, slug, "latest")
+}
+
+/// The published release tagged `tag` in a public repository, or
+/// `GitHubError::Api { status: 404, .. }` when there is none.
+pub fn release_by_tag(
+    endpoints: &Endpoints,
+    slug: &RepoSlug,
+    tag: &str,
+) -> Result<Release, GitHubError> {
+    get_release(endpoints, slug, &format!("tags/{tag}"))
+}
+
+fn get_release(
+    endpoints: &Endpoints,
+    slug: &RepoSlug,
+    which: &str,
+) -> Result<Release, GitHubError> {
     let response = agent()
         .get(format!(
-            "{}/repos/{}/{}/releases/latest",
+            "{}/repos/{}/{}/releases/{which}",
             endpoints.api, slug.owner, slug.name
         ))
         .header("Accept", "application/vnd.github+json")

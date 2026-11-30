@@ -243,7 +243,7 @@ fn latest_release_reads_tag_and_assets() {
         if request.path == "/repos/octo/app/releases/latest" {
             reply(
                 200,
-                r#"{"tag_name":"v0.2.0","name":null,"html_url":"https://github.com/octo/app/releases/tag/v0.2.0","draft":false,"assets":[{"name":"App-0.2.0-macos-arm64.zip","browser_download_url":"https://github.com/octo/app/releases/download/v0.2.0/App-0.2.0-macos-arm64.zip","size":1024,"state":"uploaded"},{"name":"App-0.2.0-windows-x86_64-setup.exe","browser_download_url":"https://github.com/octo/app/releases/download/v0.2.0/App-0.2.0-windows-x86_64-setup.exe","size":2048,"content_type":"application/octet-stream"}]}"#,
+                r#"{"tag_name":"v0.2.0","name":null,"html_url":"https://github.com/octo/app/releases/tag/v0.2.0","draft":false,"assets":[{"name":"App-0.2.0-macos-arm64.zip","browser_download_url":"https://github.com/octo/app/releases/download/v0.2.0/App-0.2.0-macos-arm64.zip","size":1024,"state":"uploaded","digest":"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},{"name":"App-0.2.0-windows-x86_64-setup.exe","browser_download_url":"https://github.com/octo/app/releases/download/v0.2.0/App-0.2.0-windows-x86_64-setup.exe","size":2048,"content_type":"application/octet-stream"}]}"#,
             )
         } else {
             reply(404, r#"{"message":"Not Found"}"#)
@@ -264,6 +264,10 @@ fn latest_release_reads_tag_and_assets() {
                         "https://github.com/octo/app/releases/download/v0.2.0/App-0.2.0-macos-arm64.zip"
                             .into(),
                     size: 1024,
+                    digest: Some(
+                        "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                            .into()
+                    ),
                 },
                 ReleaseAsset {
                     name: "App-0.2.0-windows-x86_64-setup.exe".into(),
@@ -271,6 +275,7 @@ fn latest_release_reads_tag_and_assets() {
                         "https://github.com/octo/app/releases/download/v0.2.0/App-0.2.0-windows-x86_64-setup.exe"
                             .into(),
                     size: 2048,
+                    digest: None,
                 },
             ],
         }

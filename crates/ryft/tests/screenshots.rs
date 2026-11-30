@@ -127,6 +127,7 @@ fn main() {
         init(services, cx);
         cx.set_global(Updater::new(UpdaterConfig {
             endpoints: Endpoints::default(),
+            github: Endpoints::default(),
             current_version: Version::new(0, 1, 0),
             install: None,
             staging_directory: config_dir.path().join("updates"),
