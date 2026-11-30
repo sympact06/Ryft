@@ -1,4 +1,6 @@
 mod cli;
+#[cfg(feature = "compose-commits-preview")]
+mod compose;
 mod conflicts;
 mod diff;
 mod history;
@@ -17,6 +19,11 @@ use std::{
 };
 
 pub use cli::{CommandOutput, ExecContext, GitCli, Progress, RunOptions, classify};
+#[cfg(feature = "compose-commits-preview")]
+pub use compose::{
+    ComposeGroup, ComposeOutcome, ComposePlan, ComposeSnapshot, ComposeUnit, ComposedCommit,
+    compose_snapshot, run_compose,
+};
 pub use conflicts::{
     ConflictChoice, ConflictMarkerError, ConflictRegion, conflict_replacement,
     parse_conflict_markers,
