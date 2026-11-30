@@ -1,6 +1,7 @@
 //! The event catalog. Every prop is an enum, a number, a bucket, a version, a
-//! sanitized code location or a name the code spells out as `&'static str`,
-//! so no event can carry a path, a name or other text the user typed.
+//! sanitized code location, an AI provider's model id or a name the code
+//! spells out as `&'static str`, so no event can carry a path, a name or
+//! other text the user typed.
 
 use std::{borrow::Cow, collections::BTreeMap, fmt};
 
@@ -17,6 +18,12 @@ pub struct Name(Cow<'static, str>);
 impl Name {
     pub const fn new(name: &'static str) -> Name {
         Name(Cow::Borrowed(name))
+    }
+
+    /// A protocol token such as an AI provider's event type or error code,
+    /// checked like a name from the queue. `None` unless it's snake_case.
+    pub fn from_token(text: &str) -> Option<Name> {
+        Name::is_valid(text).then(|| Name(Cow::Owned(text.to_owned())))
     }
 
     pub fn as_str(&self) -> &str {
@@ -91,6 +98,47 @@ impl<'de> Deserialize<'de> for ActionName {
         } else {
             Err(de::Error::custom("not a Ryft action name"))
         }
+    }
+}
+
+/// A model id from the AI provider's catalog, such as `gpt-6.2-sol`. It comes
+/// from the provider, not from text the user typed, and is checked anyway.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ModelName(String);
+
+impl ModelName {
+    /// `None` unless the id is lowercase letters, digits, `.`, `_` and `-`.
+    pub fn new(text: &str) -> Option<ModelName> {
+        ModelName::is_valid(text).then(|| ModelName(text.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_valid(text: &str) -> bool {
+        (1..=64).contains(&text.len())
+            && text.starts_with(|character: char| {
+                character.is_ascii_lowercase() || character.is_ascii_digit()
+            })
+            && text.chars().all(|character| {
+                character.is_ascii_lowercase()
+                    || character.is_ascii_digit()
+                    || matches!(character, '.' | '_' | '-')
+            })
+    }
+}
+
+impl Serialize for ModelName {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for ModelName {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        ModelName::new(&text).ok_or_else(|| de::Error::custom("not a model id"))
     }
 }
 
@@ -395,6 +443,11 @@ names!(UpdateStage {
     Verify,
     Install
 });
+names!(AiDraftKind {
+    CommitMessage,
+    PullRequest,
+    CommitPlan
+});
 
 /// The default branch setting, reduced to the common choices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -599,6 +652,15 @@ pub enum Event {
         outcome: Outcome,
     },
     GithubSignedOut {},
+    AiDraftFinished(Box<AiDraftFinished>),
+    AiDraftResolved {
+        kind: AiDraftKind,
+        used: bool,
+    },
+    ChatgptSignIn {
+        outcome: Outcome,
+    },
+    ChatgptSignedOut {},
     ConflictChoice {
         choice: ConflictChoice,
     },
@@ -727,6 +789,62 @@ impl OperationFinished {
     }
 }
 
+/// Never the changes sent, the prompt or the draft. A failed request also
+/// reports the shape of the reply: protocol tokens and counts, no text.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AiDraftFinished {
+    pub kind: AiDraftKind,
+    pub outcome: Outcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<Name>,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelName>,
+    /// Which of Ryft's checks refused the reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<Name>,
+    /// `sse`, `json`, `other` or `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<Name>,
+    /// Stream event types in the order first seen, at most 24.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub event_types: Vec<Name>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_code: Option<Name>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<Name>,
+}
+
+impl AiDraftFinished {
+    /// A draft without any of the failure details.
+    pub fn new(
+        kind: AiDraftKind,
+        outcome: Outcome,
+        error_kind: Option<Name>,
+        duration_ms: u64,
+        model: Option<ModelName>,
+    ) -> AiDraftFinished {
+        AiDraftFinished {
+            kind,
+            outcome,
+            error_kind,
+            duration_ms,
+            model,
+            check: None,
+            content_type: None,
+            event_types: Vec::new(),
+            events: None,
+            bytes: None,
+            provider_code: None,
+            incomplete_reason: None,
+        }
+    }
+}
+
 /// How many languages `session_ended` lists; the rest are dropped.
 pub const MAX_LANGUAGES: usize = 20;
 
@@ -752,6 +870,10 @@ impl Event {
             Event::ViewOpened { .. } => "view_opened",
             Event::GithubSignIn { .. } => "github_sign_in",
             Event::GithubSignedOut {} => "github_signed_out",
+            Event::AiDraftFinished(_) => "ai_draft_finished",
+            Event::AiDraftResolved { .. } => "ai_draft_resolved",
+            Event::ChatgptSignIn { .. } => "chatgpt_sign_in",
+            Event::ChatgptSignedOut {} => "chatgpt_signed_out",
             Event::ConflictChoice { .. } => "conflict_choice",
             Event::ExternalToolLaunched { .. } => "external_tool_launched",
             Event::UpdateChecked { .. } => "update_checked",
@@ -843,11 +965,20 @@ impl Event {
             fixup: 2,
             drop: 1,
         });
-        let mut operations: Vec<Event> =
-            [operation, commit, pull, stash, reset, patch, abort, rebase]
-                .into_iter()
-                .map(|operation| Event::OperationFinished(Box::new(operation)))
-                .collect();
+        let compose = OperationFinished::new(
+            Name::new("compose_commits"),
+            Trigger::User,
+            Outcome::Succeeded,
+            None,
+            3100,
+            Bucket::Zero,
+        );
+        let mut operations: Vec<Event> = [
+            operation, commit, pull, stash, reset, patch, abort, rebase, compose,
+        ]
+        .into_iter()
+        .map(|operation| Event::OperationFinished(Box::new(operation)))
+        .collect();
         let mut samples = vec![
             Event::AppStarted {
                 launch: Launch::AfterUpdate,
@@ -933,6 +1064,10 @@ impl Event {
                 setting: Name::new("ui_font_size"),
                 value: SettingValue::Number(14.0),
             },
+            Event::SettingChanged {
+                setting: Name::new("ai_drafts"),
+                value: SettingValue::Bool(true),
+            },
             Event::RepositoryOpened(Box::new(RepositoryOpened {
                 source: RepositorySource::Recent,
                 commits: Bucket::UpTo5000,
@@ -979,6 +1114,51 @@ impl Event {
                 outcome: Outcome::Succeeded,
             },
             Event::GithubSignedOut {},
+            Event::AiDraftFinished(Box::new(AiDraftFinished::new(
+                AiDraftKind::CommitMessage,
+                Outcome::Succeeded,
+                None,
+                4200,
+                ModelName::new("gpt-6.2-sol"),
+            ))),
+            Event::AiDraftFinished(Box::new(AiDraftFinished {
+                check: Some(Name::new("stream_ended")),
+                content_type: Some(Name::new("none")),
+                event_types: vec![
+                    Name::new("response_created"),
+                    Name::new("response_in_progress"),
+                ],
+                events: Some(2),
+                bytes: Some(1840),
+                incomplete_reason: Some(Name::new("max_output_tokens")),
+                ..AiDraftFinished::new(
+                    AiDraftKind::CommitPlan,
+                    Outcome::Failed,
+                    Some(Name::new("incomplete")),
+                    300_000,
+                    ModelName::new("gpt-6.2-sol"),
+                )
+            })),
+            Event::AiDraftFinished(Box::new(AiDraftFinished {
+                content_type: Some(Name::new("json")),
+                bytes: Some(220),
+                provider_code: Some(Name::new("context_length_exceeded")),
+                ..AiDraftFinished::new(
+                    AiDraftKind::PullRequest,
+                    Outcome::Failed,
+                    Some(Name::new("rejected")),
+                    900,
+                    ModelName::new("gpt-6.2-sol"),
+                )
+            })),
+            Event::AiDraftResolved {
+                kind: AiDraftKind::PullRequest,
+                used: true,
+            },
+            Event::ChatgptSignIn {
+                outcome: Outcome::Succeeded,
+            },
+            Event::ChatgptSignedOut {},
             Event::ConflictChoice {
                 choice: ConflictChoice::Theirs,
             },
@@ -1091,6 +1271,8 @@ mod tests {
         assert!(serde_json::from_str::<ActionName>("\"ryft::Fetch\"").is_ok());
         assert!(serde_json::from_str::<ActionName>("\"editor::Copy\"").is_err());
         assert_eq!(ActionName::new("gpui_kit::Copy"), None);
+        assert!(serde_json::from_str::<ModelName>("\"gpt-6.2-sol\"").is_ok());
+        assert!(serde_json::from_str::<ModelName>("\"Ada Lovelace\"").is_err());
     }
 
     #[test]
