@@ -314,7 +314,7 @@ fn generate(
                 let details = provider.failure_details(&error);
                 (ai_requests::draft_failure(error), Some(details))
             }
-            ai_requests::Failure::Draft(error) => (error.to_string().into(), None),
+            ai_requests::Failure::Draft { error, .. } => (error.to_string().into(), None),
         });
         if cancelled.load(Ordering::Acquire) {
             // Cancelled from elsewhere, such as turning AI drafts off: this
