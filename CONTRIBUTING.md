@@ -16,6 +16,12 @@ Point `RYFT_CONFIG_DIR` at a scratch folder to keep your own settings, profiles 
 RYFT_CONFIG_DIR=/tmp/ryft-config RYFT_LOG=debug cargo run -p ryft
 ```
 
+Other variables for development:
+
+- `RYFT_TELEMETRY=1` sends usage data from a development build, which sends none otherwise; `RYFT_TELEMETRY_URL` points it at another endpoint, such as a local copy of the website.
+- `RYFT_UPDATE_API_URL` points update checks at another GitHub-style API, such as a local test server.
+- `RYFT_AI_REPORT_URL` sends AI error reports to another endpoint.
+
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) explains how the crates fit together.
 
 ## Before you open a pull request
@@ -89,7 +95,7 @@ Every commit subject can become a line in What's New and in the release notes on
 
   The values are `new`, `changed`, `fixed`, `removed` and `skip`. Use `skip` for anything a user wouldn't notice. Fixes and security fixes almost always need `Changelog: fixed`, since their subjects rarely start with Fix.
 - **Check:** `script/changelog.sh preview` prints the changes since the last release as they will appear. Read it before you push.
-- **Releases:** a `Release x.y.z` commit holds only the version in `Cargo.toml` and `Cargo.lock` and the new section of `CHANGELOG.md`, written by `script/changelog.sh` and then edited by hand where a line reads badly. Commit `CHANGELOG.md` only there, or to correct an already released section.
+- **Releases:** a `Release x.y.z` commit holds only the version in `Cargo.toml` and `Cargo.lock` and the new section of `CHANGELOG.md`, written by `script/changelog.sh` and then edited by hand where a line reads badly. Commit `CHANGELOG.md` only there, or to correct an already released section. [docs/RELEASING.md](docs/RELEASING.md) describes publishing.
 
 ## Platforms
 
