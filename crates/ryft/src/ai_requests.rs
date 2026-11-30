@@ -60,6 +60,10 @@ pub(crate) struct Provider {
 }
 
 impl Provider {
+    pub(crate) fn billing(&self) -> SharedString {
+        format!("Using ChatGPT plan · {}", self.model).into()
+    }
+
     /// Diagnostic text for a failed request: no staged changes or credentials.
     pub(crate) fn failure_details(&self, error: &AiError) -> SharedString {
         format!(

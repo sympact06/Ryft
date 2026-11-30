@@ -7,6 +7,8 @@ mod account_tests;
 #[cfg(feature = "chatgpt-plan-preview")]
 mod ai;
 #[cfg(feature = "chatgpt-plan-preview")]
+mod ai_pr;
+#[cfg(feature = "chatgpt-plan-preview")]
 mod ai_requests;
 pub mod brand;
 #[cfg(feature = "chatgpt-plan-preview")]

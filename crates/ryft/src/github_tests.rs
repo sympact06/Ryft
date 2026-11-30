@@ -546,6 +546,175 @@ async fn create_pull_request_posts_the_current_branch(cx: &mut TestAppContext) {
     .await;
 }
 
+#[cfg(feature = "chatgpt-plan-preview")]
+#[gpui_kit::test]
+async fn ai_pr_draft_uses_remote_tracking_merge_base_and_never_publishes_until_create(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let config = tempfile::tempdir().unwrap();
+    let repo = TestRepo::new().unwrap();
+    repo.write("common.txt", "common\n").unwrap();
+    repo.commit_all("Initial").unwrap();
+    repo.git(&["branch", "-M", "main"]).unwrap();
+    repo.git(&["branch", "feature"]).unwrap();
+    repo.write("base.txt", "base-only-marker\n").unwrap();
+    repo.commit_all("Base-only subject").unwrap();
+    repo.git(&["switch", "feature"]).unwrap();
+    repo.write("change.txt", "feature-marker\n").unwrap();
+    repo.write("excluded.txt", "excluded-by-details\n").unwrap();
+    let head = repo.commit_all("Feature subject").unwrap().to_string();
+    repo.write("staged.txt", "uncommitted-marker\n").unwrap();
+    repo.git(&["add", "staged.txt"]).unwrap();
+    repo.write("change.txt", "feature-marker\nworking-marker\n")
+        .unwrap();
+    repo.git(&["remote", "add", "origin", REMOTE_URL]).unwrap();
+    for branch in ["main", "feature"] {
+        repo.git(&[
+            "update-ref",
+            &format!("refs/remotes/origin/{branch}"),
+            branch,
+        ])
+        .unwrap();
+    }
+    repo.git(&["config", "branch.feature.remote", "origin"])
+        .unwrap();
+    repo.git(&["config", "branch.feature.merge", "refs/heads/feature"])
+        .unwrap();
+    let route_head = head.clone();
+    let server = Arc::new(
+        MockServer::start(move |request, _| repository_api(request, &route_head)).unwrap(),
+    );
+    let ai = cx.update(|cx| {
+        cx.set_reduce_motion(true);
+        init_test_app(config.path(), cx);
+        sign_in_as_octo(&server, cx);
+        crate::ai::tests::mock_chatgpt(
+            cx,
+            serde_json::json!({
+                "title": "Reviewed PR",
+                "summary": "Explain the feature",
+                "changes": ["Add feature output"],
+            }),
+        )
+    });
+    let (handle, _) = open_workspace(&repo, cx);
+    cx.wait_for(handle, TIMEOUT, |window, _| {
+        window
+            .try_find(keyed_id("commit-row", head.clone()))
+            .is_some()
+            && window.try_find(keyed_id("branch-item", "pr:7")).is_some()
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(
+            Box::new(crate::CreatePullRequest {
+                branch: Default::default(),
+            }),
+            cx,
+        )
+    })
+    .unwrap();
+    click_when_present(handle, "ai-generate-pr-draft".into(), cx).await;
+    cx.wait_for(handle, TIMEOUT, |window, _| {
+        window
+            .try_find("ai-pr-send")
+            .is_some_and(|button| button.disabled() != Some(true))
+    })
+    .await;
+    repo.git(&["update-ref", "refs/remotes/origin/main", "feature~1"])
+        .unwrap();
+    click_when_present(handle, "ai-pr-send".into(), cx).await;
+    cx.wait_for(handle, TIMEOUT, |window, _| {
+        window.try_find("ai-pr-draft-error").is_some()
+    })
+    .await;
+    assert!(ai.requests().is_empty());
+    click_when_present(handle, "ai-pr-cancel".into(), cx).await;
+    repo.git(&["update-ref", "refs/remotes/origin/main", "main"])
+        .unwrap();
+    for (previous_requests, invalidate) in [true, false].into_iter().enumerate() {
+        click_when_present(handle, "ai-generate-pr-draft".into(), cx).await;
+        cx.wait_for(handle, TIMEOUT, |window, _| {
+            window
+                .try_find("ai-pr-send")
+                .is_some_and(|button| button.disabled() != Some(true))
+        })
+        .await;
+        assert_eq!(ai.requests().len(), previous_requests);
+        cx.update_window(handle, |_, window, _| {
+            assert!(window.try_find("ai-pr-prompt").is_none());
+        })
+        .unwrap();
+        if invalidate {
+            click_when_present(handle, "ai-pr-details".into(), cx).await;
+            cx.wait_for(handle, TIMEOUT, |window, _| {
+                window.try_find("ai-pr-prompt").is_some()
+            })
+            .await;
+            click_when_present(handle, keyed_id("ai-pr-path", "1"), cx).await;
+            click_when_present(handle, "ai-pr-details".into(), cx).await;
+            cx.wait_for(handle, TIMEOUT, |window, _| {
+                window.try_find("ai-pr-prompt").is_none()
+            })
+            .await;
+            assert_eq!(ai.requests().len(), previous_requests);
+        }
+        click_when_present(handle, "ai-pr-send".into(), cx).await;
+        cx.wait_for(handle, TIMEOUT, |window, _| {
+            window.try_find("ai-pr-preview").is_some()
+        })
+        .await;
+        let requests = ai.requests();
+        assert_eq!(requests.len(), previous_requests + 1);
+        let payload = crate::ai::tests::chatgpt_evidence(requests.last().unwrap());
+        assert!(payload.contains("feature-marker") && payload.contains("Feature subject"));
+        assert_eq!(payload.contains("excluded-by-details"), !invalidate);
+        for marker in [
+            "base-only-marker",
+            "Base-only subject",
+            "uncommitted-marker",
+            "working-marker",
+        ] {
+            assert!(!payload.contains(marker));
+        }
+        assert!(requested(&server, "POST", "/repos/acme/widgets/pulls").is_none());
+        click_when_present(handle, "ai-pr-use-draft".into(), cx).await;
+        assert!(requested(&server, "POST", "/repos/acme/widgets/pulls").is_none());
+        if invalidate {
+            repo.git(&["update-ref", "refs/remotes/origin/main", "feature~1"])
+                .unwrap();
+            click_when_present(handle, "dialog-ok".into(), cx).await;
+            cx.wait_for(handle, TIMEOUT, |window, _| {
+                window.try_find("ai-pr-keep").is_some()
+            })
+            .await;
+            assert!(requested(&server, "POST", "/repos/acme/widgets/pulls").is_none());
+            repo.git(&["update-ref", "refs/remotes/origin/main", "main"])
+                .unwrap();
+        }
+    }
+    click_when_present(handle, "dialog-ok".into(), cx).await;
+    cx.wait_for(handle, TIMEOUT, |_, _| {
+        requested(&server, "POST", "/repos/acme/widgets/pulls").is_some()
+    })
+    .await;
+    let requests = server.requests();
+    let posts: Vec<_> = requests
+        .iter()
+        .filter(|request| request.method == "POST" && request.path == "/repos/acme/widgets/pulls")
+        .collect();
+    assert_eq!(posts.len(), 1);
+    let body: serde_json::Value = serde_json::from_str(&posts[0].body).unwrap();
+    assert_eq!(body["title"], "Reviewed PR");
+    assert_eq!(body["base"], "main");
+    assert_eq!(body["head"], "feature");
+    assert_eq!(
+        body["body"],
+        "## Summary\nExplain the feature\n\n## Changes\n- Add feature output\n\n## Testing\nNot verified in Ryft."
+    );
+}
+
 #[gpui_kit::test]
 async fn device_flow_signs_the_profile_in(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
