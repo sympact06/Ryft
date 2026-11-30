@@ -1,0 +1,7 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "ID tokens for the ChatGPT sign-in tests, signed with a test key in the same file"
+targetRules = ["jwt"]
+paths = ['''^crates/ryft_ai/src/chatgpt/tests\.rs$''']
