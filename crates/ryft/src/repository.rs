@@ -444,6 +444,11 @@ pub enum RepositoryEvent {
         message: SharedString,
         action: Option<SuccessAction>,
     },
+    #[cfg(feature = "compose-commits-preview")]
+    Composed {
+        outcome: Arc<ryft_git::ComposeOutcome>,
+        action: Option<SuccessAction>,
+    },
     OperationFailed {
         label: SharedString,
         error: OperationError,
@@ -1572,13 +1577,12 @@ impl Repository {
         if pending_sequence.is_some() {
             self.pending_sequence = pending_sequence;
         }
-        let succeeded = matches!(
-            result,
-            Ok(OperationResult {
-                outcome: OperationOutcome::Done,
-                ..
-            })
-        );
+        let succeeded = result.as_ref().is_ok_and(|result| match result.outcome {
+            OperationOutcome::Done => true,
+            #[cfg(feature = "compose-commits-preview")]
+            OperationOutcome::Composed(_) => true,
+            OperationOutcome::StashPopConflicted => false,
+        });
         let (outcome, error) = telemetry_outcome(&operation, &result);
         telemetry::operation_finished(
             &operation,
@@ -1603,7 +1607,7 @@ impl Repository {
                 ));
             }
             Ok(OperationResult {
-                outcome: OperationOutcome::Done,
+                outcome,
                 head,
                 squash_staged,
                 pending_tokens,
@@ -1617,13 +1621,23 @@ impl Repository {
                     save_pending_passphrases(pending_passphrases, cx);
                 }
                 let action = self.record_undo(&operation, undo_entry, cx);
-                if !interactive {
-                    self.background_error = None;
-                } else if let Some(message) = success_message(&operation, head, squash_staged) {
-                    cx.emit(RepositoryEvent::OperationSucceeded {
-                        message: message.into(),
-                        action,
-                    });
+                match outcome {
+                    #[cfg(feature = "compose-commits-preview")]
+                    OperationOutcome::Composed(outcome) => {
+                        cx.emit(RepositoryEvent::Composed {
+                            outcome: Arc::new(outcome),
+                            action,
+                        });
+                    }
+                    _ if !interactive => self.background_error = None,
+                    _ => {
+                        if let Some(message) = success_message(&operation, head, squash_staged) {
+                            cx.emit(RepositoryEvent::OperationSucceeded {
+                                message: message.into(),
+                                action,
+                            });
+                        }
+                    }
                 }
             }
             Err(error) => {
@@ -2101,6 +2115,8 @@ fn success_message(
             Some(head) => format!("Committed {}", short_sha(head)),
             None => "Committed".to_string(),
         }),
+        #[cfg(feature = "compose-commits-preview")]
+        Operation::ComposeCommits(_) => None,
         Operation::CreateBranch { name, .. } => Some(format!("Created branch {name}")),
         Operation::Switch(target) | Operation::StashAndSwitch(target) => {
             Some(format!("Switched to {target}"))

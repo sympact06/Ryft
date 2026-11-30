@@ -15,6 +15,8 @@ pub mod brand;
 mod chatgpt_session;
 #[cfg(feature = "chatgpt-plan-preview")]
 mod chatgpt_settings;
+#[cfg(feature = "compose-commits-preview")]
+mod commit_composer;
 pub mod conflict_view;
 pub mod detail_panel;
 pub mod dialogs;
