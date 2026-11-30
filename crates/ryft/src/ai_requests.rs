@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
@@ -117,19 +118,39 @@ pub(crate) fn invalidate(profile: &str, cx: &mut App) {
 /// A failed draft: the provider's error, or a reply the caller's parser refused.
 pub(crate) enum Failure<E> {
     Provider(AiError),
-    Draft(E),
+    Draft { error: E, reply: Arc<str> },
 }
 
 impl Failure<AiError> {
     pub(crate) fn into_error(self) -> AiError {
         match self {
-            Self::Provider(error) | Self::Draft(error) => error,
+            Self::Provider(error) | Self::Draft { error, .. } => error,
         }
     }
 }
 
+/// Which way a refused reply missed the draft format, without its text.
+fn draft_check(reply: &str) -> &'static str {
+    if reply.trim_start().starts_with("```") {
+        "fenced"
+    } else if serde_json::from_str::<serde::de::IgnoredAny>(reply).is_err() {
+        "not_json"
+    } else {
+        "schema"
+    }
+}
+
+/// An invalid-draft error that describes `reply` without holding it.
+fn invalid_draft(reply: &str) -> AiError {
+    let mut error: AiError = ErrorCategory::InvalidDraft.into();
+    error.diagnostics.check = Some(draft_check(reply));
+    error.diagnostics.bytes = reply.len() as u64;
+    error
+}
+
 /// Sends `evidence` and parses the reply off the main thread. Usage data
-/// records the kind, outcome, error category, duration and model only.
+/// records the kind, outcome, duration and model, and for a failure the
+/// error category and the reply's shape, never its text.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn generate<T: Send + 'static, E: Send + 'static>(
     workdir: &Path,
@@ -177,7 +198,10 @@ pub(crate) fn generate<T: Send + 'static, E: Send + 'static>(
                 ryft_ai::generate(&connection, task, &evidence, &cancelled)
             };
             let text = request().map_err(Failure::Provider)?;
-            parse(&text).map_err(Failure::Draft)
+            parse(&text).map_err(|error| Failure::Draft {
+                error,
+                reply: text.into(),
+            })
         }
     });
     let workdir = workdir.to_path_buf();
@@ -190,22 +214,48 @@ pub(crate) fn generate<T: Send + 'static, E: Send + 'static>(
             {
                 requests.paused.insert(registration);
             }
-            let (outcome, error_kind) = match &result {
-                _ if cancelled.load(Ordering::Acquire) => (Outcome::Cancelled, None),
-                Ok(_) => (Outcome::Succeeded, None),
-                Err(Failure::Provider(error)) if error.category == ErrorCategory::Cancelled => {
-                    (Outcome::Cancelled, None)
-                }
-                Err(Failure::Provider(error)) => (Outcome::Failed, Some(error.category)),
-                Err(Failure::Draft(_)) => (Outcome::Failed, Some(ErrorCategory::InvalidDraft)),
-            };
-            let event = AiDraftFinished::new(
+            let mut event = AiDraftFinished::new(
                 telemetry_kind(task),
-                outcome,
-                error_kind.map(|category| Name::new(category.telemetry_kind())),
+                Outcome::Succeeded,
+                None,
                 telemetry::duration_ms(started.elapsed()),
                 ModelName::new(&model),
             );
+            let failure = match &result {
+                _ if cancelled.load(Ordering::Acquire) => {
+                    event.outcome = Outcome::Cancelled;
+                    None
+                }
+                Ok(_) => None,
+                Err(Failure::Provider(error)) if error.category == ErrorCategory::Cancelled => {
+                    event.outcome = Outcome::Cancelled;
+                    None
+                }
+                Err(Failure::Provider(error)) => Some(Cow::Borrowed(error)),
+                Err(Failure::Draft { reply, .. }) => Some(Cow::Owned(invalid_draft(reply))),
+            };
+            if let Some(error) = failure {
+                let diagnostics = &error.diagnostics;
+                event.outcome = Outcome::Failed;
+                event.error_kind = Some(Name::new(error.category.telemetry_kind()));
+                event.check = diagnostics.check.map(Name::new);
+                event.content_type = diagnostics.content_type.map(Name::new);
+                event.event_types = diagnostics
+                    .event_types
+                    .iter()
+                    .filter_map(|token| Name::from_token(token))
+                    .collect();
+                event.events = (diagnostics.events > 0).then_some(diagnostics.events);
+                event.bytes = Some(diagnostics.bytes).filter(|bytes| *bytes > 0);
+                event.provider_code = diagnostics
+                    .provider_code
+                    .as_deref()
+                    .and_then(Name::from_token);
+                event.incomplete_reason = diagnostics
+                    .incomplete_reason
+                    .as_deref()
+                    .and_then(Name::from_token);
+            }
             telemetry::record(cx, Event::AiDraftFinished(Box::new(event)));
         });
         result
