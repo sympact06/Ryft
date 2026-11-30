@@ -329,6 +329,9 @@ pub struct Repository {
     background_error: Option<SharedString>,
     operation: Option<RunningOperation>,
     generation: u64,
+    /// What the refresh in flight reads. A newer refresh drops its result,
+    /// so it reads this too.
+    refresh_scope: RefreshScope,
     details_generation: u64,
     refresh_task: Task<()>,
     history_task: Task<()>,
@@ -557,6 +560,7 @@ impl Repository {
             background_error: None,
             operation: None,
             generation: 0,
+            refresh_scope: RefreshScope::default(),
             details_generation: 0,
             refresh_task: Task::ready(()),
             history_task: Task::ready(()),
@@ -757,6 +761,10 @@ impl Repository {
                 report.started = Some(Instant::now());
             }
         }
+        // A status-only refresh from the watcher must not drop the refs a
+        // switch's refresh was still reading.
+        let scope = scope.union(self.refresh_scope);
+        self.refresh_scope = scope;
         self.generation += 1;
         let generation = self.generation;
         let workdir = self.location.workdir.clone();
@@ -779,6 +787,7 @@ impl Repository {
                 if this.generation != generation {
                     return;
                 }
+                this.refresh_scope = RefreshScope::default();
                 this.apply_refresh(snapshot, status, cx);
             })
             .log_err();
@@ -2171,4 +2180,69 @@ pub fn short_sha(oid: Oid) -> String {
     let mut text = oid.to_string();
     text.truncate(7);
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
+    use ryft_git::test_support::TestRepo;
+
+    use super::RefreshScope;
+    use crate::{
+        keyed_id,
+        workspace::tests::{init_test_app, open_workspace},
+    };
+
+    #[gpui_kit::test]
+    async fn a_status_refresh_keeps_the_branch_switch_of_the_refresh_it_replaces(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_app(config_dir.path(), cx));
+        let repo = TestRepo::new().unwrap();
+        repo.write("a.txt", "one\n").unwrap();
+        let head = repo.commit_all("First").unwrap();
+
+        let (handle, workspace) = open_workspace(&repo, cx);
+        let timeout = Duration::from_secs(30);
+        cx.wait_for(handle, timeout, |window, _| {
+            window
+                .try_find(keyed_id("commit-row", head.to_string()))
+                .is_some()
+        })
+        .await;
+        let repository = cx.update(|cx| workspace.read(cx).repository().cloned().unwrap());
+        // Without the watcher only the refreshes below read the repository.
+        cx.update(|cx| repository.update(cx, |repository, _| repository.hide()));
+        repo.git(&["switch", "-q", "-c", "topic"]).unwrap();
+        repo.write("a.txt", "dirty\n").unwrap();
+        // A switch ends with a full refresh, and the watcher's refresh for the
+        // files it rewrote can start before that one lands.
+        cx.update(|cx| {
+            repository.update(cx, |repository, cx| {
+                repository.refresh(RefreshScope::ALL, cx);
+                repository.refresh(
+                    RefreshScope {
+                        refs: false,
+                        status: true,
+                    },
+                    cx,
+                );
+            })
+        });
+        cx.wait_for(handle, timeout, |_, cx| {
+            !repository.read(cx).status().is_clean()
+        })
+        .await;
+        let branch = cx.update(|cx| {
+            repository
+                .read(cx)
+                .snapshot()
+                .and_then(|snapshot| snapshot.head_branch().map(str::to_string))
+        });
+        assert_eq!(branch.as_deref(), Some("topic"));
+    }
 }
