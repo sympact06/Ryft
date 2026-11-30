@@ -25,6 +25,8 @@ if xcrun actool assets/Ryft.icon --compile "$bundle/Contents/Resources" --platfo
     <string>Ryft</string>"
 fi
 cp assets/Ryft.icns "$bundle/Contents/Resources/Ryft.icns"
+# Every copy of the app carries its license and the third-party notices.
+cp LICENSE THIRD_PARTY_LICENSES.txt "$bundle/Contents/Resources/"
 
 cat >"$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -49,6 +51,8 @@ cat >"$bundle/Contents/Info.plist" <<PLIST
     <string>11.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2026 Olivier Flentge</string>
     <key>CFBundleIconFile</key>
     <string>Ryft</string>
 ${icon_name_key}

@@ -11,7 +11,8 @@ AppId={{8F3B2C1E-6D4A-4E7B-9A51-2C7D9E0F4B63}
 AppName=Ryft
 AppVersion={#RyftVersion}
 AppVerName=Ryft {#RyftVersion}
-AppPublisher=Ryft
+AppPublisher=Olivier Flentge
+AppCopyright=Copyright (C) 2026 Olivier Flentge
 AppPublisherURL=https://github.com/sympact06/Ryft
 AppSupportURL=https://github.com/sympact06/Ryft/issues
 AppUpdatesURL=https://ryft.accesshlabs.com
@@ -41,6 +42,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "..\..\target\release\ryft.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "..\..\THIRD_PARTY_LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Ryft"; Filename: "{app}\ryft.exe"
