@@ -1,0 +1,25 @@
+[package]
+name = "ryft_ai"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish = false
+
+[lib]
+path = "src/ryft_ai.rs"
+
+[dependencies]
+base64 = "0.22"
+ring = "0.17"
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+url = "2.5"
+
+[dev-dependencies]
+ryft_github = { workspace = true, features = ["test-support"] }
+uuid.workspace = true
+
+[features]
+test-support = []
+compose-commits-preview = []
