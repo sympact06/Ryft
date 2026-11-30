@@ -164,7 +164,7 @@ jobs:
           Requirements
             Git 2.30 or newer, and the runtime libraries libxkbcommon
             (with libxkbcommon-x11 on X11), Wayland or X11 (libxcb),
-            a Vulkan driver (libvulkan1), fontconfig and OpenSSL.
+            a Vulkan driver (libvulkan1) and fontconfig.
           EOF
           tar -czf "dist/$name.tar.gz" -C stage "$name"
 
