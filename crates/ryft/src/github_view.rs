@@ -1,9 +1,11 @@
 use std::{ops::Range, rc::Rc};
 
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Sizable as _, StyledExt as _,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
+    dialog::{DialogAction, DialogClose, DialogFooter},
     diff::{DiffLineRange, DiffSide},
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
@@ -26,6 +28,8 @@ use ryft_github::{
     PullRequest, ReviewEvent, ReviewSide, WorkflowRun,
 };
 
+#[cfg(feature = "chatgpt-plan-preview")]
+use crate::ai_pr;
 use crate::{
     detail_panel,
     dialogs::{dialog_buttons, focus_once},
@@ -1229,12 +1233,32 @@ pub fn open_create_pull_request(
             .placeholder("Description (optional)")
     });
     let draft = cx.new(|_| false);
+    #[cfg(feature = "chatgpt-plan-preview")]
+    let ai = cx.new(|_| ai_pr::DraftPanel::default());
     let focused = Rc::new(std::cell::Cell::new(false));
     let branch: SharedString = branch.into();
     window.open_dialog(cx, move |dialog, window, cx| {
         focus_once(&focused, &title, window, cx);
         let is_draft = *draft.read(cx);
         let toggle = draft.clone();
+        #[cfg(feature = "chatgpt-plan-preview")]
+        let (controls, blocked) = {
+            let selected_base = base.read(cx).selected_value().cloned();
+            let blocked = ai.read(cx).block_create(selected_base.as_ref());
+            let fields = ai_pr::Fields {
+                title: title.clone(),
+                description: description.clone(),
+            };
+            let selection = ai_pr::BranchSelection {
+                repository: repository.clone(),
+                remote: remote.name.clone(),
+                base: selected_base,
+                branch: branch.clone(),
+            };
+            (Some(ai_pr::render(&ai, fields, selection, cx)), blocked)
+        };
+        #[cfg(not(feature = "chatgpt-plan-preview"))]
+        let (controls, blocked) = (None::<AnyElement>, false);
         let ok = (
             repository.clone(),
             github.clone(),
@@ -1246,7 +1270,7 @@ pub fn open_create_pull_request(
             local.clone(),
             remote.clone(),
         );
-        dialog
+        let dialog = dialog
             .title("Create Pull Request")
             .w(px(540.))
             .child(
@@ -1272,6 +1296,7 @@ pub fn open_create_pull_request(
                     )
                     .child(Input::new(&title).id("pull-request-title"))
                     .child(Textarea::new(&description))
+                    .children(controls)
                     .child(
                         Checkbox::new("pull-request-draft")
                             .label("Create as draft")
@@ -1285,61 +1310,103 @@ pub fn open_create_pull_request(
                             }),
                     ),
             )
-            .footer(dialog_buttons("Create Pull Request"))
-            .on_ok(move |_, _, cx| {
-                let (repository, github, title, description, base, draft, branch, local, remote) =
-                    ok.clone();
-                let title = title.read(cx).value().trim().to_string();
-                let Some(base) = base.read(cx).selected_value().cloned() else {
-                    return false;
-                };
-                if title.is_empty() {
-                    return false;
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        DialogClose::new()
+                            .child(Button::new("dialog-cancel").outline().label("Cancel")),
+                    )
+                    .child(
+                        DialogAction::new().child(
+                            Button::new("dialog-ok")
+                                .primary()
+                                .label("Create Pull Request")
+                                .disabled(blocked),
+                        ),
+                    ),
+            );
+        #[cfg(feature = "chatgpt-plan-preview")]
+        let dialog = {
+            let ai_close = ai.clone();
+            dialog.on_close(move |_, _, cx| ai_close.update(cx, |state, _| state.cancel()))
+        };
+        #[cfg(feature = "chatgpt-plan-preview")]
+        let ai_ok = ai.clone();
+        dialog.on_ok(move |_, window, cx| {
+            #[cfg(not(feature = "chatgpt-plan-preview"))]
+            let _ = window;
+            let (repository, github, title, description, base, draft, branch, local, remote) =
+                ok.clone();
+            let title = title.read(cx).value().trim().to_string();
+            let Some(base) = base.read(cx).selected_value().cloned() else {
+                return false;
+            };
+            if title.is_empty() {
+                return false;
+            }
+            #[cfg(feature = "chatgpt-plan-preview")]
+            let local = {
+                let workdir = repository.read(cx).workdir().to_path_buf();
+                let latest = ai_ok.update(cx, |state, cx| {
+                    let latest = state.fresh_local(&workdir, &remote.name, &base, &branch);
+                    if latest.is_err() {
+                        cx.notify();
+                    }
+                    latest
+                });
+                match latest {
+                    Ok(Some(local)) => local,
+                    Ok(None) => local,
+                    Err(error) => {
+                        notify_error(error, window, cx);
+                        return false;
+                    }
                 }
-                let upstream = local
-                    .upstream
-                    .as_ref()
-                    .filter(|upstream| upstream.remote == remote.name);
-                let head =
-                    upstream.map_or_else(|| branch.to_string(), |upstream| upstream.branch.clone());
-                let push = match upstream {
-                    Some(upstream) if upstream.ahead == 0 => None,
-                    Some(upstream) => Some(Operation::Push {
-                        remote: remote.name.clone(),
-                        local_branch: branch.to_string(),
-                        remote_branch: upstream.branch.clone(),
-                        set_upstream: false,
-                    }),
-                    None => Some(Operation::Push {
-                        remote: remote.name.clone(),
-                        local_branch: branch.to_string(),
-                        remote_branch: branch.to_string(),
-                        set_upstream: true,
-                    }),
-                };
-                let pull_request = NewPullRequest {
-                    title,
-                    head,
-                    base: base.to_string(),
-                    body: description.read(cx).value().to_string(),
-                    draft: *draft.read(cx),
-                };
-                match push {
-                    None => github.update(cx, |github, cx| {
-                        github.create_pull_request(pull_request, cx)
-                    }),
-                    Some(push) => repository.update(cx, |repository, cx| {
-                        repository.run_then(push, cx, move |_, succeeded, cx| {
-                            if succeeded {
-                                github.update(cx, |github, cx| {
-                                    github.create_pull_request(pull_request, cx)
-                                });
-                            }
-                        })
-                    }),
-                }
-                true
-            })
+            };
+            let upstream = local
+                .upstream
+                .as_ref()
+                .filter(|upstream| upstream.remote == remote.name);
+            let head =
+                upstream.map_or_else(|| branch.to_string(), |upstream| upstream.branch.clone());
+            let push = match upstream {
+                Some(upstream) if upstream.ahead == 0 => None,
+                Some(upstream) => Some(Operation::Push {
+                    remote: remote.name.clone(),
+                    local_branch: branch.to_string(),
+                    remote_branch: upstream.branch.clone(),
+                    set_upstream: false,
+                }),
+                None => Some(Operation::Push {
+                    remote: remote.name.clone(),
+                    local_branch: branch.to_string(),
+                    remote_branch: branch.to_string(),
+                    set_upstream: true,
+                }),
+            };
+            let pull_request = NewPullRequest {
+                title,
+                head,
+                base: base.to_string(),
+                body: description.read(cx).value().to_string(),
+                draft: *draft.read(cx),
+            };
+            match push {
+                None => github.update(cx, |github, cx| {
+                    github.create_pull_request(pull_request, cx)
+                }),
+                Some(push) => repository.update(cx, |repository, cx| {
+                    repository.run_then(push, cx, move |_, succeeded, cx| {
+                        if succeeded {
+                            github.update(cx, |github, cx| {
+                                github.create_pull_request(pull_request, cx)
+                            });
+                        }
+                    })
+                }),
+            }
+            true
+        })
     });
 }
 

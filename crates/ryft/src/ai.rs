@@ -596,6 +596,10 @@ pub(crate) mod tests {
         },
     };
 
+    pub(crate) fn mock_chatgpt(cx: &mut App, draft: Value) -> MockServer {
+        mock_chatgpt_before_response(cx, draft, || {})
+    }
+
     fn mock_chatgpt_before_response(
         cx: &mut App,
         draft: Value,
