@@ -6461,6 +6461,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ryft_ai"
+version = "0.1.8"
+dependencies = [
+ "base64 0.22.1",
+ "ring",
+ "ryft_github",
+ "serde",
+ "serde_json",
+ "ureq",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "ryft_config"
 version = "0.1.8"
 dependencies = [
