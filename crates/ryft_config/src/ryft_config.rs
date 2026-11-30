@@ -49,6 +49,8 @@ pub struct Profile {
     pub clone_directory: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub github: Option<GitHubAccount>,
+    #[serde(default)]
+    pub ai: AiProfileSettings,
 }
 
 impl Default for Profile {
@@ -64,6 +66,7 @@ impl Default for Profile {
             https_accounts: Vec::new(),
             clone_directory: None,
             github: None,
+            ai: AiProfileSettings::default(),
         }
     }
 }
@@ -72,6 +75,15 @@ impl Profile {
     pub fn has_identity(&self) -> bool {
         !self.author_name.trim().is_empty() && !self.author_email.trim().is_empty()
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiProfileSettings {
+    pub enabled: bool,
+    pub chatgpt_registrations: Vec<String>,
+    pub active_chatgpt_registration: Option<String>,
+    pub chatgpt_model: Option<String>,
 }
 
 pub fn new_profile_id() -> String {
@@ -218,6 +230,7 @@ pub struct AppState {
     /// Whether the user has seen that Ryft shares usage data; nothing is
     /// sent before that.
     pub telemetry_notice_seen: bool,
+    pub chatgpt_plan_notice_seen: bool,
 }
 
 /// One profile's tabs.
@@ -247,6 +260,7 @@ impl Default for AppState {
             last_seen_version: None,
             telemetry_id: None,
             telemetry_notice_seen: false,
+            chatgpt_plan_notice_seen: false,
         }
     }
 }
@@ -331,6 +345,8 @@ pub struct Settings {
     pub terminal_app: Option<String>,
     /// Share anonymous usage data with the Ryft website.
     pub telemetry: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chatgpt_host_id: Option<String>,
 }
 
 impl Default for Settings {
@@ -352,6 +368,7 @@ impl Default for Settings {
             git_executable: None,
             terminal_app: None,
             telemetry: true,
+            chatgpt_host_id: None,
         }
     }
 }
@@ -589,6 +606,12 @@ mod tests {
                 avatar_url: "https://avatars.githubusercontent.com/u/1815".to_string(),
                 token_source: TokenSource::GithubCli,
             }),
+            ai: AiProfileSettings {
+                enabled: true,
+                chatgpt_registrations: vec!["1cdd380b-8fb1-416d-a687-51e974262ab5".into()],
+                active_chatgpt_registration: Some("1cdd380b-8fb1-416d-a687-51e974262ab5".into()),
+                chatgpt_model: Some("test-model".into()),
+            },
         }
     }
 
@@ -605,6 +628,7 @@ mod tests {
             auto_fetch_minutes: 5,
             git_executable: Some(PathBuf::from("/usr/bin/git")),
             telemetry: false,
+            chatgpt_host_id: Some("urn:uuid:591a10d6-8369-4a68-b081-c54bdf1554ad".into()),
             ..Settings::default()
         };
         store.save_settings(&settings).unwrap();
@@ -639,6 +663,14 @@ mod tests {
     }
 
     #[test]
+    fn old_profiles_and_new_profiles_start_with_ai_off() {
+        let profiles: ProfilesFile =
+            toml::from_str("version = 1\n[[profiles]]\nid = 'work'\nname = 'Work'\n").unwrap();
+        assert_eq!(profiles.profiles[0].ai, AiProfileSettings::default());
+        assert_eq!(Profile::default().ai, AiProfileSettings::default());
+    }
+
+    #[test]
     fn state_round_trip_and_recents_are_capped() {
         let directory = tempfile::tempdir().unwrap();
         let store = ConfigStore::at(directory.path().to_path_buf());
@@ -648,6 +680,7 @@ mod tests {
             onboarding_completed: true,
             telemetry_id: Some("5e3f2a1b-8c7d-4e6f-9a0b-1c2d3e4f5a6b".to_string()),
             telemetry_notice_seen: true,
+            chatgpt_plan_notice_seen: true,
             window_placement: Some(WindowPlacement {
                 x: 40.0,
                 y: 60.0,
