@@ -1142,9 +1142,9 @@ impl ProfilesEditor {
                 "Delete Profile",
             )
             .danger()
-            .description("Its saved HTTPS tokens and recent repositories are removed as well."),
+            .description("Its saved credentials and recent repositories are removed as well."),
             move |window, cx| {
-                delete_profile(&profile, cx);
+                delete_profile(&profile, window, cx);
                 let active = AppServices::global(cx).active_profile().id.clone();
                 editor
                     .update(cx, |editor, cx| editor.select(active, window, cx))
@@ -1453,6 +1453,20 @@ impl ProfilesEditor {
             .gap_6()
             .child(identity)
             .child(github)
+            .children({
+                #[cfg(feature = "chatgpt-plan-preview")]
+                let card = Some(
+                    ui::card(
+                        "profile-ai",
+                        Some("AI"),
+                        vec![crate::chatgpt_settings::row(profile, cx).into_any_element()],
+                    )
+                    .into_any_element(),
+                );
+                #[cfg(not(feature = "chatgpt-plan-preview"))]
+                let card = None::<gpui_kit::AnyElement>;
+                card
+            })
             .child(keys)
             .child(signing)
             .child(accounts)
@@ -1688,12 +1702,16 @@ impl Render for ProfilesEditor {
 
 pub fn switch_profile(id: &str, cx: &mut App) {
     let services = AppServices::global(cx);
-    if services.profiles.find(id).is_none()
-        || services.active_profile().id == id
-        || profile_switch_blocked(cx)
-    {
+    if services.profiles.find(id).is_none() || services.active_profile().id == id {
         return;
     }
+    if profile_switch_blocked(cx) {
+        return;
+    }
+    #[cfg(feature = "chatgpt-plan-preview")]
+    let previous = AppServices::global(cx).active_profile().id.clone();
+    #[cfg(feature = "chatgpt-plan-preview")]
+    crate::ai_requests::invalidate(&previous, cx);
     let id = id.to_string();
     AppServices::update_profiles(cx, |_, state| state.active_profile_id = Some(id));
 }
@@ -1720,7 +1738,7 @@ fn profile_switch_blocked(cx: &mut App) -> bool {
     true
 }
 
-fn delete_profile(profile: &Profile, cx: &mut App) {
+fn delete_profile(profile: &Profile, _window: &mut Window, cx: &mut App) {
     let id = profile.id.clone();
     if AppServices::global(cx).active_profile().id == id && profile_switch_blocked(cx) {
         return;
@@ -1733,6 +1751,8 @@ fn delete_profile(profile: &Profile, cx: &mut App) {
             state.active_profile_id = profiles.profiles.first().map(|profile| profile.id.clone());
         }
     });
+    #[cfg(feature = "chatgpt-plan-preview")]
+    crate::chatgpt_settings::remove_profile(profile, _window, cx);
     let secrets = AppServices::global(cx).secrets.clone();
     let keys: Vec<SecretKey> = profile
         .https_accounts

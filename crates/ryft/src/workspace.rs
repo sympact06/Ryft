@@ -103,6 +103,14 @@ pub struct AppServices {
     pub profiles: ProfilesFile,
     pub state: AppState,
     pub secrets: Arc<dyn SecretStore>,
+    #[cfg(feature = "chatgpt-plan-preview")]
+    pub(crate) ai_requests: crate::ai_requests::Requests,
+    #[cfg(feature = "chatgpt-plan-preview")]
+    pub(crate) chatgpt_client: ryft_ai::Client,
+    #[cfg(feature = "chatgpt-plan-preview")]
+    pub ai_chatgpt_secrets: Arc<dyn SecretStore>,
+    #[cfg(feature = "chatgpt-plan-preview")]
+    pub(crate) chatgpt_work: crate::chatgpt_settings::Work,
     pub git: Option<GitCli>,
     pub git_error: Option<String>,
     /// The Git LFS version, when `git lfs` is installed.
@@ -185,6 +193,14 @@ impl AppServices {
             settings,
             profiles,
             state,
+            #[cfg(feature = "chatgpt-plan-preview")]
+            ai_chatgpt_secrets: secrets.clone(),
+            #[cfg(feature = "chatgpt-plan-preview")]
+            chatgpt_work: crate::chatgpt_settings::Work::default(),
+            #[cfg(feature = "chatgpt-plan-preview")]
+            ai_requests: crate::ai_requests::Requests::default(),
+            #[cfg(feature = "chatgpt-plan-preview")]
+            chatgpt_client: ryft_ai::Client::default(),
             secrets,
             git: None,
             git_error: None,
@@ -317,6 +333,11 @@ pub fn run_app(path: Option<PathBuf>) {
             });
             let secrets = Arc::new(CachedSecretStore::new(KeyringSecretStore));
             let (services, warnings) = AppServices::load(config, secrets);
+            #[cfg(feature = "chatgpt-plan-preview")]
+            let services = AppServices {
+                ai_chatgpt_secrets: Arc::new(KeyringSecretStore),
+                ..services
+            };
             startup_warnings.extend(warnings);
             init(services, cx);
             start_askpass(cx);

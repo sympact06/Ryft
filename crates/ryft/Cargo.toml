@@ -12,11 +12,16 @@ path = "src/ryft.rs"
 name = "ryft"
 path = "src/main.rs"
 
+[features]
+default = ["chatgpt-plan-preview"]
+chatgpt-plan-preview = ["dep:ryft_ai"]
+
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
 gpui-kit = { workspace = true, features = ["tree-sitter-languages"] }
 notify.workspace = true
+ryft_ai = { workspace = true, optional = true }
 ryft_config.workspace = true
 ryft_git.workspace = true
 ryft_github.workspace = true
@@ -38,6 +43,7 @@ embed-resource.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["tree-sitter-languages", "test-support"] }
+ryft_ai = { workspace = true, features = ["test-support"] }
 ryft_git = { workspace = true, features = ["test-support"] }
 ryft_github = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
