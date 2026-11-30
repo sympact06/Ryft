@@ -4,7 +4,13 @@ pub mod about;
 pub mod account;
 #[cfg(test)]
 mod account_tests;
+#[cfg(feature = "chatgpt-plan-preview")]
+mod ai_requests;
 pub mod brand;
+#[cfg(feature = "chatgpt-plan-preview")]
+mod chatgpt_session;
+#[cfg(feature = "chatgpt-plan-preview")]
+mod chatgpt_settings;
 pub mod conflict_view;
 pub mod detail_panel;
 pub mod dialogs;

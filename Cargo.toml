@@ -31,6 +31,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.29.2", features = ["v4"] }
 ureq = { version = "3.5.2", features = ["json"] }
 which = "8.0.6"
+ryft_ai = { path = "crates/ryft_ai" }
 ryft_config = { path = "crates/ryft_config" }
 ryft_git = { path = "crates/ryft_git" }
 ryft_github = { path = "crates/ryft_github" }

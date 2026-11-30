@@ -6442,6 +6442,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "notify",
+ "ryft_ai",
  "ryft_config",
  "ryft_git",
  "ryft_github",
