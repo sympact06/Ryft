@@ -235,7 +235,7 @@ fn main() {
             .unwrap()
             .into(),
         (None, Some("about")) => cx
-            .open_window(size(px(360.), px(420.)), |window, cx| {
+            .open_window(size(px(360.), px(460.)), |window, cx| {
                 let view = cx.new(|cx| AboutView::new(window, cx));
                 cx.new(|cx| Root::new(view, window, cx))
             })
