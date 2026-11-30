@@ -3,3 +3,5 @@ script/*.sh text eol=lf
 script/clippy text eol=lf
 # The telemetry fixture is compared byte for byte with what the code writes, and the website keeps a copy.
 crates/ryft_telemetry/tests/samples.json text eol=lf
+# Written by script/third-party-licenses.sh; collapsed in diffs.
+THIRD_PARTY_LICENSES.txt linguist-generated

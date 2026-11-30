@@ -1,0 +1,35 @@
+# cargo-about configuration for script/third-party-licenses.sh.
+
+# The licenses Ryft's dependencies may use, in order of preference when a
+# crate offers a choice. A new license fails the script until it's added
+# here, after checking it is compatible with AGPL-3.0-or-later.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "MIT-0",
+    "Unlicense",
+    "CC0-1.0",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "MPL-2.0",
+    "NCSA",
+]
+
+# Ryft's own crates are under LICENSE.
+private = { ignore = true }
+
+# The crate has no license field; its LICENSE file is MIT.
+[tree-sitter-graphql.clarify]
+license = "MIT"
+
+[[tree-sitter-graphql.clarify.files]]
+path = "LICENSE"
+license = "MIT"
+checksum = "5ea7d9ec06cb21ca0a800b69cd954e346bafba94620eb115c4b1fead3f3b30f8"

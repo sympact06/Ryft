@@ -1,0 +1,20 @@
+Third-party licenses in Ryft
+============================
+
+Ryft is Copyright (c) 2026 Olivier Flentge and licensed under the GNU Affero
+General Public License v3.0 or later; see LICENSE. Ryft is built from the
+third-party crates below, grouped by license, and the libgit2 C library at
+the end. script/third-party-licenses.sh writes this file; don't edit it by
+hand.
+{{#each licenses}}
+
+--------------------------------------------------------------------------------
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

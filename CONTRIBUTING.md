@@ -46,6 +46,7 @@ Some tests make commits and expect git's identity to come from their own configu
 - Animations must settle immediately under reduced motion. Use the transitions in `gpui_kit::base`, which handle that for you.
 - Read repositories through libgit2 and change them through the `git` CLI, as described in [Git backend](docs/ARCHITECTURE.md#git-backend).
 - Telemetry events carry only enums, counts, buckets or code identifiers; update the website catalog and `samples.json` with them. See [Telemetry](docs/ARCHITECTURE.md#telemetry).
+- After adding or updating a dependency, run `script/third-party-licenses.sh` (it needs `cargo install --locked cargo-about`) and commit `THIRD_PARTY_LICENSES.txt`; a test fails until you do. A dependency under a license that isn't in `script/about/about.toml` needs checking against AGPL-3.0-or-later first.
 
 ## Tests
 
