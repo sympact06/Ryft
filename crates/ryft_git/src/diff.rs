@@ -198,6 +198,209 @@ pub fn staged_file_patch(
     render_patch(&repository, diff, path, options, detect_renames, None)
 }
 
+pub const AI_EVIDENCE_BYTES: usize = 48 * 1024;
+pub(crate) const AI_EVIDENCE_LIMIT_REASON: &str = "48 KiB evidence limit";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StagedAiStamp {
+    pub head: Option<Oid>,
+    pub index_digest: Oid,
+}
+
+pub struct StagedAiEvidence {
+    pub stamp: StagedAiStamp,
+    pub changes: AiPatches,
+}
+
+pub struct AiPatches {
+    pub patches: Vec<StagedAiPatch>,
+    pub omitted: Vec<(String, &'static str)>,
+}
+
+pub struct StagedAiPatch {
+    pub path: String,
+    pub text: String,
+    pub additions: usize,
+    pub deletions: usize,
+}
+
+pub(crate) fn staged_ai_index(
+    repository: &Repository,
+) -> Result<(git2::Index, Option<git2::Commit<'_>>, StagedAiStamp), GitError> {
+    let index = repository.index()?;
+    if repository.state() != git2::RepositoryState::Clean || index.has_conflicts() {
+        return Err(GitError::Invalid(
+            "Finish the current Git operation before drafting a commit message.".into(),
+        ));
+    }
+    let head = match repository.head() {
+        Ok(reference) => Some(reference.peel_to_commit()?),
+        Err(error) if error.code() == git2::ErrorCode::UnbornBranch => None,
+        Err(error) => return Err(error.into()),
+    };
+    // libgit2 iterates the index in its canonical path/stage order. Ignore
+    // stat data so reading or refreshing the worktree cannot invalidate a draft.
+    let mut framed = Vec::new();
+    for entry in index.iter() {
+        framed.extend_from_slice(&(entry.path.len() as u64).to_be_bytes());
+        framed.extend_from_slice(&entry.path);
+        framed.extend_from_slice(&entry.mode.to_be_bytes());
+        framed.push(((entry.flags >> 12) & 3) as u8);
+        framed.push(entry.id.as_bytes().len() as u8);
+        framed.extend_from_slice(entry.id.as_bytes());
+    }
+    let stamp = StagedAiStamp {
+        head: head.as_ref().map(git2::Commit::id),
+        index_digest: Oid::hash_object(git2::ObjectType::Blob, &framed)?,
+    };
+    Ok((index, head, stamp))
+}
+
+pub fn staged_ai_stamp(workdir: &Path) -> Result<StagedAiStamp, GitError> {
+    let repository = Repository::open(workdir)?;
+    staged_ai_index(&repository).map(|(_, _, stamp)| stamp)
+}
+
+pub fn staged_ai_evidence(workdir: &Path) -> Result<StagedAiEvidence, GitError> {
+    let repository = Repository::open(workdir)?;
+    let (index, head, stamp) = staged_ai_index(&repository)?;
+    let tree = head.as_ref().map(git2::Commit::tree).transpose()?;
+    let diff = repository.diff_tree_to_index(tree.as_ref(), Some(&index), None)?;
+    Ok(StagedAiEvidence {
+        stamp,
+        changes: ai_patches(&repository, &diff, AI_EVIDENCE_BYTES)?,
+    })
+}
+
+pub(crate) fn ai_patches(
+    repository: &Repository,
+    diff: &git2::Diff<'_>,
+    mut remaining: usize,
+) -> Result<AiPatches, GitError> {
+    let mut evidence = AiPatches {
+        patches: Vec::new(),
+        omitted: Vec::new(),
+    };
+    for (ix, delta) in diff.deltas().enumerate() {
+        let old = delta.old_file();
+        let new = delta.new_file();
+        let path = if delta.status() == Delta::Deleted {
+            old.path_bytes()
+        } else {
+            new.path_bytes()
+        }
+        .unwrap_or_default();
+        let patch = staged_ai_patch(repository, diff, ix, path, [old, new], remaining)?;
+        match patch {
+            Ok(patch) => {
+                remaining -= patch.text.len();
+                evidence.patches.push(patch);
+            }
+            Err(reason) => evidence
+                .omitted
+                .push((lossy(path).escape_debug().to_string(), reason)),
+        }
+    }
+    Ok(evidence)
+}
+
+fn staged_ai_patch(
+    repository: &Repository,
+    diff: &git2::Diff<'_>,
+    ix: usize,
+    path: &[u8],
+    sides: [git2::DiffFile<'_>; 2],
+    remaining: usize,
+) -> Result<Result<StagedAiPatch, &'static str>, GitError> {
+    for side in &sides {
+        if let Some(bytes) = side.path_bytes()
+            && let Err(reason) = check_ai_path(bytes)
+        {
+            return Ok(Err(reason));
+        }
+    }
+    let Ok(path) = std::str::from_utf8(path) else {
+        return Ok(Err("non-UTF-8 path"));
+    };
+    for side in sides {
+        if side.id().is_zero() {
+            continue;
+        }
+        if side.mode() == git2::FileMode::Commit {
+            return Ok(Err("submodule"));
+        }
+        if !matches!(
+            side.mode(),
+            git2::FileMode::Blob
+                | git2::FileMode::BlobExecutable
+                | git2::FileMode::BlobGroupWritable
+        ) {
+            return Ok(Err("not a regular file"));
+        }
+        let blob = repository.find_blob(side.id())?;
+        if blob.is_binary() || blob.content().contains(&0) {
+            return Ok(Err("binary file"));
+        }
+        if std::str::from_utf8(blob.content()).is_err() {
+            return Ok(Err("non-UTF-8 content"));
+        }
+    }
+    let Some(mut patch) = git2::Patch::from_diff(diff, ix)? else {
+        return Ok(Err("no text patch"));
+    };
+    if patch.size(true, true, true) > remaining {
+        return Ok(Err(AI_EVIDENCE_LIMIT_REASON));
+    }
+    if patch.delta().flags().is_binary() {
+        return Ok(Err("binary or oversized file"));
+    }
+    if patch.num_hunks() == 0 {
+        return Ok(Err("no text changes"));
+    }
+    let (_, additions, deletions) = patch.line_stats()?;
+    let Ok(text) = String::from_utf8(patch.to_buf()?.to_vec()) else {
+        return Ok(Err("non-UTF-8 patch"));
+    };
+    if text.len() > remaining {
+        return Ok(Err(AI_EVIDENCE_LIMIT_REASON));
+    }
+    Ok(Ok(StagedAiPatch {
+        path: path.to_owned(),
+        text,
+        additions,
+        deletions,
+    }))
+}
+
+fn check_ai_path(path: &[u8]) -> Result<(), &'static str> {
+    let path = std::str::from_utf8(path).map_err(|_| "non-UTF-8 path")?;
+    if path.is_empty()
+        || Path::new(path).is_absolute()
+        || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+    {
+        return Err("not a repository-relative path");
+    }
+    let basename = path
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if matches!(
+        basename.as_str(),
+        ".env" | ".netrc" | ".git-credentials" | "id_rsa" | "id_ed25519"
+    ) || basename.starts_with(".env.")
+        || [".pem", ".key", ".p12", ".pfx"]
+            .iter()
+            .any(|extension| basename.ends_with(extension))
+    {
+        return Err("potential credential file");
+    }
+    if image_kind(path).is_some() || basename.ends_with(".svg") || basename.ends_with(".svgz") {
+        return Err("image");
+    }
+    Ok(())
+}
+
 pub fn unstaged_file_patch(
     workdir: &Path,
     path: &str,
@@ -510,6 +713,47 @@ pub fn partial_patch(
 mod tests {
     use super::{ToolSource, difftool_arguments, parse_patch, partial_patch};
     use crate::test_support::TestRepo;
+
+    #[test]
+    fn staged_ai_evidence_comes_only_from_the_index_and_skips_private_or_oversized_files() {
+        use super::{AI_EVIDENCE_BYTES, staged_ai_evidence, staged_ai_stamp};
+
+        let repo = TestRepo::new().unwrap();
+        repo.write("code.txt", "common\n").unwrap();
+        repo.commit_all("Root").unwrap();
+        repo.write("code.txt", "common\nstaged-marker\n").unwrap();
+        repo.write(".ENV", "secret-marker\n").unwrap();
+        repo.write(
+            "oversized.txt",
+            &format!("{}\n", "z".repeat(AI_EVIDENCE_BYTES)),
+        )
+        .unwrap();
+        repo.git(&["add", "--", "code.txt", ".ENV", "oversized.txt"])
+            .unwrap();
+        repo.write("code.txt", "common\nstaged-marker\nworking-marker\n")
+            .unwrap();
+        let evidence = staged_ai_evidence(repo.workdir()).unwrap();
+        assert_eq!(evidence.changes.patches.len(), 1);
+        let patch = &evidence.changes.patches[0];
+        assert_eq!(
+            (&*patch.path, patch.additions, patch.deletions),
+            ("code.txt", 1, 0)
+        );
+        assert!(patch.text.contains("+staged-marker"));
+        for omitted in ["working-marker", "secret-marker", "oversized.txt"] {
+            assert!(!patch.text.contains(omitted));
+        }
+        assert_eq!(
+            evidence.changes.omitted,
+            [
+                (".ENV".into(), "potential credential file"),
+                ("oversized.txt".into(), "48 KiB evidence limit"),
+            ]
+        );
+        assert_eq!(staged_ai_stamp(repo.workdir()).unwrap(), evidence.stamp);
+        repo.git(&["add", "--", "code.txt"]).unwrap();
+        assert_ne!(staged_ai_stamp(repo.workdir()).unwrap(), evidence.stamp);
+    }
 
     #[test]
     fn difftool_arguments_name_both_sides() {

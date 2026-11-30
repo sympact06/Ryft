@@ -10,6 +10,7 @@ use smallvec::SmallVec;
 
 use crate::{
     GitError,
+    diff::{AI_EVIDENCE_BYTES, AiPatches, ai_patches},
     operations::{RebaseAction, RebaseEntry},
     signing::{SignatureFormat, signature_format},
     status::{ChangedFile, changed_files, lossy},
@@ -191,6 +192,90 @@ pub fn load_compare(
         target: summarize(&target_commit),
         merge_base: merge_base.as_ref().map(summarize),
         files: changed_files(&diff)?,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrAiTips {
+    pub base: Oid,
+    pub head: Oid,
+}
+
+pub fn pr_ai_tips(
+    workdir: &Path,
+    remote: &str,
+    base: &str,
+    source: &str,
+) -> Result<PrAiTips, GitError> {
+    let repository = Repository::open(workdir)?;
+    let base = repository
+        .refname_to_id(&format!("refs/remotes/{remote}/{base}"))
+        .map_err(|error| {
+            if error.code() == git2::ErrorCode::NotFound {
+                GitError::Invalid("Fetch the base branch first.".into())
+            } else {
+                error.into()
+            }
+        })?;
+    let head = repository.refname_to_id(&format!("refs/heads/{source}"))?;
+    Ok(PrAiTips { base, head })
+}
+
+pub struct PrAiEvidence {
+    pub changes: AiPatches,
+    pub subjects: Vec<String>,
+    pub subjects_truncated: bool,
+}
+
+pub fn pr_ai_evidence(workdir: &Path, base: Oid, head: Oid) -> Result<PrAiEvidence, GitError> {
+    const MAX_SUBJECTS: usize = 20;
+    const SUBJECT_BUDGET: usize = 4096;
+    let repository = Repository::open(workdir)?;
+    let from = repository.merge_base(base, head).map_err(|error| {
+        if error.code() == git2::ErrorCode::NotFound {
+            GitError::Invalid("No common ancestor found in this repository.".into())
+        } else {
+            error.into()
+        }
+    })?;
+    let start = repository.find_commit(from)?.tree()?;
+    let end = repository.find_commit(head)?.tree()?;
+    let mut diff = repository.diff_tree_to_tree(Some(&start), Some(&end), None)?;
+    diff.find_similar(Some(DiffFindOptions::new().renames(true)))?;
+    let changes = ai_patches(&repository, &diff, AI_EVIDENCE_BYTES - SUBJECT_BUDGET)?;
+    let mut walk = repository.revwalk()?;
+    walk.set_sorting(Sort::TIME)?;
+    walk.push(head)?;
+    walk.hide(base)?;
+    let mut subjects = Vec::new();
+    let mut subjects_truncated = false;
+    let mut remaining = SUBJECT_BUDGET - 128;
+    for (index, oid) in walk.enumerate() {
+        if index == MAX_SUBJECTS {
+            subjects_truncated = true;
+            break;
+        }
+        let commit = repository.find_commit(oid?)?;
+        let Some(subject) = commit
+            .summary()
+            .ok()
+            .flatten()
+            .filter(|subject| !subject.chars().any(char::is_control))
+        else {
+            subjects_truncated = true;
+            continue;
+        };
+        if subject.len() + 3 > remaining {
+            subjects_truncated = true;
+            break;
+        }
+        remaining -= subject.len() + 3;
+        subjects.push(subject.to_owned());
+    }
+    Ok(PrAiEvidence {
+        changes,
+        subjects,
+        subjects_truncated,
     })
 }
 
