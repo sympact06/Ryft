@@ -3,18 +3,39 @@ name: CI
 on:
   push:
     branches: [master, main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+  # Runs on macOS too; see the matrix.
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# A newer push to the same pull request or branch stops the older run.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     name: ${{ matrix.os }}
+    # A release commit only changes the version and the changelog, and the
+    # Release workflow builds it anyway.
+    if: ${{ !startsWith(github.event.head_commit.message, 'Release ') }}
+    # A hung test stops here instead of using up minutes.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        # macOS minutes count ten times on private repositories, and Ryft is
+        # checked on macOS before every push, so macOS runs only when the
+        # workflow is started by hand.
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["macos-latest", "ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -26,7 +26,7 @@ cargo fmt --all -- --check
 cargo test --workspace
 ```
 
-CI runs the same three commands on macOS, Ubuntu and Windows. Clippy runs with `-D warnings`.
+CI runs the same three commands on Ubuntu and Windows for pull requests and pushes to master, except when only Markdown or `docs/` changed and for release commits. Clippy runs with `-D warnings`. macOS minutes count ten times on the private repository, so run the commands on your Mac before you push; start the CI workflow by hand (Run workflow) to include macOS. A newer push to the same branch cancels the older run.
 
 Some tests make commits and expect git's identity to come from their own configuration, so unset `GIT_AUTHOR_*` and `GIT_COMMITTER_*` in your shell before running them.
 
