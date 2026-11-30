@@ -12,8 +12,11 @@
 //! RYFT_SCREENSHOT_TYPE (text typed after the keys),
 //! RYFT_SCREENSHOT_STEPS (space-separated `click:<id>`, `key:<key>`,
 //! `type:<text>`, `wait:<ms>` and `shot:<name>` run after everything else),
+//! RYFT_SCREENSHOT_AI_REVIEW (enable evidence previews using a fixture ChatGPT model;
+//! requires `chatgpt-plan-preview`, does not sign in),
 //! RYFT_SCREENSHOT_CLONE_DIR (the profile's clone directory),
 //! RYFT_SCREENSHOT_GITHUB_TOKEN (signs the profile in to GitHub),
+//! RYFT_SCREENSHOT_GITHUB_FIXTURE (local mock GitHub; use `create-pr:HEAD` in steps),
 //! RYFT_SCREENSHOT_CROP=x,y,width,height (image pixels, final shot only),
 //! RYFT_SCREENSHOT_ONBOARDING (set: the workspace opens on the setup
 //! assistant; unset: setup counts as completed),
@@ -157,6 +160,49 @@ fn main() {
                 }
             });
         }
+        #[cfg(feature = "chatgpt-plan-preview")]
+        if std::env::var_os("RYFT_SCREENSHOT_AI_REVIEW").is_some() {
+            AppServices::update_profiles(cx, |profiles, _| {
+                for profile in &mut profiles.profiles {
+                    let registration = uuid::Uuid::new_v4().to_string();
+                    profile.ai.enabled = true;
+                    profile.ai.chatgpt_model = Some("fixture-chatgpt-model".into());
+                    profile.ai.chatgpt_registrations.push(registration.clone());
+                    profile.ai.active_chatgpt_registration = Some(registration);
+                }
+            });
+        }
+        if std::env::var_os("RYFT_SCREENSHOT_GITHUB_FIXTURE").is_some() {
+            let server = ryft_github::test_support::MockServer::start(|request, _| {
+                use ryft_github::test_support::reply;
+                if request.path == "/repos/acme/widgets" {
+                    reply(200, r#"{"full_name":"acme/widgets","name":"widgets","owner":{"login":"acme"},"private":false,"description":null,"clone_url":"https://github.com/acme/widgets.git","ssh_url":"git@github.com/acme/widgets.git","html_url":"https://github.com/acme/widgets","default_branch":"main","pushed_at":"2026-11-14T10:00:00Z"}"#)
+                } else if request.path.starts_with("/repos/acme/widgets/pulls?") {
+                    reply(200, "[]")
+                } else {
+                    reply(404, "{}")
+                }
+            }).unwrap();
+            cx.global_mut::<AppServices>().github.endpoints = server.endpoints();
+            let services = AppServices::global(cx);
+            let profile_id = services.active_profile().id.clone();
+            services.secrets.set(&ryft_config::SecretKey {
+                profile_id,
+                host: "github.com".into(),
+                username: "fixture".into(),
+            }, "fixture-token").unwrap();
+            AppServices::update_profiles(cx, |profiles, _| {
+                for profile in &mut profiles.profiles {
+                    profile.github = Some(ryft_config::GitHubAccount {
+                        login: "fixture".into(),
+                        user_id: 1,
+                        name: None,
+                        avatar_url: String::new(),
+                        token_source: ryft_config::TokenSource::Keychain,
+                    });
+                }
+            });
+        }
         // A real token makes the GitHub views show live, read-only data.
         if let Ok(token) = std::env::var("RYFT_SCREENSHOT_GITHUB_TOKEN") {
             let profile_id = AppServices::global(cx).active_profile().id.clone();
@@ -271,6 +317,22 @@ fn main() {
                 }
                 "shot" => {
                     shoot(&mut cx, handle, &output, argument);
+                }
+                "create-pr" => {
+                    cx.update_window(handle, |_, window, cx| {
+                        window.dispatch_action(
+                            Box::new(ryft::CreatePullRequest {
+                                branch: if argument == "HEAD" {
+                                    Default::default()
+                                } else {
+                                    argument.to_owned().into()
+                                },
+                            }),
+                            cx,
+                        )
+                    })
+                    .unwrap();
+                    settle(&mut cx, handle, 20);
                 }
                 "merge" | "cherry-pick" | "revert" | "rebase-from" => {
                     let action: Box<dyn gpui_kit::Action> = if kind == "merge" {
