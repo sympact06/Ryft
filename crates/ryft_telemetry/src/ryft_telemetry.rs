@@ -114,7 +114,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        event::{ActionName, Bucket},
+        event::{ActionName, Bucket, ModelName},
         panic::CodeLocation,
     };
 
@@ -141,7 +141,7 @@ mod tests {
     fn samples_cover_every_event_and_optional_prop() {
         let samples = Event::samples();
         let names: BTreeSet<&str> = samples.iter().map(Event::name).collect();
-        assert_eq!(names.len(), 25);
+        assert_eq!(names.len(), 29);
         let batch = serde_json::to_value(sample_batch()).unwrap();
         let events = batch["sessions"][0]["events"].as_array().unwrap();
         let keys = |name: &str| -> BTreeSet<String> {
@@ -167,14 +167,23 @@ mod tests {
             ("operation_finished", "sequence"),
             ("operation_finished", "signed"),
             ("operation_finished", "rebase_todo"),
+            ("ai_draft_finished", "error_kind"),
+            ("ai_draft_finished", "model"),
+            ("ai_draft_finished", "check"),
+            ("ai_draft_finished", "content_type"),
+            ("ai_draft_finished", "event_types"),
+            ("ai_draft_finished", "events"),
+            ("ai_draft_finished", "bytes"),
+            ("ai_draft_finished", "provider_code"),
+            ("ai_draft_finished", "incomplete_reason"),
         ];
         for (name, key) in optional {
             assert!(keys(name).contains(key), "{name}.{key}");
         }
     }
 
-    /// Every string an event can carry is a fixed name, a bucket, a
-    /// version, a code location or an action name: never free text.
+    /// Every string an event can carry is a fixed name, a bucket, a version,
+    /// a code location, an action name or a model id: never free text.
     #[test]
     fn samples_carry_no_free_text() {
         fn check(value: &Value, key: &str) {
@@ -184,7 +193,8 @@ mod tests {
                         || Bucket::ALL.contains(&text.as_str())
                         || Semver::parse(text).is_some_and(|version| version.to_string() == *text)
                         || CodeLocation::is_valid(text)
-                        || ActionName::is_valid(text),
+                        || ActionName::is_valid(text)
+                        || ModelName::is_valid(text),
                     "{key}: {text}"
                 ),
                 Value::Object(map) => {

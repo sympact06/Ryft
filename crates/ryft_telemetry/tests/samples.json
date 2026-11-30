@@ -186,6 +186,15 @@
         {
           "seq": 16,
           "at": "2026-11-28T20:58:27.123Z",
+          "name": "setting_changed",
+          "props": {
+            "setting": "ai_drafts",
+            "value": true
+          }
+        },
+        {
+          "seq": 17,
+          "at": "2026-11-28T20:58:28.123Z",
           "name": "repository_opened",
           "props": {
             "source": "recent",
@@ -205,14 +214,14 @@
           }
         },
         {
-          "seq": 17,
-          "at": "2026-11-28T20:58:28.123Z",
+          "seq": 18,
+          "at": "2026-11-28T20:58:29.123Z",
           "name": "repository_initialized",
           "props": {}
         },
         {
-          "seq": 18,
-          "at": "2026-11-28T20:58:29.123Z",
+          "seq": 19,
+          "at": "2026-11-28T20:58:30.123Z",
           "name": "clone_finished",
           "props": {
             "outcome": "failed",
@@ -223,8 +232,8 @@
           }
         },
         {
-          "seq": 19,
-          "at": "2026-11-28T20:58:30.123Z",
+          "seq": 20,
+          "at": "2026-11-28T20:58:31.123Z",
           "name": "clone_finished",
           "props": {
             "outcome": "succeeded",
@@ -234,8 +243,8 @@
           }
         },
         {
-          "seq": 20,
-          "at": "2026-11-28T20:58:31.123Z",
+          "seq": 21,
+          "at": "2026-11-28T20:58:32.123Z",
           "name": "operation_finished",
           "props": {
             "kind": "push",
@@ -248,8 +257,8 @@
           }
         },
         {
-          "seq": 21,
-          "at": "2026-11-28T20:58:32.123Z",
+          "seq": 22,
+          "at": "2026-11-28T20:58:33.123Z",
           "name": "operation_finished",
           "props": {
             "kind": "commit",
@@ -262,8 +271,8 @@
           }
         },
         {
-          "seq": 22,
-          "at": "2026-11-28T20:58:33.123Z",
+          "seq": 23,
+          "at": "2026-11-28T20:58:34.123Z",
           "name": "operation_finished",
           "props": {
             "kind": "pull",
@@ -276,8 +285,8 @@
           }
         },
         {
-          "seq": 23,
-          "at": "2026-11-28T20:58:34.123Z",
+          "seq": 24,
+          "at": "2026-11-28T20:58:35.123Z",
           "name": "operation_finished",
           "props": {
             "kind": "stash_push",
@@ -289,8 +298,8 @@
           }
         },
         {
-          "seq": 24,
-          "at": "2026-11-28T20:58:35.123Z",
+          "seq": 25,
+          "at": "2026-11-28T20:58:36.123Z",
           "name": "operation_finished",
           "props": {
             "kind": "reset",
@@ -302,8 +311,8 @@
           }
         },
         {
-          "seq": 25,
-          "at": "2026-11-28T20:58:36.123Z",
+          "seq": 26,
+          "at": "2026-11-28T20:58:37.123Z",
           "name": "operation_finished",
           "props": {
             "kind": "apply_patch",
@@ -315,8 +324,8 @@
           }
         },
         {
-          "seq": 26,
-          "at": "2026-11-28T20:58:37.123Z",
+          "seq": 27,
+          "at": "2026-11-28T20:58:38.123Z",
           "name": "operation_finished",
           "props": {
             "kind": "abort",
@@ -329,8 +338,8 @@
           }
         },
         {
-          "seq": 27,
-          "at": "2026-11-28T20:58:38.123Z",
+          "seq": 28,
+          "at": "2026-11-28T20:58:39.123Z",
           "name": "operation_finished",
           "props": {
             "kind": "interactive_rebase",
@@ -348,8 +357,20 @@
           }
         },
         {
-          "seq": 28,
-          "at": "2026-11-28T20:58:39.123Z",
+          "seq": 29,
+          "at": "2026-11-28T20:58:40.123Z",
+          "name": "operation_finished",
+          "props": {
+            "kind": "compose_commits",
+            "trigger": "user",
+            "outcome": "succeeded",
+            "duration_ms": 3100,
+            "files": "0"
+          }
+        },
+        {
+          "seq": 30,
+          "at": "2026-11-28T20:58:41.123Z",
           "name": "action_invoked",
           "props": {
             "action": "ryft::Fetch",
@@ -357,16 +378,16 @@
           }
         },
         {
-          "seq": 29,
-          "at": "2026-11-28T20:58:40.123Z",
+          "seq": 31,
+          "at": "2026-11-28T20:58:42.123Z",
           "name": "view_opened",
           "props": {
             "view": "settings_general"
           }
         },
         {
-          "seq": 30,
-          "at": "2026-11-28T20:58:41.123Z",
+          "seq": 32,
+          "at": "2026-11-28T20:58:43.123Z",
           "name": "github_sign_in",
           "props": {
             "method": "device_flow",
@@ -374,22 +395,92 @@
           }
         },
         {
-          "seq": 31,
-          "at": "2026-11-28T20:58:42.123Z",
+          "seq": 33,
+          "at": "2026-11-28T20:58:44.123Z",
           "name": "github_signed_out",
           "props": {}
         },
         {
-          "seq": 32,
-          "at": "2026-11-28T20:58:43.123Z",
+          "seq": 34,
+          "at": "2026-11-28T20:58:45.123Z",
+          "name": "ai_draft_finished",
+          "props": {
+            "kind": "commit_message",
+            "outcome": "succeeded",
+            "duration_ms": 4200,
+            "model": "gpt-6.2-sol"
+          }
+        },
+        {
+          "seq": 35,
+          "at": "2026-11-28T20:58:46.123Z",
+          "name": "ai_draft_finished",
+          "props": {
+            "kind": "commit_plan",
+            "outcome": "failed",
+            "error_kind": "incomplete",
+            "duration_ms": 300000,
+            "model": "gpt-6.2-sol",
+            "check": "stream_ended",
+            "content_type": "none",
+            "event_types": [
+              "response_created",
+              "response_in_progress"
+            ],
+            "events": 2,
+            "bytes": 1840,
+            "incomplete_reason": "max_output_tokens"
+          }
+        },
+        {
+          "seq": 36,
+          "at": "2026-11-28T20:58:47.123Z",
+          "name": "ai_draft_finished",
+          "props": {
+            "kind": "pull_request",
+            "outcome": "failed",
+            "error_kind": "rejected",
+            "duration_ms": 900,
+            "model": "gpt-6.2-sol",
+            "content_type": "json",
+            "bytes": 220,
+            "provider_code": "context_length_exceeded"
+          }
+        },
+        {
+          "seq": 37,
+          "at": "2026-11-28T20:58:48.123Z",
+          "name": "ai_draft_resolved",
+          "props": {
+            "kind": "pull_request",
+            "used": true
+          }
+        },
+        {
+          "seq": 38,
+          "at": "2026-11-28T20:58:49.123Z",
+          "name": "chatgpt_sign_in",
+          "props": {
+            "outcome": "succeeded"
+          }
+        },
+        {
+          "seq": 39,
+          "at": "2026-11-28T20:58:50.123Z",
+          "name": "chatgpt_signed_out",
+          "props": {}
+        },
+        {
+          "seq": 40,
+          "at": "2026-11-28T20:58:51.123Z",
           "name": "conflict_choice",
           "props": {
             "choice": "theirs"
           }
         },
         {
-          "seq": 33,
-          "at": "2026-11-28T20:58:44.123Z",
+          "seq": 41,
+          "at": "2026-11-28T20:58:52.123Z",
           "name": "external_tool_launched",
           "props": {
             "tool": "merge",
@@ -397,8 +488,8 @@
           }
         },
         {
-          "seq": 34,
-          "at": "2026-11-28T20:58:45.123Z",
+          "seq": 42,
+          "at": "2026-11-28T20:58:53.123Z",
           "name": "update_checked",
           "props": {
             "trigger": "automatic",
@@ -406,8 +497,8 @@
           }
         },
         {
-          "seq": 35,
-          "at": "2026-11-28T20:58:46.123Z",
+          "seq": 43,
+          "at": "2026-11-28T20:58:54.123Z",
           "name": "update_downloaded",
           "props": {
             "outcome": "succeeded",
@@ -415,14 +506,14 @@
           }
         },
         {
-          "seq": 36,
-          "at": "2026-11-28T20:58:47.123Z",
+          "seq": 44,
+          "at": "2026-11-28T20:58:55.123Z",
           "name": "update_restarted",
           "props": {}
         },
         {
-          "seq": 37,
-          "at": "2026-11-28T20:58:48.123Z",
+          "seq": 45,
+          "at": "2026-11-28T20:58:56.123Z",
           "name": "update_failed",
           "props": {
             "stage": "verify"
