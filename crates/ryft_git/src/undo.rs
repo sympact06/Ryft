@@ -236,6 +236,8 @@ pub fn prepare_undo(
             mode: ResetMode::Soft,
             ..
         } => head_before(&repository, HeadMode::Soft)?,
+        #[cfg(feature = "compose-commits-preview")]
+        Operation::ComposeCommits(_) => head_before(&repository, HeadMode::Soft)?,
         Operation::Reset {
             mode: ResetMode::Mixed,
             ..

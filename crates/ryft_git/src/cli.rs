@@ -93,6 +93,11 @@ impl GitCli {
             .unwrap_or(&self.version)
     }
 
+    #[cfg(feature = "compose-commits-preview")]
+    pub fn supports_compose(&self) -> bool {
+        parse_version(&self.version).is_some_and(|version| version >= (2, 50))
+    }
+
     pub fn path_env(&self) -> Option<&OsStr> {
         self.path_env.as_deref()
     }
@@ -158,12 +163,50 @@ impl GitCli {
         context: &ExecContext,
         options: RunOptions,
     ) -> Result<CommandOutput, GitError> {
+        self.run_inner(cwd, args, context, options, false)
+    }
+
+    #[cfg(feature = "compose-commits-preview")]
+    pub(crate) fn run_isolated(
+        &self,
+        cwd: &Path,
+        args: &[&OsStr],
+        context: &ExecContext,
+        options: RunOptions,
+    ) -> Result<CommandOutput, GitError> {
+        self.run_inner(cwd, args, context, options, true)
+    }
+
+    fn run_inner(
+        &self,
+        cwd: &Path,
+        args: &[&OsStr],
+        context: &ExecContext,
+        options: RunOptions,
+        isolate_repository: bool,
+    ) -> Result<CommandOutput, GitError> {
         let RunOptions {
             stdin,
             on_progress,
             cancel,
         } = options;
         let mut command = self.command(cwd, args, context);
+        if isolate_repository {
+            for name in [
+                "GIT_DIR",
+                "GIT_COMMON_DIR",
+                "GIT_WORK_TREE",
+                "GIT_INDEX_FILE",
+                "GIT_NAMESPACE",
+            ] {
+                command.env_remove(name);
+            }
+            for (name, value) in &context.env {
+                if name == "GIT_INDEX_FILE" {
+                    command.env(name, value);
+                }
+            }
+        }
         command
             .stdin(if stdin.is_some() {
                 Stdio::piped()

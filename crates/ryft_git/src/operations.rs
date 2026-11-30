@@ -169,6 +169,8 @@ pub enum Operation {
         message: String,
         amend: bool,
     },
+    #[cfg(feature = "compose-commits-preview")]
+    ComposeCommits(Arc<crate::ComposePlan>),
     CreateBranch {
         name: String,
         start: String,
@@ -357,6 +359,8 @@ impl Operation {
             Operation::UnstageAll => "unstage_all",
             Operation::Discard { .. } => "discard",
             Operation::Commit { .. } => "commit",
+            #[cfg(feature = "compose-commits-preview")]
+            Operation::ComposeCommits(_) => "compose_commits",
             Operation::CreateBranch { .. } => "create_branch",
             Operation::Switch(_) => "switch",
             Operation::StashAndSwitch(_) => "stash_and_switch",
@@ -440,10 +444,12 @@ pub enum PatchKind {
     Discard,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OperationOutcome {
     Done,
     StashPopConflicted,
+    #[cfg(feature = "compose-commits-preview")]
+    Composed(crate::ComposeOutcome),
 }
 
 struct Runner<'a, 'progress> {
@@ -532,6 +538,8 @@ impl Operation {
             Operation::Discard { .. } => "Discard changes".into(),
             Operation::Commit { amend: false, .. } => "Commit".into(),
             Operation::Commit { amend: true, .. } => "Amend commit".into(),
+            #[cfg(feature = "compose-commits-preview")]
+            Operation::ComposeCommits(_) => "Compose commits".into(),
             Operation::CreateBranch { name, .. } => format!("Create branch {name}"),
             Operation::Switch(target) | Operation::StashAndSwitch(target) => {
                 format!("Switch to {target}")
@@ -668,6 +676,11 @@ impl Operation {
                     arguments.push("--amend".into());
                 }
                 runner.run_with(arguments, Some(message.clone().into_bytes()), &[])?;
+            }
+            #[cfg(feature = "compose-commits-preview")]
+            Operation::ComposeCommits(plan) => {
+                return crate::run_compose(git, location, context, plan, runner.cancel)
+                    .map(OperationOutcome::Composed);
             }
             Operation::CreateBranch {
                 name,

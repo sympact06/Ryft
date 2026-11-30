@@ -10,9 +10,12 @@ path = "src/ryft_git.rs"
 
 [features]
 test-support = []
+compose-commits-preview = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
 git2.workspace = true
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 smallvec.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true

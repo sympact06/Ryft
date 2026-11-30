@@ -6481,6 +6481,8 @@ dependencies = [
  "git2",
  "ryft_git",
  "ryft_graph",
+ "serde",
+ "serde_json",
  "smallvec",
  "tempfile",
  "thiserror 2.0.21",
