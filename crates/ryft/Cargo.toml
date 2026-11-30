@@ -13,8 +13,9 @@ name = "ryft"
 path = "src/main.rs"
 
 [features]
-default = ["chatgpt-plan-preview"]
+default = ["chatgpt-plan-preview", "compose-commits-preview"]
 chatgpt-plan-preview = ["dep:ryft_ai"]
+compose-commits-preview = ["chatgpt-plan-preview", "ryft_git/compose-commits-preview", "ryft_ai/compose-commits-preview"]
 
 [dependencies]
 anyhow.workspace = true

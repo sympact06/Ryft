@@ -1595,7 +1595,36 @@ impl DetailPanel {
                 #[cfg(feature = "chatgpt-plan-preview")]
                 let actions = {
                     let can_generate = self.can_draft_commit(cx);
-                    crate::ai::action(&self.ai_draft, can_generate, None, cx)
+                    #[cfg(feature = "compose-commits-preview")]
+                    let compose = {
+                        let supported = AppServices::global(cx)
+                            .git
+                            .as_ref()
+                            .is_some_and(ryft_git::GitCli::supports_compose);
+                        Some(
+                            Button::new("ai-compose-commits")
+                                .ghost()
+                                .small()
+                                .label("Compose Commits…")
+                                .disabled(!can_generate || !supported)
+                                .when(!supported, |button| {
+                                    button.tooltip("Requires Git 2.50 or newer")
+                                })
+                                .on_click(cx.listener(|panel, _, window, cx| {
+                                    if let Some(context) = panel.draft_context(cx) {
+                                        crate::commit_composer::open(
+                                            panel.repository.clone(),
+                                            context,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        )
+                    };
+                    #[cfg(not(feature = "compose-commits-preview"))]
+                    let compose = None;
+                    crate::ai::action(&self.ai_draft, can_generate, compose, cx)
                 };
                 #[cfg(not(feature = "chatgpt-plan-preview"))]
                 let actions = None::<AnyElement>;

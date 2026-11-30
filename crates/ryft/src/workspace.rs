@@ -1581,6 +1581,18 @@ impl Workspace {
                     cx,
                 );
             }
+            #[cfg(feature = "compose-commits-preview")]
+            RepositoryEvent::Composed { outcome, action } => {
+                let action = action.clone().filter(|_| !background);
+                window.push_notification(
+                    success_notification(
+                        format!("{prefix}Created {} commits", outcome.commits.len()).into(),
+                        action,
+                    ),
+                    cx,
+                );
+                crate::commit_composer::show_outcome(outcome.clone(), window, cx);
+            }
             RepositoryEvent::Warning(message) => {
                 window.push_notification(Notification::warning(format!("{prefix}{message}")), cx);
             }

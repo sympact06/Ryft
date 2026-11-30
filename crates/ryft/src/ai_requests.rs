@@ -227,6 +227,8 @@ fn telemetry_kind(task: DraftKind) -> AiDraftKind {
     match task {
         DraftKind::CommitMessage => AiDraftKind::CommitMessage,
         DraftKind::PullRequest => AiDraftKind::PullRequest,
+        #[cfg(feature = "compose-commits-preview")]
+        DraftKind::CommitPlan => AiDraftKind::CommitPlan,
     }
 }
 
