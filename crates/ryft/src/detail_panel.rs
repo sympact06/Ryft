@@ -164,6 +164,8 @@ pub struct DetailPanel {
     conflicted_scroll: UniformListScrollHandle,
     summary: Entity<InputState>,
     description: Entity<TextareaState>,
+    #[cfg(feature = "chatgpt-plan-preview")]
+    ai_draft: Entity<crate::ai::DraftAction>,
     amend: bool,
     stashed_message: Option<(String, String)>,
     pending_commit: bool,
@@ -225,6 +227,8 @@ impl DetailPanel {
             conflicted_scroll: UniformListScrollHandle::new(),
             summary,
             description,
+            #[cfg(feature = "chatgpt-plan-preview")]
+            ai_draft: cx.new(|_| crate::ai::DraftAction::default()),
             amend: false,
             stashed_message: None,
             pending_commit: false,
@@ -837,6 +841,58 @@ impl DetailPanel {
             .update(cx, |input, cx| input.set_value(summary, window, cx));
         self.description
             .update(cx, |input, cx| input.set_value(description, window, cx));
+    }
+
+    #[cfg(feature = "chatgpt-plan-preview")]
+    fn can_draft_commit(&self, cx: &App) -> bool {
+        let services = AppServices::global(cx);
+        let repo = self.repository.read(cx);
+        crate::ai_requests::Provider::active(cx).is_some()
+            && !self.amend
+            && repo.operation().is_none()
+            && repo.selection() == Some(Selection::Wip)
+            && repo
+                .snapshot()
+                .is_some_and(|snapshot| snapshot.state == SequenceState::Clean)
+            && !repo.status().staged.is_empty()
+            && repo.status().conflicted.is_empty()
+            && services
+                .workspace
+                .as_ref()
+                .and_then(|workspace| workspace.upgrade())
+                .is_some_and(|workspace| workspace.read(cx).repository() == Some(&self.repository))
+    }
+
+    #[cfg(feature = "chatgpt-plan-preview")]
+    pub(crate) fn draft_context(&self, cx: &App) -> Option<crate::ai::CommitContext> {
+        if !self.can_draft_commit(cx) {
+            return None;
+        }
+        Some(crate::ai::CommitContext {
+            workdir: self.repository.read(cx).workdir().to_path_buf(),
+            profile_id: AppServices::global(cx).active_profile().id.clone(),
+            provider: crate::ai_requests::Provider::active(cx)?,
+            fields: self.draft_fields(cx),
+        })
+    }
+
+    #[cfg(feature = "chatgpt-plan-preview")]
+    fn draft_fields(&self, cx: &App) -> (SharedString, SharedString) {
+        (
+            self.summary.read(cx).value(),
+            self.description.read(cx).value(),
+        )
+    }
+
+    #[cfg(feature = "chatgpt-plan-preview")]
+    pub(crate) fn apply_commit_draft(
+        &mut self,
+        draft: &ryft_ai::DraftText,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_message(&draft.title, &draft.body, window, cx);
+        cx.notify();
     }
 
     fn toggle_amend(&mut self, checked: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1535,6 +1591,16 @@ impl DetailPanel {
                 ),
             )
             .child(Textarea::new(&self.description))
+            .children({
+                #[cfg(feature = "chatgpt-plan-preview")]
+                let actions = {
+                    let can_generate = self.can_draft_commit(cx);
+                    crate::ai::action(&self.ai_draft, can_generate, None, cx)
+                };
+                #[cfg(not(feature = "chatgpt-plan-preview"))]
+                let actions = None::<AnyElement>;
+                actions
+            })
             .child(
                 h_flex()
                     .gap_2()
