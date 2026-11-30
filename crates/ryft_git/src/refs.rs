@@ -548,6 +548,21 @@ pub fn upstream_is_configured(workdir: &Path, name: &str) -> Result<bool, GitErr
     }
 }
 
+pub fn local_branch_info(workdir: &Path, name: &str) -> Result<BranchInfo, GitError> {
+    let repository = Repository::open(workdir)?;
+    let full_name = format!("refs/heads/{name}");
+    let oid = repository.refname_to_id(&full_name)?;
+    let upstream = upstream_info(&repository, &full_name, oid);
+    let is_head = repository.head()?.name()? == full_name;
+    Ok(BranchInfo {
+        name: name.to_owned(),
+        full_name,
+        oid,
+        upstream,
+        is_head,
+    })
+}
+
 fn upstream_info(repository: &Repository, full_name: &str, local: Oid) -> Option<UpstreamInfo> {
     let upstream_name = repository.branch_upstream_name(full_name).ok()?;
     let upstream_name = lossy(&upstream_name);

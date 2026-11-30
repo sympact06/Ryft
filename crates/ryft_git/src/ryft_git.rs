@@ -22,17 +22,18 @@ pub use conflicts::{
     parse_conflict_markers,
 };
 pub use diff::{
-    FilePatch, ImageKind, MAX_PATCH_BYTES, ParsedPatch, PatchHunk, PatchLine, PatchOptions,
-    PatchScope, ToolSource, commit_file_patch, compare_file_patch, difftool_arguments, parse_patch,
-    partial_patch, staged_file_patch, unstaged_file_patch,
+    AI_EVIDENCE_BYTES, AiPatches, FilePatch, ImageKind, MAX_PATCH_BYTES, ParsedPatch, PatchHunk,
+    PatchLine, PatchOptions, PatchScope, StagedAiEvidence, StagedAiPatch, StagedAiStamp,
+    ToolSource, commit_file_patch, compare_file_patch, difftool_arguments, parse_patch,
+    partial_patch, staged_ai_evidence, staged_ai_stamp, staged_file_patch, unstaged_file_patch,
 };
 pub use git2::Oid;
 pub use history::{
     BlameLine, CommitDetails, CommitSummary, CompareDetails, CompareMode, EditRange, EditRefusal,
-    FORCE_PUSH_PREVIEW_COMMITS, FileHistoryEntry, HeadReflogEntry, RangeCommit, Signature,
-    Topology, blame_file, edit_entries, file_history, force_push_preview, head_reflog,
-    load_commit_details, load_commit_summaries, load_compare, load_edit_range, load_rebase_range,
-    load_topology, parent_count, search_commits,
+    FORCE_PUSH_PREVIEW_COMMITS, FileHistoryEntry, HeadReflogEntry, PrAiEvidence, PrAiTips,
+    RangeCommit, Signature, Topology, blame_file, edit_entries, file_history, force_push_preview,
+    head_reflog, load_commit_details, load_commit_summaries, load_compare, load_edit_range,
+    load_rebase_range, load_topology, parent_count, pr_ai_evidence, pr_ai_tips, search_commits,
 };
 pub use operations::{
     ConflictSide, HelperCommands, MergeMode, Operation, OperationOutcome, PatchKind, PullStrategy,
@@ -43,7 +44,7 @@ pub use operations::{
 pub use refs::{
     BranchInfo, HeadState, RefKind, RefLabel, RemoteBranchInfo, RemoteInfo, RepoSnapshot,
     SequenceState, StashInfo, SubmoduleInfo, SubmoduleState, TagInfo, UpstreamInfo, WorktreeInfo,
-    load_snapshot, upstream_is_configured,
+    load_snapshot, local_branch_info, upstream_is_configured,
 };
 pub use restore::{
     RestoreContent, RestoreExpectation, RestoreFileKind, RestorePreview, RestoreSide,
