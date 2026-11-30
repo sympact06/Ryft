@@ -90,7 +90,7 @@ struct Review {
     next_group: usize,
     show_details: bool,
     error: Option<SharedString>,
-    error_details: Option<SharedString>,
+    error_info: Option<ai_requests::ErrorInfo>,
     pending: bool,
     /// The suggested groups were used or recorded as discarded.
     resolved: bool,
@@ -200,8 +200,8 @@ pub(crate) fn open(
                             .child(error.clone())
                             .test_support(),
                     )
-                    .when_some(review.error_details.clone(), |row, details| {
-                        row.child(ai_requests::copy_error_button("ai-compose-copy-error", details))
+                    .when_some(review.error_info.clone(), |row, info| {
+                        row.child(ai_requests::error_actions("ai-compose", info))
                     }),
             );
         }
@@ -302,19 +302,20 @@ fn generate(
     state.update(cx, |review, cx| {
         review.pending = true;
         review.error = None;
-        review.error_details = None;
+        review.error_info = None;
         cx.notify();
     });
     let state = state.clone();
     let provider = context.provider.clone();
     let handle = window.window_handle();
     cx.spawn(async move |cx| {
-        let result = worker.await.map_err(|failure| match failure {
-            ai_requests::Failure::Provider(error) => {
-                let details = provider.failure_details(&error);
-                (ai_requests::draft_failure(error), Some(details))
-            }
-            ai_requests::Failure::Draft { error, .. } => (error.to_string().into(), None),
+        let result = worker.await.map_err(|failure| {
+            let info = provider.failure_info(DraftKind::CommitPlan, &failure);
+            let message = match failure {
+                ai_requests::Failure::Provider(error) => ai_requests::draft_failure(error),
+                ai_requests::Failure::Draft { error, .. } => error.to_string().into(),
+            };
+            (message, Some(info))
         });
         if cancelled.load(Ordering::Acquire) {
             // Cancelled from elsewhere, such as turning AI drafts off: this
@@ -361,13 +362,13 @@ fn set_error(state: &Entity<Review>, error: impl Into<SharedString>, cx: &mut Ap
 fn set_failure(
     state: &Entity<Review>,
     error: SharedString,
-    details: Option<SharedString>,
+    info: Option<ai_requests::ErrorInfo>,
     cx: &mut App,
 ) {
     state.update(cx, |review, cx| {
         review.pending = false;
         review.error = Some(error);
-        review.error_details = details;
+        review.error_info = info;
         cx.notify();
     });
 }

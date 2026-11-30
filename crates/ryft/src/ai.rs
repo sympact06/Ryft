@@ -58,7 +58,7 @@ pub(crate) struct DraftAction {
     request: Option<Arc<AtomicBool>>,
     suggestion: Option<Arc<Suggestion>>,
     error: Option<SharedString>,
-    error_details: Option<SharedString>,
+    error_info: Option<ai_requests::ErrorInfo>,
     skipped: Option<SkippedFiles>,
     show_skipped: bool,
 }
@@ -73,7 +73,7 @@ impl DraftAction {
     fn start(&mut self, request: Arc<AtomicBool>) {
         self.request = Some(request);
         self.error = None;
-        self.error_details = None;
+        self.error_info = None;
         self.skipped = None;
         self.show_skipped = false;
         self.suggestion = None;
@@ -155,11 +155,8 @@ pub(crate) fn action(
                         .child(error.clone())
                         .test_support(),
                 )
-                .when_some(draft.error_details.clone(), |row, details| {
-                    row.child(ai_requests::copy_error_button(
-                        "ai-draft-copy-error",
-                        details,
-                    ))
+                .when_some(draft.error_info.clone(), |row, info| {
+                    row.child(ai_requests::error_actions("ai-draft", info))
                 }),
         );
     }
@@ -263,7 +260,7 @@ pub(crate) fn action(
                                         apply.update(cx, |draft, cx| {
                                             draft.suggestion = None;
                                             draft.error = Some(CHANGED_CONTEXT.into());
-                                            draft.error_details = None;
+                                            draft.error_info = None;
                                             cx.notify();
                                         });
                                     }
@@ -385,17 +382,19 @@ fn generate(
                 return;
             }
         };
-        let result = task.await.map_err(ai_requests::Failure::into_error);
+        let result = task.await;
         if token.load(Ordering::Acquire) {
             cx.update(|cx| release(&state, &token, cx));
             return;
         }
         let draft = match result {
             Ok(draft) => draft,
-            Err(error) => {
-                let details = context.provider.failure_details(&error);
-                let message = ai_requests::draft_failure(error);
-                cx.update(|cx| finish(&state, &token, message, Some(details), None, cx));
+            Err(failure) => {
+                let info = context
+                    .provider
+                    .failure_info(DraftKind::CommitMessage, &failure);
+                let message = ai_requests::draft_failure(failure.into_error());
+                cx.update(|cx| finish(&state, &token, message, Some(info), None, cx));
                 return;
             }
         };
@@ -470,7 +469,7 @@ fn finish(
     state: &WeakEntity<DraftAction>,
     token: &Arc<AtomicBool>,
     message: SharedString,
-    details: Option<SharedString>,
+    info: Option<ai_requests::ErrorInfo>,
     skipped: Option<SkippedFiles>,
     cx: &mut App,
 ) {
@@ -485,7 +484,7 @@ fn finish(
         {
             draft.request = None;
             draft.error = Some(message);
-            draft.error_details = details;
+            draft.error_info = info;
             draft.skipped = skipped;
             cx.notify();
         }
@@ -555,7 +554,7 @@ fn check_and_apply(
                 };
                 state.update(cx, |draft, cx| {
                     draft.error = error.map(Into::into);
-                    draft.error_details = None;
+                    draft.error_info = None;
                     if error.is_none() || matches!(error, Some(STALE | CHANGED_CONTEXT)) {
                         draft.suggestion = None;
                     }
@@ -716,6 +715,71 @@ pub(crate) mod tests {
         assert!(!details.contains("staged-marker"), "{details}");
         assert_eq!(server.requests().len(), 1);
         assert_eq!(repo.head().unwrap(), head);
+    }
+
+    #[gpui_kit::test]
+    async fn ai_commit_message_failure_sends_the_reviewed_report_only_after_confirming(
+        cx: &mut TestAppContext,
+    ) {
+        let config = tempfile::tempdir().unwrap();
+        cx.executor().allow_parking();
+        let reports = MockServer::start(|_, _| reply(202, r#"{"id":"stored"}"#)).unwrap();
+        let reports_url = format!("{}/api/ai-reports", reports.base());
+        let _chatgpt = cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            init_test_app(config.path(), cx);
+            cx.global_mut::<AppServices>().ai_report_url = reports_url;
+            // The stream stops before response.completed.
+            let delta = json!({"type": "response.output_text.delta", "delta": "reply-marker"});
+            mock_chatgpt_reply(cx, move || reply(200, &format!("data: {delta}\n\n")))
+        });
+        let repo = TestRepo::new().unwrap();
+        repo.commit_all("Initial").unwrap();
+        repo.write("code.txt", "staged-marker\n").unwrap();
+        repo.git(&["add", "--", "code.txt"]).unwrap();
+        let (window, _) = open_workspace(&repo, cx);
+        let timeout = Duration::from_secs(15);
+        cx.wait_for(window, timeout, |window, _| {
+            window
+                .try_find("ai-generate-commit-message")
+                .is_some_and(|button| button.disabled() != Some(true))
+        })
+        .await;
+        click_when_present(window, "ai-generate-commit-message".into(), cx).await;
+        click_when_present(window, "ai-draft-send-report".into(), cx).await;
+        cx.wait_for(window, timeout, |window, _| {
+            gpui_kit::base::test_support::texts(window)
+                .iter()
+                .any(|snapshot| snapshot.text().contains("reply-marker"))
+        })
+        .await;
+        assert!(reports.requests().is_empty());
+
+        click_when_present(window, "dialog-ok".into(), cx).await;
+        cx.wait_for(window, timeout, |_, _| !reports.requests().is_empty())
+            .await;
+        let requests = reports.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/api/ai-reports");
+        let report: Value = serde_json::from_str(&requests[0].body).unwrap();
+        assert_eq!(report["schema"], 1);
+        assert_eq!(report["kind"], "commit_message");
+        assert_eq!(report["model"], "test-model");
+        assert_eq!(report["category"], "incomplete");
+        assert_eq!(report["diagnostics"]["check"], "stream_ended");
+        assert_eq!(
+            report["diagnostics"]["event_types"],
+            json!(["response_output_text_delta"])
+        );
+        assert!(
+            report["response"]
+                .as_str()
+                .unwrap()
+                .contains("reply-marker")
+        );
+        // The report holds ChatGPT's reply, never the changes Ryft sent.
+        assert!(!requests[0].body.contains("staged-marker"));
     }
 
     #[gpui_kit::test]
