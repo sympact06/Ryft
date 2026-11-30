@@ -16,4 +16,6 @@ Only the latest release receives security fixes.
 
 - Token, password and passphrase handling: the keychain store, the askpass prompts and how credentials reach `git`.
 - The GitHub integration, including the OAuth device flow.
+- ChatGPT sign-in for AI drafts: the browser sign-in, the tokens in the keychain and what goes to OpenAI.
+- AI error reports: what a report contains, and that nothing is sent before you confirm it.
 - The updater: release lookup, download verification and installation.
