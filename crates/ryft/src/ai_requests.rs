@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    fmt,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -12,12 +13,20 @@ use std::{
 use gpui_kit::component::{
     Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
+    h_flex,
 };
-use gpui_kit::{App, AppContext as _, ClipboardItem, SharedString, Task};
-use ryft_ai::{AiError, DraftKind, ErrorCategory};
+use gpui_kit::{
+    App, AppContext as _, ClipboardItem, IntoElement, ParentElement as _, SharedString,
+    Styled as _, Task, prelude::FluentBuilder as _,
+};
+use ryft_ai::{AiError, DraftKind, ErrorCategory, RawReply};
 use ryft_telemetry::event::{AiDraftFinished, AiDraftKind, Event, ModelName, Name, Outcome};
 
-use crate::{chatgpt_settings, telemetry, workspace::AppServices};
+use crate::{
+    ai_report::{self, ErrorReport},
+    chatgpt_settings, telemetry,
+    workspace::AppServices,
+};
 
 pub(crate) fn draft_failure(error: AiError) -> SharedString {
     // AiError includes only validated diagnostic metadata, not provider bodies.
@@ -41,15 +50,39 @@ pub(crate) fn draft_failure(error: AiError) -> SharedString {
     .into()
 }
 
-pub(crate) fn copy_error_button(id: &'static str, details: SharedString) -> Button {
-    Button::new(id)
-        .xsmall()
-        .ghost()
-        .label("Copy Error")
-        .tooltip("Copies the model, status and request ID. Your changes aren’t included.")
-        .on_click(move |_, window, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(details.to_string()));
-            window.push_notification("Error copied", cx);
+/// What Copy Error and Send Report carry for a failed draft.
+#[derive(Clone)]
+pub(crate) struct ErrorInfo {
+    details: SharedString,
+    report: Option<Arc<ErrorReport>>,
+}
+
+/// Copy Error, and Send Report when the failure kept the provider's reply.
+pub(crate) fn error_actions(prefix: &'static str, info: ErrorInfo) -> impl IntoElement {
+    let ErrorInfo { details, report } = info;
+    h_flex()
+        .flex_shrink_0()
+        .gap_1()
+        .child(
+            Button::new(SharedString::from(format!("{prefix}-copy-error")))
+                .xsmall()
+                .ghost()
+                .label("Copy Error")
+                .tooltip("Copies the model, status and request ID. Your changes aren’t included.")
+                .on_click(move |_, window, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(details.to_string()));
+                    window.push_notification("Error copied", cx);
+                }),
+        )
+        .when_some(report, |row, report| {
+            row.child(
+                Button::new(SharedString::from(format!("{prefix}-send-report")))
+                    .xsmall()
+                    .ghost()
+                    .label("Send Report…")
+                    .tooltip("Shows what will be sent first. It can include parts of your code.")
+                    .on_click(move |_, window, cx| ai_report::open(report.clone(), window, cx)),
+            )
         })
 }
 
@@ -65,14 +98,29 @@ impl Provider {
         format!("Using ChatGPT plan · {}", self.model).into()
     }
 
-    /// Diagnostic text for a failed request: no staged changes or credentials.
-    pub(crate) fn failure_details(&self, error: &AiError) -> SharedString {
-        format!(
-            "Ryft {} · ChatGPT plan · {} · {error}",
+    /// Copy Error's text holds no staged changes or credentials; the report
+    /// holds the provider's reply and is only sent after review.
+    pub(crate) fn failure_info<E: fmt::Display>(
+        &self,
+        task: DraftKind,
+        failure: &Failure<E>,
+    ) -> ErrorInfo {
+        let (error, description) = match failure {
+            Failure::Provider(error) => (Cow::Borrowed(error), error.to_string()),
+            Failure::Draft { error, reply } => {
+                let mut invalid = invalid_draft(reply);
+                invalid.reply = Some(RawReply::new(reply.as_bytes()));
+                (Cow::Owned(invalid), error.to_string())
+            }
+        };
+        let details: SharedString = format!(
+            "Ryft {} · ChatGPT plan · {} · {description}",
             env!("CARGO_PKG_VERSION"),
             self.model
         )
-        .into()
+        .into();
+        let report = ErrorReport::new(task, &self.model, &error, &details).map(Arc::new);
+        ErrorInfo { details, report }
     }
 
     pub(crate) fn configured(cx: &App) -> bool {

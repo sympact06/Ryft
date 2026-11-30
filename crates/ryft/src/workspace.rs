@@ -111,6 +111,9 @@ pub struct AppServices {
     pub ai_chatgpt_secrets: Arc<dyn SecretStore>,
     #[cfg(feature = "chatgpt-plan-preview")]
     pub(crate) chatgpt_work: crate::chatgpt_settings::Work,
+    /// Where Send Report posts reviewed AI error reports.
+    #[cfg(feature = "chatgpt-plan-preview")]
+    pub(crate) ai_report_url: String,
     pub git: Option<GitCli>,
     pub git_error: Option<String>,
     /// The Git LFS version, when `git lfs` is installed.
@@ -201,6 +204,8 @@ impl AppServices {
             ai_requests: crate::ai_requests::Requests::default(),
             #[cfg(feature = "chatgpt-plan-preview")]
             chatgpt_client: ryft_ai::Client::default(),
+            #[cfg(feature = "chatgpt-plan-preview")]
+            ai_report_url: crate::ai_report::endpoint(),
             secrets,
             git: None,
             git_error: None,

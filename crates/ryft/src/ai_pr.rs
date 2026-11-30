@@ -67,7 +67,7 @@ struct Attempt {
     original_fields: (SharedString, SharedString),
     confirmed_fields: Option<(SharedString, SharedString)>,
     error: Option<SharedString>,
-    error_details: Option<SharedString>,
+    error_info: Option<ai_requests::ErrorInfo>,
 }
 
 impl Attempt {
@@ -260,8 +260,8 @@ pub(crate) fn render(
                             .child(error.clone())
                             .test_support(),
                     )
-                    .when_some(attempt.error_details.clone(), |row, details| {
-                        row.child(ai_requests::copy_error_button("ai-pr-copy-error", details))
+                    .when_some(attempt.error_info.clone(), |row, info| {
+                        row.child(ai_requests::error_actions("ai-pr", info))
                     }),
             );
         }
@@ -518,7 +518,7 @@ fn begin(
             original_fields,
             confirmed_fields: None,
             error: None,
-            error_details: None,
+            error_info: None,
         });
         cx.notify();
     });
@@ -595,13 +595,13 @@ fn send(state: &Entity<DraftPanel>, cx: &mut App) {
         if let Some(attempt) = &mut state.active {
             attempt.pending = true;
             attempt.error = None;
-            attempt.error_details = None;
+            attempt.error_info = None;
             cx.notify();
         }
     });
     let state = state.clone();
     cx.spawn(async move |cx| {
-        let result = task.await.map_err(ai_requests::Failure::into_error);
+        let result = task.await;
         state.update(cx, |state, cx| {
             if let Some(attempt) = &mut state.active
                 && Arc::ptr_eq(&attempt.cancelled, &token)
@@ -609,14 +609,18 @@ fn send(state: &Entity<DraftPanel>, cx: &mut App) {
                 attempt.pending = false;
                 if token.load(Ordering::Acquire) {
                     attempt.error = Some(STALE.into());
-                    attempt.error_details = None;
+                    attempt.error_info = None;
                 } else {
                     match result {
                         Ok(draft) => attempt.draft = Some(draft),
-                        Err(error) => {
-                            attempt.error_details =
-                                Some(attempt.scope.provider.failure_details(&error));
-                            attempt.error = Some(ai_requests::draft_failure(error));
+                        Err(failure) => {
+                            attempt.error_info = Some(
+                                attempt
+                                    .scope
+                                    .provider
+                                    .failure_info(DraftKind::PullRequest, &failure),
+                            );
+                            attempt.error = Some(ai_requests::draft_failure(failure.into_error()));
                         }
                     }
                 }
@@ -631,7 +635,7 @@ fn set_error(state: &Entity<DraftPanel>, error: &'static str, cx: &mut App) {
     state.update(cx, |state, cx| {
         if let Some(attempt) = &mut state.active {
             attempt.error = Some(error.into());
-            attempt.error_details = None;
+            attempt.error_info = None;
         }
         cx.notify();
     });
