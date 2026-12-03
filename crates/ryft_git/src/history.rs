@@ -665,9 +665,10 @@ pub fn load_edit_range(
     Ok(Ok(EditRange { base, commits }))
 }
 
-/// The rebase range for reordering `targets`, commits of the current branch:
-/// everything after the parent of the oldest of them, and up to `older`
-/// commits below it as well, so a reorder can move the targets further down.
+/// The rebase range for squashing or reordering `targets`, commits of the
+/// current branch: everything after the parent of the oldest of them, and
+/// with `older` up to that many commits below it as well, so a reorder can
+/// move the targets further down.
 pub fn load_commits_range(
     workdir: &Path,
     targets: &[Oid],
@@ -721,6 +722,62 @@ pub fn load_commits_range(
         return Ok(Err(EditRefusal::MergeInRange));
     }
     Ok(Ok(EditRange { base, commits }))
+}
+
+/// The commits of `oids` that HEAD already contains, which a cherry-pick
+/// would stop on as empty.
+pub fn commits_in_head(workdir: &Path, oids: &[Oid]) -> Result<Vec<Oid>, GitError> {
+    let repository = Repository::open(workdir)?;
+    let Ok(head) = repository.head().and_then(|head| head.peel_to_commit()) else {
+        return Ok(Vec::new());
+    };
+    let head = head.id();
+    let mut contained = Vec::new();
+    for &oid in oids {
+        if oid == head || repository.graph_descendant_of(head, oid)? {
+            contained.push(oid);
+        }
+    }
+    Ok(contained)
+}
+
+/// The rebase plan that squashes `targets` into the oldest of them, which
+/// takes their place in `range`: the commits between them move after the
+/// squashed commit.
+pub fn squash_entries(range: &EditRange, targets: &[Oid]) -> Vec<RebaseEntry> {
+    let entry = |commit: &RangeCommit, action| RebaseEntry {
+        action,
+        oid: commit.oid,
+        summary: commit.summary.clone(),
+        new_message: None,
+    };
+    let (squashed, others): (Vec<_>, Vec<_>) = range
+        .commits
+        .iter()
+        .partition(|commit| targets.contains(&commit.oid));
+    let position = range
+        .commits
+        .iter()
+        .position(|commit| targets.contains(&commit.oid))
+        .unwrap_or(0);
+    let mut entries: Vec<RebaseEntry> = others[..position]
+        .iter()
+        .map(|commit| entry(commit, RebaseAction::Pick))
+        .collect();
+    entries.extend(squashed.iter().enumerate().map(|(ix, commit)| {
+        let action = if ix == 0 {
+            RebaseAction::Pick
+        } else {
+            RebaseAction::Squash
+        };
+        entry(commit, action)
+    }));
+    entries.extend(
+        others[position..]
+            .iter()
+            .map(|commit| entry(commit, RebaseAction::Pick)),
+    );
+    entries
 }
 
 /// The rebase plan that applies `action` to `target` and keeps every other

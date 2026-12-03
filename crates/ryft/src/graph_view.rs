@@ -132,6 +132,37 @@ fn commit_menu(
         )
 }
 
+/// The menu of a row in a selection of several commits, `oids` newest first.
+fn commits_menu(menu: PopupMenu, focus: FocusHandle, oids: &[SharedString]) -> PopupMenu {
+    let count = oids.len();
+    let edit = |edit| {
+        Box::new(EditCommits {
+            oids: oids.to_vec(),
+            edit,
+        })
+    };
+    menu.action_context(focus)
+        .menu(
+            format!("Cherry-pick {count} Commits…"),
+            edit(CommitsEdit::CherryPick),
+        )
+        .menu(
+            format!("Squash {count} Commits…"),
+            edit(CommitsEdit::Squash),
+        )
+        .menu(
+            format!("Reorder {count} Commits…"),
+            edit(CommitsEdit::Reorder),
+        )
+        .separator()
+        .menu(
+            "Copy SHAs",
+            Box::new(CopyText {
+                text: oids.join("\n").into(),
+            }),
+        )
+}
+
 pub const ROW_HEIGHT: Pixels = px(28.);
 const REFS_WIDTH: Pixels = px(200.);
 const REFS_MIN_WIDTH: Pixels = px(80.);
@@ -201,6 +232,9 @@ pub struct GraphView {
     scroll_handle: UniformListScrollHandle,
     last_selection: Option<Selection>,
     pending_scroll: Option<Selection>,
+    /// The commits a Shift-click selected along with the selected one,
+    /// newest first; empty unless there are at least two.
+    marked: Vec<ryft_git::Oid>,
     search_input: Entity<InputState>,
     search: SearchState,
     search_task: Task<()>,
@@ -247,6 +281,7 @@ impl GraphView {
             scroll_handle: UniformListScrollHandle::new(),
             last_selection: None,
             pending_scroll: None,
+            marked: Vec::new(),
             search_input,
             search: SearchState::default(),
             search_task: Task::ready(()),
@@ -268,8 +303,18 @@ impl GraphView {
         let selection = self.repository.read(cx).selection();
         if selection != self.last_selection {
             self.last_selection = selection;
+            self.marked.clear();
             self.pending_scroll =
                 selection.filter(|selection| !matches!(selection, Selection::Stash { .. }));
+        }
+        // A rewrite (reorder, squash, amend) replaces marked commits; acting
+        // on the old ones would cherry-pick commits no branch has anymore.
+        if let Some(topology) = &self.repository.read(cx).history().topology {
+            self.marked
+                .retain(|oid| topology.row_by_oid.contains_key(oid));
+            if self.marked.len() < 2 {
+                self.marked.clear();
+            }
         }
         let Some(pending) = self.pending_scroll else {
             return;
@@ -299,6 +344,7 @@ impl GraphView {
         };
         let selection = compare_selection(repository.selection(), oid);
         self.last_selection = Some(selection);
+        self.marked.clear();
         self.pending_scroll = None;
         self.repository
             .update(cx, |repository, cx| repository.select(selection, cx));
@@ -312,10 +358,41 @@ impl GraphView {
         };
         self.last_selection = Some(selection);
         self.pending_scroll = None;
+        self.marked.clear();
         self.scroll_handle
             .scroll_to_item(display, ScrollStrategy::Nearest);
         self.repository
             .update(cx, |repository, cx| repository.select(selection, cx));
+    }
+
+    /// Marks the commits from the selected one to the Shift-clicked row at
+    /// `display`; the selected commit stays the one the details show. The
+    /// graph interleaves branches, so only the line of history between the
+    /// two is marked, and a click on another line selects that commit instead.
+    fn extend_selection(&mut self, display: usize, cx: &mut Context<Self>) {
+        let repository = self.repository.read(cx);
+        let history = repository.history();
+        let anchor = match repository.selection() {
+            Some(Selection::Commit(oid)) => Some(oid),
+            _ => None,
+        };
+        let clicked = match history.row_content(display) {
+            Some(RowContent::Commit { oid, .. }) => Some(oid),
+            _ => None,
+        };
+        let line = match (anchor, clicked, history.topology.as_deref()) {
+            (Some(anchor), Some(clicked), Some(topology)) => {
+                first_parent_line(topology, anchor, clicked)
+            }
+            _ => None,
+        };
+        match line {
+            Some(line) => {
+                self.marked = if line.len() < 2 { Vec::new() } else { line };
+                cx.notify();
+            }
+            None => self.select_display(display, cx),
+        }
     }
 
     /// Selects a topology row that may not be laid out yet.
@@ -586,7 +663,7 @@ impl GraphView {
                         .cloned()
                         .unwrap_or_default();
                     ListItem::new(keyed_id("pending-row", oid.to_string()))
-                        .selected(commit_selected(selection, oid))
+                        .selected(commit_selected(selection, oid) || self.marked.contains(&oid))
                         .w_full()
                         .h(ROW_HEIGHT)
                         .px_2()
@@ -626,6 +703,8 @@ impl GraphView {
                             this.focus_handle.focus(window, cx);
                             if event.modifiers().secondary(cx) {
                                 this.compare_display(display, cx);
+                            } else if event.modifiers().shift {
+                                this.extend_selection(display, cx);
                             } else {
                                 this.select_display(display, cx);
                             }
@@ -636,7 +715,17 @@ impl GraphView {
                     summary: Some(summary),
                     ..
                 } => {
-                    let selected = commit_selected(selection, summary.oid);
+                    let selected = commit_selected(selection, summary.oid)
+                        || self.marked.contains(&summary.oid);
+                    // A row of a multiple selection offers what applies to
+                    // all of its commits.
+                    let marked: Option<Vec<SharedString>> =
+                        self.marked.contains(&summary.oid).then(|| {
+                            self.marked
+                                .iter()
+                                .map(|oid| oid.to_string().into())
+                                .collect()
+                        });
                     let labels = snapshot
                         .as_ref()
                         .and_then(|snapshot| snapshot.labels_by_oid.get(&summary.oid))
@@ -737,6 +826,8 @@ impl GraphView {
                             this.focus_handle.focus(window, cx);
                             if event.modifiers().secondary(cx) {
                                 this.compare_display(display, cx);
+                            } else if event.modifiers().shift {
+                                this.extend_selection(display, cx);
                             } else {
                                 this.select_display(display, cx);
                             }
@@ -749,6 +840,9 @@ impl GraphView {
                             let message: SharedString = summary.summary.clone().into();
                             let is_head = node == NodeKind::Head;
                             move |menu, _, _| {
+                                if let Some(marked) = &marked {
+                                    return commits_menu(menu, focus.clone(), marked);
+                                }
                                 commit_menu(
                                     menu,
                                     focus.clone(),
@@ -767,6 +861,24 @@ impl GraphView {
         }
         rows
     }
+}
+
+/// The commits from the newer of `a` and `b` down its first parents to the
+/// older one, newest first, or `None` when the older one isn't on that line.
+fn first_parent_line(
+    topology: &ryft_git::Topology,
+    a: ryft_git::Oid,
+    b: ryft_git::Oid,
+) -> Option<Vec<ryft_git::Oid>> {
+    let (a, b) = (*topology.row_by_oid.get(&a)?, *topology.row_by_oid.get(&b)?);
+    let (mut row, end) = (a.min(b), a.max(b));
+    let mut line = vec![*topology.oids.get(row as usize)?];
+    // Parents always sit on later rows, so the walk ends.
+    while row < end {
+        row = *topology.parents.get(row as usize)?.first()?;
+        line.push(*topology.oids.get(row as usize)?);
+    }
+    (row == end).then_some(line)
 }
 
 /// Whether the row of `oid` shows as selected: it is the selected commit or
@@ -1315,8 +1427,38 @@ mod tests {
     use chrono::{Duration, Local, TimeZone as _};
     use ryft_git::{CompareMode, Oid};
 
-    use super::{compare_selection, relative_date_from};
+    use super::{compare_selection, first_parent_line, relative_date_from};
     use crate::repository::Selection;
+
+    #[test]
+    fn shift_click_ranges_follow_one_line_of_history() {
+        use std::collections::HashMap;
+
+        use smallvec::smallvec;
+
+        let oid = |byte: u8| Oid::from_bytes(&[byte; 20]).unwrap();
+        let (feature2, main1, feature1, base) = (oid(1), oid(2), oid(3), oid(4));
+        // A feature branch and main both grow from `base`; the graph shows
+        // main's commit between the two feature commits.
+        let topology = ryft_git::Topology {
+            oids: vec![feature2, main1, feature1, base],
+            parents: vec![smallvec![2], smallvec![3], smallvec![3], smallvec![]],
+            row_by_oid: HashMap::from([(feature2, 0), (main1, 1), (feature1, 2), (base, 3)]),
+        };
+        assert_eq!(
+            first_parent_line(&topology, base, feature2),
+            Some(vec![feature2, feature1, base])
+        );
+        assert_eq!(
+            first_parent_line(&topology, main1, base),
+            Some(vec![main1, base])
+        );
+        assert_eq!(first_parent_line(&topology, feature2, main1), None);
+        assert_eq!(
+            first_parent_line(&topology, feature1, feature1),
+            Some(vec![feature1])
+        );
+    }
 
     #[test]
     fn secondary_click_compares_with_the_selection() {
@@ -1353,6 +1495,110 @@ mod tests {
             Selection::Commit(b)
         );
         assert_eq!(compare_selection(None, b), Selection::Commit(b));
+    }
+
+    #[gpui_kit::test]
+    async fn shift_click_selects_a_range_of_commits(cx: &mut gpui_kit::TestAppContext) {
+        use std::time::Duration;
+
+        use gpui_kit::{
+            AppContext as _, Modifiers,
+            test::{TestAppContextExt as _, TestWindowExt as _},
+        };
+        use ryft_git::test_support::TestRepo;
+
+        use crate::{
+            keyed_id,
+            workspace::tests::{init_test_app, open_workspace},
+        };
+
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_app(config_dir.path(), cx));
+        let repo = TestRepo::new().unwrap();
+        let mut commits = Vec::new();
+        for summary in ["One", "Two", "Three", "Four"] {
+            repo.write("f.txt", summary).unwrap();
+            commits.push(repo.commit_all(summary).unwrap());
+        }
+        let row = |oid: Oid| keyed_id("commit-row", oid.to_string());
+        let (handle, workspace) = open_workspace(&repo, cx);
+        let timeout = Duration::from_secs(30);
+        cx.wait_for(handle, timeout, |window, _| {
+            window.try_find(row(commits[0])).is_some()
+        })
+        .await;
+        let graph = cx.update(|cx| workspace.read(cx).graph_view().cloned().unwrap());
+        let repository = cx.update(|cx| workspace.read(cx).repository().cloned().unwrap());
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+
+        cx.update_window(handle, |_, window, cx| {
+            window.click(row(commits[1]), cx);
+            window.click_with_modifiers(row(commits[3]), shift, cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            assert_eq!(
+                graph.read(cx).marked,
+                vec![commits[3], commits[2], commits[1]]
+            );
+            // The details keep showing the commit clicked first.
+            assert_eq!(
+                repository.read(cx).selection(),
+                Some(Selection::Commit(commits[1]))
+            );
+        });
+
+        // A Shift-click further down shrinks the range from the same commit.
+        cx.update_window(handle, |_, window, cx| {
+            window.click_with_modifiers(row(commits[0]), shift, cx)
+        })
+        .unwrap();
+        cx.update(|cx| assert_eq!(graph.read(cx).marked, vec![commits[1], commits[0]]));
+
+        cx.update_window(handle, |_, window, cx| window.click(row(commits[2]), cx))
+            .unwrap();
+        cx.update(|cx| {
+            assert!(graph.read(cx).marked.is_empty());
+            assert_eq!(
+                repository.read(cx).selection(),
+                Some(Selection::Commit(commits[2]))
+            );
+        });
+
+        // Rewriting a marked commit drops it, which leaves too few to act on,
+        // although the selected commit still exists.
+        cx.update_window(handle, |_, window, cx| {
+            window.click_with_modifiers(row(commits[3]), shift, cx)
+        })
+        .unwrap();
+        cx.update(|cx| assert_eq!(graph.read(cx).marked, vec![commits[3], commits[2]]));
+        repo.git(&["commit", "-q", "--amend", "-m", "Four amended"])
+            .unwrap();
+        cx.update(|cx| {
+            repository.update(cx, |repository, cx| {
+                repository.refresh(crate::repository::RefreshScope::ALL, cx)
+            })
+        });
+        cx.wait_for(handle, timeout, |_, cx| {
+            repository
+                .read(cx)
+                .history()
+                .topology
+                .as_ref()
+                .is_some_and(|topology| !topology.row_by_oid.contains_key(&commits[3]))
+        })
+        .await;
+        cx.update(|cx| {
+            assert!(graph.read(cx).marked.is_empty());
+            assert_eq!(
+                repository.read(cx).selection(),
+                Some(Selection::Commit(commits[2]))
+            )
+        });
     }
 
     #[gpui_kit::test]

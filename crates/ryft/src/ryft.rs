@@ -371,8 +371,8 @@ pub struct EditCommit {
     pub edit: CommitEdit,
 }
 
-/// Reorders the commits selected in the graph, listed newest first like the
-/// graph shows them.
+/// Cherry-picks, squashes or reorders the commits selected in the graph,
+/// listed newest first like the graph shows them.
 #[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
 #[action(namespace = ryft, no_json)]
 pub struct EditCommits {
@@ -382,6 +382,8 @@ pub struct EditCommits {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CommitsEdit {
+    CherryPick,
+    Squash,
     Reorder,
 }
 

@@ -38,10 +38,10 @@ pub use git2::Oid;
 pub use history::{
     BlameLine, CommitDetails, CommitSummary, CompareDetails, CompareMode, EditRange, EditRefusal,
     FORCE_PUSH_PREVIEW_COMMITS, FileHistoryEntry, HeadReflogEntry, PrAiEvidence, PrAiTips,
-    RangeCommit, Signature, Topology, blame_file, edit_entries, file_history, force_push_preview,
-    head_reflog, load_commit_details, load_commit_summaries, load_commits_range, load_compare,
-    load_edit_range, load_rebase_range, load_topology, parent_count, pr_ai_evidence, pr_ai_tips,
-    search_commits,
+    RangeCommit, Signature, Topology, blame_file, commits_in_head, edit_entries, file_history,
+    force_push_preview, head_reflog, load_commit_details, load_commit_summaries,
+    load_commits_range, load_compare, load_edit_range, load_rebase_range, load_topology,
+    parent_count, pr_ai_evidence, pr_ai_tips, search_commits, squash_entries,
 };
 pub use operations::{
     ConflictSide, HelperCommands, MergeMode, Operation, OperationOutcome, PatchKind, PullStrategy,

@@ -13,7 +13,7 @@ use ryft_git::{
     CommandErrorKind, GitError, Oid, Operation, OperationOutcome, RebaseAction, RebaseEntry,
     RunOptions, SequenceKind, SequenceState, SignatureCheck, SigningTools, SshPublicKey,
     allowed_signers_line, edit_entries, generate_ssh_key, load_commits_range, load_edit_range,
-    load_snapshot, test_support::TestRepo, verify_commit,
+    load_snapshot, squash_entries, test_support::TestRepo, verify_commit,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -430,17 +430,52 @@ fn commit_menu_edits_rewrite_the_branch() {
 }
 
 #[test]
-fn reorder_moves_a_commit_below_older_ones() {
+fn selected_commits_squash_and_reorder() {
     let repo = TestRepo::new().unwrap();
     repo.write("base.txt", "base\n").unwrap();
     repo.commit_all("Base").unwrap();
-    for summary in ["One", "Two", "Three", "Four"] {
+    let mut commits = Vec::new();
+    for summary in ["One", "Two", "Three", "Four", "Five"] {
         repo.write(&format!("{summary}.txt"), &format!("{summary}\n"))
             .unwrap();
-        repo.commit_all(summary).unwrap();
+        commits.push(repo.commit_all(summary).unwrap());
     }
-    let head = repo.head().unwrap();
+    let [_, two, _, four, five] = commits[..] else {
+        panic!("expected five commits");
+    };
+    let helpers = helper_commands(&askpass_program());
+
+    // Two commits with one between them: Three moves after the squashed one.
+    let range = load_commits_range(repo.workdir(), &[four, two], 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(range.commits.len(), 4);
+    rebase(
+        &repo,
+        Operation::InteractiveRebase {
+            base: range.base,
+            head: five,
+            entries: squash_entries(&range, &[four, two]),
+            helpers: helpers.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(subjects(&repo), vec!["Five", "Three", "Two", "One", "Base"]);
+    let squashed = repo.git(&["log", "-1", "--format=%B", "HEAD~2"]).unwrap();
+    assert!(
+        squashed.contains("Two") && squashed.contains("Four"),
+        "{squashed}"
+    );
+    assert_eq!(
+        repo.git(&["show", "--format=", "--name-only", "HEAD~2"])
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["Four.txt", "Two.txt"]
+    );
+
     // Reordering lists older commits too, down to the root's child.
+    let head = repo.head().unwrap();
     let range = load_commits_range(repo.workdir(), &[head], 10)
         .unwrap()
         .unwrap();
@@ -454,11 +489,11 @@ fn reorder_moves_a_commit_below_older_ones() {
             base: range.base,
             head,
             entries,
-            helpers: helper_commands(&askpass_program()),
+            helpers,
         },
     )
     .unwrap();
-    assert_eq!(subjects(&repo), vec!["Three", "Two", "One", "Four", "Base"]);
+    assert_eq!(subjects(&repo), vec!["Three", "Two", "One", "Five", "Base"]);
 }
 
 #[test]

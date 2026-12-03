@@ -90,12 +90,12 @@ const DEFAULT_DETAIL_WIDTH: f32 = 400.;
 const TAB_MIN_WIDTH: f32 = 140.;
 /// How many hidden tabs read their repository at the same time.
 const HIDDEN_TAB_LOADS: usize = 1;
-/// Commits below the oldest one being reordered that Reorder also lists, so
-/// it can move further down.
-const REORDER_OLDER_COMMITS: usize = 10;
 /// The main window's title bar is taller than the kit's 34 pixels, which
 /// left its controls cramped.
 pub(crate) const TITLE_BAR_HEIGHT: Pixels = px(42.);
+/// Commits below the oldest one being reordered that Reorder also lists, so
+/// it can move further down.
+const REORDER_OLDER_COMMITS: usize = 10;
 
 static FALLBACK_PROFILE: LazyLock<Profile> = LazyLock::new(|| Profile {
     id: String::new(),
@@ -801,6 +801,22 @@ fn open_main_window(
     Ok(())
 }
 
+/// How many commits of `range` that aren't among `targets` sit between the
+/// oldest and newest of them; squashing moves them after the squashed commit.
+fn squash_moved_commits(range: &ryft_git::EditRange, targets: &[Oid]) -> usize {
+    let positions: Vec<usize> = range
+        .commits
+        .iter()
+        .enumerate()
+        .filter(|(_, commit)| targets.contains(&commit.oid))
+        .map(|(ix, _)| ix)
+        .collect();
+    match (positions.first(), positions.last()) {
+        (Some(first), Some(last)) => last - first + 1 - positions.len(),
+        _ => 0,
+    }
+}
+
 /// The tabs `profile_id` had open that still exist, and which of them was
 /// shown.
 fn saved_tabs(state: &AppState, profile_id: &str) -> (Vec<PathBuf>, Option<usize>) {
@@ -1125,6 +1141,11 @@ impl Workspace {
     #[cfg(test)]
     pub(crate) fn conflict_view(&self) -> Option<&Entity<ConflictView>> {
         self.active_project().map(|project| &project.conflict)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn graph_view(&self) -> Option<&Entity<GraphView>> {
+        self.active_project().map(|project| &project.graph)
     }
 
     #[cfg(test)]
@@ -3095,8 +3116,7 @@ impl Workspace {
         .detach();
     }
 
-    /// Reorders the commits `oids`, newest first, among the commits of the
-    /// current branch.
+    /// Cherry-picks, squashes or reorders the commits `oids`, newest first.
     fn edit_commits(
         &mut self,
         oids: &[SharedString],
@@ -3116,13 +3136,22 @@ impl Workspace {
         else {
             return;
         };
+        // Git applies commits oldest first.
         targets.reverse();
+        if edit == CommitsEdit::CherryPick && targets.len() == 1 {
+            self.pick_or_revert(&oids[0], false, window, cx);
+            return;
+        }
         let title = match edit {
+            CommitsEdit::CherryPick => "Cherry-pick Commits",
+            CommitsEdit::Squash => "Squash Commits",
             CommitsEdit::Reorder if targets.len() == 1 => "Reorder Commit",
             CommitsEdit::Reorder => "Reorder Commits",
         };
-        // Reorder rebases through Ryft's own editors.
-        if AppServices::global(cx).helper_program.is_none() {
+        // Squash and Reorder rebase through Ryft's own editors; a cherry-pick
+        // needs no editor.
+        let program = AppServices::global(cx).helper_program.clone();
+        if edit != CommitsEdit::CherryPick && program.is_none() {
             window.push_notification(
                 Notification::error("Ryft can't find its own executable to run the rebase.")
                     .title(title),
@@ -3130,21 +3159,54 @@ impl Workspace {
             );
             return;
         }
+        let head = self.head_name(cx);
         let workdir = repository.read(cx).workdir().to_path_buf();
         let range_targets = targets.clone();
+        let refusal_head = head.clone();
+        // A refusal, or the range Squash and Reorder rewrite.
         let range = cx.background_spawn(async move {
-            ryft_git::load_commits_range(&workdir, &range_targets, REORDER_OLDER_COMMITS)
+            let range = match edit {
+                CommitsEdit::CherryPick => {
+                    for oid in &range_targets {
+                        if ryft_git::parent_count(&workdir, *oid)? > 1 {
+                            return Ok(Err(
+                                "Cherry-picking several commits that include a merge isn't supported."
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                    // Git would stop on each of them as an empty commit.
+                    let contained = ryft_git::commits_in_head(&workdir, &range_targets)?;
+                    if !contained.is_empty() {
+                        let what = if contained.len() == 1 {
+                            "One of these commits is".to_string()
+                        } else {
+                            format!("{} of these commits are", contained.len())
+                        };
+                        return Ok(Err(format!(
+                            "{what} already on {refusal_head}. Select only commits it doesn't have."
+                        )));
+                    }
+                    return Ok(Ok(None));
+                }
+                CommitsEdit::Squash => ryft_git::load_commits_range(&workdir, &range_targets, 0)?,
+                CommitsEdit::Reorder => {
+                    ryft_git::load_commits_range(&workdir, &range_targets, REORDER_OLDER_COMMITS)?
+                }
+            };
+            Ok::<_, GitError>(
+                range
+                    .map(Some)
+                    .map_err(|refusal| refusal.message().to_string()),
+            )
         });
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let range = range.await;
-            cx.update(|window, cx| {
+            this.update_in(cx, |this, window, cx| {
                 let range = match range {
                     Ok(Ok(range)) => range,
-                    Ok(Err(refusal)) => {
-                        window.push_notification(
-                            Notification::warning(refusal.message()).title(title),
-                            cx,
-                        );
+                    Ok(Err(message)) => {
+                        window.push_notification(Notification::warning(message).title(title), cx);
                         return;
                     }
                     Err(error) => {
@@ -3155,13 +3217,71 @@ impl Workspace {
                         return;
                     }
                 };
+                let count = targets.len();
                 let published = repository
                     .read(cx)
                     .snapshot()
                     .is_some_and(|snapshot| snapshot.head_is_published);
-                rebase_editor::open_reorder_dialog(
-                    repository, range, targets, published, window, cx,
-                );
+                match (edit, range, program) {
+                    (CommitsEdit::Reorder, Some(range), _) => {
+                        rebase_editor::open_reorder_dialog(
+                            repository, range, targets, published, window, cx,
+                        );
+                    }
+                    (CommitsEdit::Squash, Some(range), Some(program)) => {
+                        let oldest = this.commit_label(targets[0], cx);
+                        let mut description = format!(
+                            "The {count} commits become one with all their messages, in place of {oldest}."
+                        );
+                        let moved = squash_moved_commits(&range, &targets);
+                        if moved == 1 {
+                            description.push_str(
+                                " The commit between them that isn't selected moves after it.",
+                            );
+                        } else if moved > 1 {
+                            description.push_str(&format!(
+                                " The {moved} commits between them that aren't selected move after it."
+                            ));
+                        }
+                        if published {
+                            description.push_str(
+                                " These commits were already pushed, so the branch will need a force push.",
+                            );
+                        }
+                        let operation = Operation::InteractiveRebase {
+                            base: range.base,
+                            head: rebase_editor::range_head(&range),
+                            entries: ryft_git::squash_entries(&range, &targets),
+                            helpers: crate::git_helpers::helper_commands(&program),
+                        };
+                        dialogs::confirm_operation(
+                            repository,
+                            dialogs::Confirmation::new(
+                                format!("Squash {count} commits into one?"),
+                                "Squash",
+                            )
+                            .description(description),
+                            operation,
+                            window,
+                            cx,
+                        );
+                    }
+                    _ => {
+                        this.confirm_run(
+                            dialogs::Confirmation::new(
+                                format!("Cherry-pick {count} commits onto {head}?"),
+                                "Cherry-pick",
+                            )
+                            .description("They are applied oldest first."),
+                            Operation::CherryPick {
+                                oids: targets,
+                                mainline: false,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                }
             })
             .log_err();
         })

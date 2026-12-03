@@ -1216,10 +1216,24 @@ fn cherry_pick_and_revert_including_merge_commits() {
     .unwrap();
     assert_eq!(subjects(&repo, "-3"), vec!["Third", "Second", "Topic"]);
     repo.git(&["reset", "-q", "--hard", "HEAD~2"]).unwrap();
+    assert_eq!(
+        ryft_git::commits_in_head(repo.workdir(), &[topic, second, third]).unwrap(),
+        Vec::<ryft_git::Oid>::new()
+    );
 
     // A commit that is already applied stops the sequence as empty; Skip
     // moves on to the next one.
     repo.git(&["cherry-pick", &second.to_string()]).unwrap();
+    assert_eq!(
+        ryft_git::commits_in_head(repo.workdir(), &[topic, second, third]).unwrap(),
+        Vec::<ryft_git::Oid>::new(),
+        "a cherry-picked copy is a different commit"
+    );
+    let copied = repo.head().unwrap();
+    assert_eq!(
+        ryft_git::commits_in_head(repo.workdir(), &[copied, third]).unwrap(),
+        vec![copied]
+    );
     assert!(
         run(
             &repo,
