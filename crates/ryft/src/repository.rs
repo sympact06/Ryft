@@ -2159,7 +2159,10 @@ fn success_message(
         }
         Operation::Rebase { onto } => Some(format!("Rebased onto {onto}")),
         Operation::InteractiveRebase { .. } => Some("Interactive rebase finished".to_string()),
-        Operation::CherryPick { oid, .. } => Some(format!("Cherry-picked {}", short_sha(*oid))),
+        Operation::CherryPick { oids, .. } => Some(match oids.as_slice() {
+            [oid] => format!("Cherry-picked {}", short_sha(*oid)),
+            oids => format!("Cherry-picked {} commits", oids.len()),
+        }),
         Operation::Revert { oid, .. } => Some(format!("Reverted {}", short_sha(*oid))),
         Operation::StashPush { .. } => Some("Stashed changes".to_string()),
         Operation::StashApply(index) => Some(format!("Applied stash@{{{index}}}")),

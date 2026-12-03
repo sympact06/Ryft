@@ -1192,13 +1192,30 @@ fn cherry_pick_and_revert_including_merge_commits() {
     run(
         &repo,
         Operation::CherryPick {
-            oid: topic,
+            oids: vec![topic],
             mainline: false,
         },
     )
     .unwrap();
     assert_eq!(subjects(&repo, "-1"), vec!["Topic"]);
     assert_eq!(repo.read("topic.txt").unwrap(), "topic\n");
+
+    repo.git(&["switch", "-q", "topic"]).unwrap();
+    repo.write("second.txt", "second\n").unwrap();
+    let second = repo.commit_all("Second").unwrap();
+    repo.write("third.txt", "third\n").unwrap();
+    let third = repo.commit_all("Third").unwrap();
+    repo.git(&["switch", "-q", "main"]).unwrap();
+    run(
+        &repo,
+        Operation::CherryPick {
+            oids: vec![second, third],
+            mainline: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(subjects(&repo, "-3"), vec!["Third", "Second", "Topic"]);
+    repo.git(&["reset", "-q", "--hard", "HEAD~2"]).unwrap();
 
     let picked = repo.head().unwrap();
     run(
@@ -1233,7 +1250,7 @@ fn cherry_pick_and_revert_including_merge_commits() {
     run(
         &repo,
         Operation::CherryPick {
-            oid: merge,
+            oids: vec![merge],
             mainline: true,
         },
     )

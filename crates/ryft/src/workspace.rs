@@ -2894,7 +2894,10 @@ impl Workspace {
                             format!("Cherry-pick {label} onto {head}?"),
                             "Cherry-pick",
                         ),
-                        Operation::CherryPick { oid, mainline },
+                        Operation::CherryPick {
+                            oids: vec![oid],
+                            mainline,
+                        },
                     )
                 };
                 this.confirm_run(confirmation, operation, window, cx);

@@ -243,8 +243,10 @@ pub enum Operation {
         entries: Vec<RebaseEntry>,
         helpers: HelperCommands,
     },
+    /// Applies `oids` in order, oldest first. `mainline` picks a single
+    /// merge commit against its first parent.
     CherryPick {
-        oid: Oid,
+        oids: Vec<Oid>,
         mainline: bool,
     },
     Revert {
@@ -941,13 +943,13 @@ impl Operation {
                     ],
                 )?;
             }
-            Operation::CherryPick { oid, mainline } => {
-                let oid = oid.to_string();
+            Operation::CherryPick { oids, mainline } => {
+                let oids: Vec<String> = oids.iter().map(Oid::to_string).collect();
                 let mut arguments = vec!["cherry-pick"];
                 if *mainline {
                     arguments.extend(["-m", "1"]);
                 }
-                arguments.push(&oid);
+                arguments.extend(oids.iter().map(String::as_str));
                 runner.run(&arguments)?;
             }
             Operation::Revert { oid, mainline } => {
