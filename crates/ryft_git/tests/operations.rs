@@ -1217,6 +1217,31 @@ fn cherry_pick_and_revert_including_merge_commits() {
     assert_eq!(subjects(&repo, "-3"), vec!["Third", "Second", "Topic"]);
     repo.git(&["reset", "-q", "--hard", "HEAD~2"]).unwrap();
 
+    // A commit that is already applied stops the sequence as empty; Skip
+    // moves on to the next one.
+    repo.git(&["cherry-pick", &second.to_string()]).unwrap();
+    assert!(
+        run(
+            &repo,
+            Operation::CherryPick {
+                oids: vec![second, third],
+                mainline: false,
+            },
+        )
+        .is_err()
+    );
+    assert_eq!(
+        load_snapshot(repo.workdir()).unwrap().state,
+        SequenceState::CherryPick
+    );
+    run(&repo, Operation::Skip(SequenceKind::CherryPick)).unwrap();
+    assert_eq!(
+        load_snapshot(repo.workdir()).unwrap().state,
+        SequenceState::Clean
+    );
+    assert_eq!(subjects(&repo, "-3"), vec!["Third", "Second", "Topic"]);
+    repo.git(&["reset", "-q", "--hard", "HEAD~2"]).unwrap();
+
     let picked = repo.head().unwrap();
     run(
         &repo,

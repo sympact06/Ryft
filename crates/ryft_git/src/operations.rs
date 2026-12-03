@@ -266,7 +266,9 @@ pub enum Operation {
     },
     Continue(SequenceKind, Option<HelperCommands>),
     Abort(SequenceKind),
-    Skip,
+    /// Skips the commit a rebase, cherry-pick or revert stopped on, such as
+    /// one that became empty.
+    Skip(SequenceKind),
     MarkResolved(Vec<String>),
     TakeSide {
         path: String,
@@ -385,7 +387,7 @@ impl Operation {
             Operation::StashDrop { .. } => "stash_drop",
             Operation::Continue(..) => "continue",
             Operation::Abort(_) => "abort",
-            Operation::Skip => "skip",
+            Operation::Skip(_) => "skip",
             Operation::MarkResolved(_) => "mark_resolved",
             Operation::TakeSide { .. } => "take_side",
             Operation::SetLocalConfig(_) => "set_local_config",
@@ -572,7 +574,7 @@ impl Operation {
             Operation::StashDrop { index, .. } => format!("Drop stash@{{{index}}}"),
             Operation::Continue(kind, _) => format!("Continue {}", kind.label().to_lowercase()),
             Operation::Abort(kind) => format!("Abort {}", kind.label().to_lowercase()),
-            Operation::Skip => "Skip commit".into(),
+            Operation::Skip(_) => "Skip commit".into(),
             Operation::MarkResolved(_) => "Mark resolved".into(),
             Operation::TakeSide { side, .. } => match side {
                 ConflictSide::Ours => "Use ours".into(),
@@ -1019,8 +1021,8 @@ impl Operation {
             Operation::Abort(kind) => {
                 runner.run(&[kind.command(), "--abort"])?;
             }
-            Operation::Skip => {
-                runner.run(&["rebase", "--skip"])?;
+            Operation::Skip(kind) => {
+                runner.run(&[kind.command(), "--skip"])?;
             }
             Operation::MarkResolved(paths) => {
                 runner.run_with_paths(&["add"], paths)?;

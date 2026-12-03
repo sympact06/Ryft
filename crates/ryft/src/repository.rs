@@ -1479,7 +1479,7 @@ impl Repository {
                     Operation::InteractiveRebase { .. }
                         | Operation::Continue(..)
                         | Operation::Abort(_)
-                        | Operation::Skip
+                        | Operation::Skip(_)
                 );
                 if ends_rebase && !location.git_dir.join("rebase-merge").exists() {
                     ryft_git::clear_rebase_plan(&location.git_dir).log_err();
@@ -2170,7 +2170,7 @@ fn success_message(
         Operation::StashDrop { index, .. } => Some(format!("Dropped stash@{{{index}}}")),
         Operation::Continue(kind, _) => Some(format!("{} completed", kind.label())),
         Operation::Abort(kind) => Some(format!("{} aborted", kind.label())),
-        Operation::Skip => Some("Skipped commit".to_string()),
+        Operation::Skip(_) => Some("Skipped commit".to_string()),
         Operation::SetLocalConfig(_) => Some("Applied profile to repository".to_string()),
         Operation::AddRemote { name, .. } => Some(format!("Added remote {name}")),
         Operation::SetRemoteUrl { name, .. } => Some(format!("Updated remote {name}")),

@@ -1219,16 +1219,18 @@ impl DetailPanel {
                                     )
                                 })),
                         )
-                        .when(kind == SequenceKind::Rebase, |this| {
+                        // Git can't skip a merge; a cherry-pick or revert
+                        // of several commits can stop on one that is empty.
+                        .when(kind != SequenceKind::Merge, |this| {
                             this.child(
                                 Button::new("sequence-skip")
                                     .outline()
                                     .xsmall()
                                     .label("Skip")
                                     .disabled(running)
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         this.repository.update(cx, |repository, cx| {
-                                            repository.run(Operation::Skip, cx)
+                                            repository.run(Operation::Skip(kind), cx)
                                         })
                                     })),
                             )
