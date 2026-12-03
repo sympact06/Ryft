@@ -37,8 +37,8 @@ use gpui_kit::{
     FocusHandle, Focusable as _, Global, InteractiveElement as _, IntoElement, KeyBinding, Menu,
     MenuItem, MouseButton, ParentElement as _, PathPromptOptions, Pixels, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, SystemMenuType, Task,
-    TestSupportExt as _, WeakEntity, Window, WindowBounds, WindowOptions, div, point,
-    prelude::FluentBuilder as _, px, size,
+    TestSupportExt as _, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div,
+    point, prelude::FluentBuilder as _, px, size,
 };
 use ryft_config::{
     AppState, CachedSecretStore, ConfigError, ConfigStore, HttpsAccount, KeyringSecretStore,
@@ -90,6 +90,9 @@ const DEFAULT_DETAIL_WIDTH: f32 = 400.;
 const TAB_MIN_WIDTH: f32 = 140.;
 /// How many hidden tabs read their repository at the same time.
 const HIDDEN_TAB_LOADS: usize = 1;
+/// The main window's title bar is taller than the kit's 34 pixels, which
+/// left its controls cramped.
+pub(crate) const TITLE_BAR_HEIGHT: Pixels = px(42.);
 
 static FALLBACK_PROFILE: LazyLock<Profile> = LazyLock::new(|| Profile {
     id: String::new(),
@@ -781,6 +784,11 @@ fn open_main_window(
         window_bounds: Some(window_bounds),
         window_min_size: Some(size(px(1100.), px(680.))),
         app_id: Some("dev.ryft.Ryft".into()),
+        // The traffic lights stay centered in the taller title bar.
+        titlebar: Some(TitlebarOptions {
+            traffic_light_position: Some(point(px(13.), px(13.))),
+            ..TitleBar::title_bar_options()
+        }),
         ..TitleBar::window_options()
     };
     let (handle, _) = gpui_kit::open_window(options, cx, |window, cx| {
@@ -4190,7 +4198,9 @@ fn render_gate(content: AnyElement, cx: &App) -> AnyElement {
         .size_full()
         .bg(cx.theme().background)
         .text_color(cx.theme().foreground)
-        .child(TitleBar::new().child(div()))
+        // The same height as the workspace's bar, which the window's traffic
+        // lights are centered in.
+        .child(TitleBar::new().h(TITLE_BAR_HEIGHT).child(div()))
         .child(div().flex_1().min_h_0().child(content))
         .into_any_element()
 }
@@ -4590,7 +4600,11 @@ impl Render for Workspace {
                     this.step_tab(-1, window, cx)
                 }),
             )
-            .child(TitleBar::new().child(self.render_title_bar(cx)))
+            .child(
+                TitleBar::new()
+                    .h(TITLE_BAR_HEIGHT)
+                    .child(self.render_title_bar(cx)),
+            )
             .children(self.render_tabs(cx))
             .child(div().flex_1().min_h_0().child(body))
             .child(self.render_status_bar(cx))

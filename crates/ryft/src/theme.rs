@@ -62,5 +62,7 @@ pub fn apply(settings: &Settings, window: Option<&Window>, cx: &mut App) {
     Theme::update(cx, |theme| {
         theme.apply_config(&config);
         theme.font_size = font_size;
+        // The kit keeps notifications 16 pixels below its own, lower title bar.
+        theme.notification.margins.top = crate::workspace::TITLE_BAR_HEIGHT + px(16.);
     });
 }
