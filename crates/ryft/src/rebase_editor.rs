@@ -1,5 +1,5 @@
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Textarea, TextareaState},
@@ -347,6 +347,225 @@ pub fn open_reword_dialog(
     });
 }
 
+/// A commit being dragged to another place in the Reorder dialog.
+#[derive(Clone)]
+struct DraggedCommit {
+    ix: usize,
+    summary: SharedString,
+}
+
+impl Render for DraggedCommit {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        h_flex()
+            .h(px(24.))
+            .max_w(px(360.))
+            .px_2()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.drag_border)
+            .bg(theme.background)
+            .text_sm()
+            .child(div().truncate().child(self.summary.clone()))
+    }
+}
+
+/// A new order for the commits of an edit range, shown newest first like the
+/// graph.
+pub struct ReorderEditor {
+    base: Oid,
+    head: Oid,
+    /// Newest first; `bool` marks the commits the user chose to reorder.
+    rows: Vec<(RangeCommit, bool)>,
+    original: Vec<Oid>,
+}
+
+impl ReorderEditor {
+    pub fn new(range: EditRange, targets: &[Oid]) -> Self {
+        let head = range_head(&range);
+        let rows: Vec<_> = range
+            .commits
+            .into_iter()
+            .rev()
+            .map(|commit| {
+                let marked = targets.contains(&commit.oid);
+                (commit, marked)
+            })
+            .collect();
+        let original = rows.iter().map(|(commit, _)| commit.oid).collect();
+        Self {
+            base: range.base,
+            head,
+            rows,
+            original,
+        }
+    }
+
+    /// Moves the row at `from` to `to`, shifting the rows between.
+    fn move_row(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if from != to && from < self.rows.len() && to < self.rows.len() {
+            let row = self.rows.remove(from);
+            self.rows.insert(to, row);
+            cx.notify();
+        }
+    }
+
+    fn changed(&self) -> bool {
+        self.rows
+            .iter()
+            .map(|(commit, _)| commit.oid)
+            .ne(self.original.iter().copied())
+    }
+
+    /// The rebase plan, oldest first, that picks every commit in the new order.
+    pub fn entries(&self) -> Vec<RebaseEntry> {
+        self.rows
+            .iter()
+            .rev()
+            .map(|(commit, _)| RebaseEntry {
+                action: RebaseAction::Pick,
+                oid: commit.oid,
+                summary: commit.summary.clone(),
+                new_message: None,
+            })
+            .collect()
+    }
+}
+
+impl Render for ReorderEditor {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.rows.len();
+        v_flex()
+            .gap_0p5()
+            .children(self.rows.iter().enumerate().map(|(ix, (commit, marked))| {
+                let key = commit.oid.to_string();
+                let summary: SharedString = commit.summary.clone().into();
+                h_flex()
+                    .id(keyed_id("reorder-row", key.clone()))
+                    .h(px(32.))
+                    .px_2()
+                    .gap_2()
+                    .rounded(cx.theme().radius)
+                    .border_1()
+                    .border_color(gpui_kit::transparent_black())
+                    .when(*marked, |this| {
+                        this.bg(cx.theme().list_active)
+                            .border_color(cx.theme().list_active_border)
+                    })
+                    .cursor_grab()
+                    .on_drag(
+                        DraggedCommit {
+                            ix,
+                            summary: summary.clone(),
+                        },
+                        |dragged, _, _, cx| cx.new(|_| dragged.clone()),
+                    )
+                    .drag_over::<DraggedCommit>(|style, _, _, cx| style.bg(cx.theme().drop_target))
+                    .on_drop(cx.listener(move |this, dragged: &DraggedCommit, _, cx| {
+                        this.move_row(dragged.ix, ix, cx)
+                    }))
+                    .child(
+                        Icon::new(gpui_kit::assets::IconName::GripVertical)
+                            .small()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_color(cx.theme().muted_foreground)
+                            .child(short_sha(commit.oid)),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().text_sm().child(summary))
+                    .child(
+                        Button::new(keyed_id("reorder-up", key.clone()))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ChevronUp)
+                            .tooltip("Move Up")
+                            .disabled(ix == 0)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.move_row(ix, ix.saturating_sub(1), cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(keyed_id("reorder-down", key))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ChevronDown)
+                            .tooltip("Move Down")
+                            .disabled(ix + 1 >= count)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.move_row(ix, ix + 1, cx)),
+                            ),
+                    )
+            }))
+    }
+}
+
+/// Opens the Reorder dialog for the commits of `range`, with `targets`, the
+/// commits the user chose, highlighted.
+pub fn open_reorder_dialog(
+    repository: Entity<Repository>,
+    range: EditRange,
+    targets: Vec<Oid>,
+    published: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let title: SharedString = if targets.len() == 1 {
+        "Reorder Commit".into()
+    } else {
+        format!("Reorder {} Commits", targets.len()).into()
+    };
+    let editor = cx.new(|_| ReorderEditor::new(range, &targets));
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let ok_editor = editor.clone();
+        let repository = repository.clone();
+        dialog
+            .title(title.clone())
+            .w(px(640.))
+            .child(
+                div()
+                    .pb_2()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Newest commit first. Drag a commit, or use its arrows, to move it.")
+                    .when(published, |this| {
+                        this.child(
+                            " These commits were already pushed, so the branch will need a force push.",
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id("reorder-rows")
+                    .max_h(px(460.))
+                    .overflow_y_scroll()
+                    .child(editor.clone()),
+            )
+            .footer(dialog_buttons("Reorder"))
+            .on_ok(move |_, _, cx| {
+                let editor = ok_editor.read(cx);
+                if !editor.changed() {
+                    return true;
+                }
+                let Some(program) = AppServices::global(cx).helper_program.clone() else {
+                    return false;
+                };
+                let operation = Operation::InteractiveRebase {
+                    base: editor.base,
+                    head: editor.head,
+                    entries: editor.entries(),
+                    helpers: helper_commands(&program),
+                };
+                repository.update(cx, |repository, cx| repository.run(operation, cx));
+                true
+            })
+    });
+}
+
 /// The HEAD `range` was loaded from: its newest commit. An edit planned from
 /// `range` is refused once HEAD moved past it.
 pub fn range_head(range: &EditRange) -> Oid {
@@ -356,9 +575,9 @@ pub fn range_head(range: &EditRange) -> Oid {
 #[cfg(test)]
 mod tests {
     use gpui_kit::{AppContext as _, TestAppContext};
-    use ryft_git::{Oid, RangeCommit, RebaseAction};
+    use ryft_git::{EditRange, Oid, RangeCommit, RebaseAction};
 
-    use super::RebaseEditor;
+    use super::{RebaseEditor, ReorderEditor};
 
     fn commit(byte: u8, summary: &str) -> RangeCommit {
         RangeCommit {
@@ -367,6 +586,40 @@ mod tests {
             message: format!("{summary}\n"),
             parent_count: 1,
         }
+    }
+
+    #[gpui_kit::test]
+    fn reorder_moves_rows_and_plans_oldest_first(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.add_empty_window();
+        let range = EditRange {
+            base: Oid::from_bytes(&[9; 20]).unwrap(),
+            commits: vec![commit(1, "One"), commit(2, "Two"), commit(3, "Three")],
+        };
+        let editor = window.update(|_, cx| cx.new(|_| ReorderEditor::new(range, &[])));
+        window.update(|_, cx| {
+            editor.update(cx, |editor, cx| {
+                assert!(!editor.changed());
+                // Rows are newest first: drag Three below One.
+                editor.move_row(0, 2, cx);
+                assert!(editor.changed());
+                let order: Vec<_> = editor
+                    .entries()
+                    .into_iter()
+                    .map(|entry| (entry.summary, entry.action))
+                    .collect();
+                assert_eq!(
+                    order,
+                    vec![
+                        ("Three".to_string(), RebaseAction::Pick),
+                        ("One".to_string(), RebaseAction::Pick),
+                        ("Two".to_string(), RebaseAction::Pick),
+                    ]
+                );
+                editor.move_row(2, 0, cx);
+                assert!(!editor.changed());
+            })
+        });
     }
 
     #[gpui_kit::test]

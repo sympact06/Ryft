@@ -30,9 +30,9 @@ use ryft_git::{CompareMode, RefKind, RefLabel, RepoSnapshot, ResetMode, search_c
 use ryft_graph::{GraphRow, Half};
 
 use crate::{
-    CheckoutBranch, CheckoutCommit, CheckoutRemoteBranch, CherryPickCommit, CommitEdit, CopyText,
-    CreateTagAt, DropBranch, EditCommit, InteractiveRebaseFrom, NewBranchAt, ResetTo,
-    ResultExt as _, RevertCommit,
+    CheckoutBranch, CheckoutCommit, CheckoutRemoteBranch, CherryPickCommit, CommitEdit,
+    CommitsEdit, CopyText, CreateTagAt, DropBranch, EditCommit, EditCommits, InteractiveRebaseFrom,
+    NewBranchAt, ResetTo, ResultExt as _, RevertCommit,
     github::GitHubRepository,
     github_view, keyed_id,
     repository::{Repository, RowContent, Selection, short_sha},
@@ -114,6 +114,14 @@ fn commit_menu(
         )
         .menu_with_disabled("Fixup into Parent…", edit(CommitEdit::Fixup), not_editable)
         .menu_with_disabled("Drop Commit…", edit(CommitEdit::Drop), not_editable)
+        .menu_with_disabled(
+            "Reorder Commit…",
+            Box::new(EditCommits {
+                oids: vec![oid.clone()],
+                edit: CommitsEdit::Reorder,
+            }),
+            not_editable,
+        )
         .separator()
         .menu("Copy SHA", Box::new(CopyText { text: oid.clone() }))
         .menu(

@@ -90,6 +90,9 @@ const DEFAULT_DETAIL_WIDTH: f32 = 400.;
 const TAB_MIN_WIDTH: f32 = 140.;
 /// How many hidden tabs read their repository at the same time.
 const HIDDEN_TAB_LOADS: usize = 1;
+/// Commits below the oldest one being reordered that Reorder also lists, so
+/// it can move further down.
+const REORDER_OLDER_COMMITS: usize = 10;
 /// The main window's title bar is taller than the kit's 34 pixels, which
 /// left its controls cramped.
 pub(crate) const TITLE_BAR_HEIGHT: Pixels = px(42.);
@@ -3092,6 +3095,79 @@ impl Workspace {
         .detach();
     }
 
+    /// Reorders the commits `oids`, newest first, among the commits of the
+    /// current branch.
+    fn edit_commits(
+        &mut self,
+        oids: &[SharedString],
+        edit: crate::CommitsEdit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::CommitsEdit;
+
+        let Some(repository) = self.repository().cloned() else {
+            return;
+        };
+        let Ok(mut targets) = oids
+            .iter()
+            .map(|oid| Oid::from_str(oid))
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            return;
+        };
+        targets.reverse();
+        let title = match edit {
+            CommitsEdit::Reorder if targets.len() == 1 => "Reorder Commit",
+            CommitsEdit::Reorder => "Reorder Commits",
+        };
+        // Reorder rebases through Ryft's own editors.
+        if AppServices::global(cx).helper_program.is_none() {
+            window.push_notification(
+                Notification::error("Ryft can't find its own executable to run the rebase.")
+                    .title(title),
+                cx,
+            );
+            return;
+        }
+        let workdir = repository.read(cx).workdir().to_path_buf();
+        let range_targets = targets.clone();
+        let range = cx.background_spawn(async move {
+            ryft_git::load_commits_range(&workdir, &range_targets, REORDER_OLDER_COMMITS)
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            let range = range.await;
+            cx.update(|window, cx| {
+                let range = match range {
+                    Ok(Ok(range)) => range,
+                    Ok(Err(refusal)) => {
+                        window.push_notification(
+                            Notification::warning(refusal.message()).title(title),
+                            cx,
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        window.push_notification(
+                            Notification::warning(error.to_string()).title(title),
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                let published = repository
+                    .read(cx)
+                    .snapshot()
+                    .is_some_and(|snapshot| snapshot.head_is_published);
+                rebase_editor::open_reorder_dialog(
+                    repository, range, targets, published, window, cx,
+                );
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
     fn prompt_init(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -4448,6 +4524,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, action: &crate::EditCommit, window, cx| {
                 this.edit_commit(&action.oid, action.edit, window, cx)
             }))
+            .on_action(
+                cx.listener(|this, action: &crate::EditCommits, window, cx| {
+                    this.edit_commits(&action.oids, action.edit, window, cx)
+                }),
+            )
             .on_action(
                 cx.listener(|this, _: &crate::RepositorySettings, window, cx| {
                     if let Some(repository) = this.repository().cloned() {

@@ -665,6 +665,64 @@ pub fn load_edit_range(
     Ok(Ok(EditRange { base, commits }))
 }
 
+/// The rebase range for reordering `targets`, commits of the current branch:
+/// everything after the parent of the oldest of them, and up to `older`
+/// commits below it as well, so a reorder can move the targets further down.
+pub fn load_commits_range(
+    workdir: &Path,
+    targets: &[Oid],
+    older: usize,
+) -> Result<Result<EditRange, EditRefusal>, GitError> {
+    let repository = Repository::open(workdir)?;
+    for &target in targets {
+        match repository.find_commit(target)?.parent_count() {
+            0 => return Ok(Err(EditRefusal::RootCommit)),
+            1 => {}
+            _ => return Ok(Err(EditRefusal::MergeCommit)),
+        }
+    }
+    let mut oldest = None;
+    for &target in targets {
+        let mut is_oldest = true;
+        for &other in targets {
+            if other != target && !repository.graph_descendant_of(other, target)? {
+                is_oldest = false;
+                break;
+            }
+        }
+        if is_oldest {
+            oldest = Some(target);
+            break;
+        }
+    }
+    // Targets on parallel lines of history can't all be on the current
+    // branch's line, which is all a rebase rewrites.
+    let Some(oldest) = oldest else {
+        return Ok(Err(EditRefusal::NotOnCurrentBranch));
+    };
+    let mut base = repository.find_commit(oldest)?.parent(0)?;
+    for _ in 0..older {
+        if base.parent_count() != 1 {
+            break;
+        }
+        base = base.parent(0)?;
+    }
+    let base = base.id();
+    let Some(commits) = load_rebase_range(workdir, base)? else {
+        return Ok(Err(EditRefusal::NotOnCurrentBranch));
+    };
+    if !targets
+        .iter()
+        .all(|target| commits.iter().any(|commit| commit.oid == *target))
+    {
+        return Ok(Err(EditRefusal::NotOnCurrentBranch));
+    }
+    if commits.iter().any(|commit| commit.parent_count > 1) {
+        return Ok(Err(EditRefusal::MergeInRange));
+    }
+    Ok(Ok(EditRange { base, commits }))
+}
+
 /// The rebase plan that applies `action` to `target` and keeps every other
 /// commit of `range`.
 pub fn edit_entries(

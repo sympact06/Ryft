@@ -12,8 +12,8 @@ use ryft::git_helpers::{
 use ryft_git::{
     CommandErrorKind, GitError, Oid, Operation, OperationOutcome, RebaseAction, RebaseEntry,
     RunOptions, SequenceKind, SequenceState, SignatureCheck, SigningTools, SshPublicKey,
-    allowed_signers_line, edit_entries, generate_ssh_key, load_edit_range, load_snapshot,
-    test_support::TestRepo, verify_commit,
+    allowed_signers_line, edit_entries, generate_ssh_key, load_commits_range, load_edit_range,
+    load_snapshot, test_support::TestRepo, verify_commit,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -427,6 +427,38 @@ fn commit_menu_edits_rewrite_the_branch() {
     );
     assert_eq!(subjects(&repo), vec!["Two and three", "One"]);
     assert!(repo.read("three.txt").is_ok());
+}
+
+#[test]
+fn reorder_moves_a_commit_below_older_ones() {
+    let repo = TestRepo::new().unwrap();
+    repo.write("base.txt", "base\n").unwrap();
+    repo.commit_all("Base").unwrap();
+    for summary in ["One", "Two", "Three", "Four"] {
+        repo.write(&format!("{summary}.txt"), &format!("{summary}\n"))
+            .unwrap();
+        repo.commit_all(summary).unwrap();
+    }
+    let head = repo.head().unwrap();
+    // Reordering lists older commits too, down to the root's child.
+    let range = load_commits_range(repo.workdir(), &[head], 10)
+        .unwrap()
+        .unwrap();
+    assert_eq!(range.commits.len(), 4);
+    let mut entries = edit_entries(&range, head, RebaseAction::Pick, None);
+    let newest = entries.pop().unwrap();
+    entries.insert(0, newest);
+    rebase(
+        &repo,
+        Operation::InteractiveRebase {
+            base: range.base,
+            head,
+            entries,
+            helpers: helper_commands(&askpass_program()),
+        },
+    )
+    .unwrap();
+    assert_eq!(subjects(&repo), vec!["Three", "Two", "One", "Four", "Base"]);
 }
 
 #[test]

@@ -4,8 +4,8 @@ use ryft_git::{
     ChangeKind, CompareMode, EditRefusal, FilePatch, GitError, HeadState, ImageKind, Oid,
     PatchOptions, PatchScope, RefKind, SequenceState, SubmoduleInfo, SubmoduleState, blame_file,
     commit_file_patch, compare_file_patch, file_history, is_lfs_path, load_commit_details,
-    load_commit_summaries, load_compare, load_edit_range, load_snapshot, load_status,
-    load_topology, search_commits, staged_file_patch,
+    load_commit_summaries, load_commits_range, load_compare, load_edit_range, load_snapshot,
+    load_status, load_topology, search_commits, staged_file_patch,
     test_support::{TestRepo, file_url},
     unstaged_file_patch, uses_lfs,
 };
@@ -323,6 +323,30 @@ fn commit_edits_refuse_commits_they_cannot_rewrite() {
         .unwrap();
     assert_eq!(range.base, second);
     assert_eq!(range.commits.len(), 1);
+
+    let commits =
+        |targets: &[Oid], older| load_commits_range(repo.workdir(), targets, older).unwrap();
+    assert_eq!(
+        commits(&[main, root], 0).err(),
+        Some(EditRefusal::RootCommit)
+    );
+    // Every target is checked, not only the oldest.
+    assert_eq!(
+        commits(&[main, merge], 0).err(),
+        Some(EditRefusal::MergeCommit)
+    );
+    assert_eq!(
+        commits(&[main, side], 0).err(),
+        Some(EditRefusal::NotOnCurrentBranch)
+    );
+    assert_eq!(
+        commits(&[side], 0).err(),
+        Some(EditRefusal::NotOnCurrentBranch)
+    );
+    // Older commits stop at the root, which a rebase can't take as its base.
+    let range = commits(&[main], 5).unwrap();
+    assert_eq!(range.base, root);
+    assert_eq!(range.commits.len(), 2);
 }
 
 #[test]

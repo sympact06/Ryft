@@ -371,6 +371,20 @@ pub struct EditCommit {
     pub edit: CommitEdit,
 }
 
+/// Reorders the commits selected in the graph, listed newest first like the
+/// graph shows them.
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = ryft, no_json)]
+pub struct EditCommits {
+    pub oids: Vec<SharedString>,
+    pub edit: CommitsEdit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CommitsEdit {
+    Reorder,
+}
+
 /// A branch dragged onto the local branch `target`; `source_remote` marks a
 /// remote-tracking branch such as `origin/main`.
 #[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
