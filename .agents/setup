@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Prepares a fresh Amp orb to build and test Ryft. Runs again on stale
+# snapshots, so every step skips work that is already done.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+step() {
+  local name="$1"
+  shift
+  echo "==> $name"
+  local start=$SECONDS
+  "$@"
+  echo "<== $name ($((SECONDS - start))s)"
+}
+
+# The Linux libraries CI installs in .github/workflows/ci.yml, plus pkg-config
+# for the build scripts that look them up.
+install_system_packages() {
+  local packages=(gcc g++ clang pkg-config libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev libvulkan1)
+  local missing=()
+  for package in "${packages[@]}"; do
+    dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -q 'install ok installed' || missing+=("$package")
+  done
+  if ((${#missing[@]})); then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${missing[@]}"
+  else
+    echo "all present"
+  fi
+}
+
+install_rust() {
+  if [[ ! -x "$HOME/.cargo/bin/rustup" ]]; then
+    curl --proto '=https' --tlsv1.2 -sSf --compressed https://sh.rustup.rs |
+      sh -s -- -y --profile minimal --default-toolchain stable --component rustfmt,clippy --no-modify-path
+  fi
+  # Login shells read ~/.bash_profile, which rustup's installer does not edit.
+  local marker="# Rust toolchain for Ryft"
+  if ! grep -Fqx "$marker" "$HOME/.bash_profile" 2>/dev/null; then
+    printf '\n%s\n. "$HOME/.cargo/env"\n' "$marker" >>"$HOME/.bash_profile"
+  fi
+}
+
+step "system packages" install_system_packages
+step "rust toolchain" install_rust
+# The installer cannot update this running script's environment.
+# shellcheck disable=SC1091
+. "$HOME/.cargo/env"
+step "rust components" rustup component add rustfmt clippy
+step "fetch crates" cargo fetch --locked
+# Compile the workspace and its tests once so the snapshot holds a warm
+# target directory and the first `cargo test` or clippy run is incremental.
+step "build tests" cargo test --workspace --locked --no-run
+step "clippy" ./script/clippy
