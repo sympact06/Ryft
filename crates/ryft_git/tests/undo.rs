@@ -911,7 +911,17 @@ fn git_workflow_squash_undo_refuses_a_squashed_path_edited_since() {
 
     // Back as the squash left it, undo works; an untracked file where redo
     // would put one stops redo.
+    // An older modification time makes the index's stat of the path stale
+    // every time, as a slower rewrite would.
     repo.write("topic.txt", "topic\nmore\n").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(repo.workdir().join("topic.txt"))
+        .unwrap()
+        .set_modified(
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000),
+        )
+        .unwrap();
     undo(&repo, &entry).unwrap();
     repo.write("topic.txt", "untracked since\n").unwrap();
     assert!(redo(&repo, &entry).is_err());

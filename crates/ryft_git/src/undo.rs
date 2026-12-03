@@ -879,6 +879,10 @@ impl UndoEntry {
                     &expected,
                     &target,
                 )?)?;
+                // The check above compared contents; a path rewritten with
+                // the same content still has a stale stat in the index,
+                // which makes `read-tree -u` refuse it as not up to date.
+                run(&["update-index", "-q", "--refresh"])?;
                 run(&[
                     "read-tree",
                     "-m",
