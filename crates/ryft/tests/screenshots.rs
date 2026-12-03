@@ -10,8 +10,9 @@
 //! RYFT_SCREENSHOT_CLICKS (space-separated plain or `name:key` element ids),
 //! RYFT_SCREENSHOT_KEYS (space-separated keys pressed after the clicks),
 //! RYFT_SCREENSHOT_TYPE (text typed after the keys),
-//! RYFT_SCREENSHOT_STEPS (space-separated `click:<id>`, `key:<key>`,
-//! `type:<text>`, `wait:<ms>` and `shot:<name>` run after everything else),
+//! RYFT_SCREENSHOT_STEPS (space-separated `click:<id>`, `shift-click:<id>`,
+//! `right-click:<id>`, `key:<key>`, `type:<text>`, `wait:<ms>`,
+//! `reorder:<revision>` and `shot:<name>` run after everything else),
 //! RYFT_SCREENSHOT_AI_REVIEW (enable evidence previews using a fixture ChatGPT model;
 //! requires `chatgpt-plan-preview`, does not sign in),
 //! RYFT_SCREENSHOT_CLONE_DIR (the profile's clone directory),
@@ -302,6 +303,24 @@ fn main() {
                     .unwrap();
                     settle(&mut cx, handle, 20);
                 }
+                "shift-click" => {
+                    let shift = gpui_kit::Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    };
+                    cx.update_window(handle, |_, window, cx| {
+                        window.click_with_modifiers(element_id(argument), shift, cx)
+                    })
+                    .unwrap();
+                    settle(&mut cx, handle, 20);
+                }
+                "right-click" => {
+                    cx.update_window(handle, |_, window, cx| {
+                        window.right_click(element_id(argument), cx)
+                    })
+                    .unwrap();
+                    settle(&mut cx, handle, 20);
+                }
                 "key" => {
                     cx.update_window(handle, |_, window, cx| window.press(argument, cx))
                         .unwrap();
@@ -335,7 +354,7 @@ fn main() {
                     .unwrap();
                     settle(&mut cx, handle, 20);
                 }
-                "merge" | "cherry-pick" | "revert" | "rebase-from" => {
+                "merge" | "cherry-pick" | "revert" | "rebase-from" | "reorder" => {
                     let action: Box<dyn gpui_kit::Action> = if kind == "merge" {
                         Box::new(ryft::MergeBranch {
                             name: argument.to_string().into(),
@@ -355,6 +374,10 @@ fn main() {
                         match kind {
                             "cherry-pick" => Box::new(ryft::CherryPickCommit { oid }),
                             "revert" => Box::new(ryft::RevertCommit { oid }),
+                            "reorder" => Box::new(ryft::EditCommits {
+                                oids: vec![oid],
+                                edit: ryft::CommitsEdit::Reorder,
+                            }),
                             _ => Box::new(ryft::InteractiveRebaseFrom { oid }),
                         }
                     };
