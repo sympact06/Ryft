@@ -2,6 +2,23 @@
 
 Ryft's changes in each release, written by script/changelog.sh from the commit history. Ryft shows them in What's New.
 
+## 0.1.10 - 2026-12-04
+
+### New
+
+- Shift-click commits to cherry-pick, squash or reorder several at once
+- Reorder a branch's commits by dragging them
+- Skip a commit a cherry-pick or revert stopped on
+
+### Changed
+
+- Install updates from within Ryft on Windows again
+- Make the title bar taller
+
+### Fixed
+
+- Undo a squash merge after a squashed file was saved unchanged
+
 ## 0.1.9 - 2026-11-30
 
 ### New
