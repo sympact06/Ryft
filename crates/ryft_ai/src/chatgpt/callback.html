@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>{{title}} · Ryft</title>
+<style>
+  :root {
+    --background: #101116;
+    --card: #16181F;
+    --border: #23252E;
+    --foreground: #E6E7EC;
+    --muted: #8A8F9C;
+    --head: #F4F4F7;
+    --branch: #7B61FF;
+    --status: #30A46C;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --background: #FBFBFD;
+      --card: #FFFFFF;
+      --border: #E4E5EB;
+      --foreground: #1A1B22;
+      --muted: #6B7080;
+      --head: #1A1B22;
+      --branch: #6E56F8;
+      --status: #2B9A66;
+    }
+  }
+  .failed { --status: #E5484D; }
+  @media (prefers-color-scheme: light) { .failed { --status: #DC3E42; } }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    background: var(--background);
+    color: var(--foreground);
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  main {
+    width: 100%;
+    max-width: 380px;
+    padding: 40px 32px 32px;
+    text-align: center;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.18);
+    animation: rise 420ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  }
+  svg { display: block; width: 88px; height: 88px; margin: 0 auto 24px; overflow: visible; }
+  .lane, .lane-node { stroke: #2EC4B6; fill: #2EC4B6; }
+  .branch { stroke: var(--branch); }
+  .branch-node { fill: var(--branch); }
+  .head { stroke: var(--head); }
+  .halo { stroke: var(--status); opacity: 0; transform-origin: 372px 716px; animation: halo 1.6s ease-out 400ms 2; }
+  .status {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 12px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .status::before {
+    content: "";
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--status);
+  }
+  h1 { margin: 0 0 8px; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; }
+  p { margin: 0; color: var(--muted); }
+  @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
+  @keyframes halo {
+    from { opacity: 0.8; transform: scale(1); }
+    to { opacity: 0; transform: scale(2.2); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    main, .halo { animation: none; }
+  }
+</style>
+</head>
+<body class="{{state}}">
+<main>
+  <svg viewBox="212 210 600 600" aria-hidden="true">
+    <path class="lane" d="M372 574 V 312" fill="none" stroke-width="72" stroke-linecap="round"/>
+    <circle class="lane-node" cx="372" cy="300" r="80"/>
+    <path class="branch" d="M372 650 V 574 C 372 440 652 456 652 312" fill="none" stroke-width="72"/>
+    <circle class="branch-node" cx="652" cy="300" r="80"/>
+    <circle class="halo" cx="372" cy="716" r="66" fill="none" stroke-width="12"/>
+    <circle class="head" cx="372" cy="716" r="66" fill="none" stroke-width="36"/>
+  </svg>
+  <div class="status">{{status}}</div>
+  <h1>{{title}}</h1>
+  <p>{{message}}</p>
+</main>
+</body>
+</html>
