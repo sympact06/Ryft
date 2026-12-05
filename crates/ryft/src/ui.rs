@@ -6,7 +6,7 @@ use std::rc::Rc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
-    button::{Button, ButtonGroup},
+    button::{Button, ButtonGroup, ButtonVariants as _},
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     group_box::{GroupBox, GroupBoxVariants as _},
     h_flex,
@@ -221,30 +221,37 @@ pub fn theme_tiles(
             };
             let is_selected = appearance == selected;
             let on_select = on_select.clone();
-            v_flex()
-                .id(keyed_id("theme-tile", key))
-                .gap_2()
-                .items_center()
-                .cursor_pointer()
+            // A Button, so the tiles are tab stops and activate with Enter
+            // or Space like any other choice.
+            Button::new(keyed_id("theme-tile", key))
+                .ghost()
+                .selected(is_selected)
+                .accessibility_label(label)
+                .h_auto()
+                .p_1()
                 .child(
-                    div()
-                        .rounded(radius)
-                        .border_2()
-                        .border_color(if is_selected {
-                            theme.primary
-                        } else {
-                            theme.border
-                        })
-                        .child(drawing),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .when(is_selected, |this| this.font_medium())
-                        .child(label),
+                    v_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .rounded(radius)
+                                .border_2()
+                                .border_color(if is_selected {
+                                    theme.primary
+                                } else {
+                                    theme.border
+                                })
+                                .child(drawing),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .when(is_selected, |this| this.font_medium())
+                                .child(label),
+                        ),
                 )
                 .on_click(move |_, window, cx| on_select(appearance, window, cx))
-                .test_support()
         }))
 }
 
