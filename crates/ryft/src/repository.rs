@@ -2133,6 +2133,7 @@ fn success_message(
             local_branch,
             remote_branch,
             set_upstream,
+            ..
         } => Some(if *set_upstream {
             format!("Published {local_branch} to {remote}/{remote_branch}")
         } else {

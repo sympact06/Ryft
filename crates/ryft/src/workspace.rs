@@ -2379,6 +2379,7 @@ impl Workspace {
                     local_branch: name,
                     remote_branch: upstream.branch,
                     set_upstream: false,
+                    expected_local: None,
                 },
                 cx,
             );
@@ -2396,6 +2397,7 @@ impl Workspace {
                     local_branch: name.clone(),
                     remote_branch: name,
                     set_upstream: true,
+                    expected_local: None,
                 },
                 cx,
             ),

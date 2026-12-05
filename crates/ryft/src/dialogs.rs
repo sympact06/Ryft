@@ -1553,6 +1553,7 @@ pub fn choose_push_remote(
                     local_branch: ok_branch.clone(),
                     remote_branch: ok_branch.clone(),
                     set_upstream: true,
+                    expected_local: None,
                 };
                 repository.update(cx, |repository, cx| repository.run(operation, cx));
                 true

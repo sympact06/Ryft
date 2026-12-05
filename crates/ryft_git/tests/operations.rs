@@ -818,6 +818,7 @@ fn push_publishes_new_branches_and_reports_rejections() {
             local_branch: "topic".into(),
             remote_branch: "topic".into(),
             set_upstream: true,
+            expected_local: None,
         },
     )
     .unwrap();
@@ -828,6 +829,24 @@ fn push_publishes_new_branches_and_reports_rejections() {
         ("origin", "topic")
     );
     assert!(snapshot.head_is_published);
+
+    // A commit made after the push was approved isn't published with it.
+    let approved: ryft_git::Oid = rev(&fixture.repo, "topic").parse().unwrap();
+    fixture.repo.write("topic.txt", "later\n").unwrap();
+    fixture.repo.commit_all("Later topic work").unwrap();
+    let push_approved = Operation::Push {
+        remote: "origin".into(),
+        local_branch: "topic".into(),
+        remote_branch: "topic".into(),
+        set_upstream: false,
+        expected_local: Some(approved),
+    };
+    assert!(run(&fixture.repo, push_approved).is_err());
+    assert_eq!(rev(&fixture.remote, "topic"), approved.to_string());
+    fixture
+        .repo
+        .git(&["reset", "-q", "--hard", "HEAD~1"])
+        .unwrap();
 
     fixture.other.write("modified.txt", "from other\n").unwrap();
     fixture.other.commit_all("Other work").unwrap();
@@ -845,6 +864,7 @@ fn push_publishes_new_branches_and_reports_rejections() {
             local_branch: "main".into(),
             remote_branch: "main".into(),
             set_upstream: false,
+            expected_local: None,
         },
     );
     assert_eq!(command_kind(result), CommandErrorKind::Rejected);
@@ -1869,6 +1889,7 @@ fn git_workflow_force_push_with_lease_moves_only_the_confirmed_branch() {
             local_branch: "topic".into(),
             remote_branch: "review/topic".into(),
             set_upstream: false,
+            expected_local: None,
         },
     );
     assert_eq!(command_kind(normal), CommandErrorKind::Rejected);

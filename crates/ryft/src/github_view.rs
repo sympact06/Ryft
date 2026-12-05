@@ -1376,12 +1376,14 @@ pub fn open_create_pull_request(
                     local_branch: branch.to_string(),
                     remote_branch: upstream.branch.clone(),
                     set_upstream: false,
+                    expected_local: None,
                 }),
                 None => Some(Operation::Push {
                     remote: remote.name.clone(),
                     local_branch: branch.to_string(),
                     remote_branch: branch.to_string(),
                     set_upstream: true,
+                    expected_local: None,
                 }),
             };
             let pull_request = NewPullRequest {

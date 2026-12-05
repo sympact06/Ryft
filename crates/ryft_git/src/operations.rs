@@ -204,11 +204,14 @@ pub enum Operation {
         branch: String,
     },
     Pull(PullStrategy),
+    /// With `expected_local`, the push is refused when `local_branch` no
+    /// longer points at that commit, the one the user approved.
     Push {
         remote: String,
         local_branch: String,
         remote_branch: String,
         set_upstream: bool,
+        expected_local: Option<Oid>,
     },
     /// Replaces `remote_branch` on `remote` with `expected_local`, the tip of
     /// `local_branch` the user confirmed, only while the remote branch is
@@ -833,7 +836,14 @@ impl Operation {
                 local_branch,
                 remote_branch,
                 set_upstream,
+                expected_local,
             } => {
+                require_unchanged(
+                    &location.workdir,
+                    &format!("refs/heads/{local_branch}"),
+                    *expected_local,
+                    local_branch,
+                )?;
                 let refspec = format!("refs/heads/{local_branch}:refs/heads/{remote_branch}");
                 let mut arguments = vec!["push", "--progress"];
                 if *set_upstream {
