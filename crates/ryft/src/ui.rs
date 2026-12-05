@@ -147,17 +147,21 @@ const LIGHT_TILE: TilePalette = TilePalette {
 const TILE_WIDTH: Pixels = px(132.);
 const TILE_HEIGHT: Pixels = px(84.);
 
-fn tile_drawing(palette: &TilePalette) -> Div {
+/// `radius` rounds the drawing itself: GPUI clips children to a rectangle,
+/// so the frame's rounded corners alone would let the corners show.
+fn tile_drawing(palette: &TilePalette, radius: Pixels) -> Div {
     h_flex()
         .w(TILE_WIDTH)
         .h(TILE_HEIGHT)
         .flex_none()
         .items_start()
+        .rounded(radius)
         .bg(rgb(palette.background))
         .child(
             div()
                 .w(relative(0.3))
                 .h_full()
+                .rounded_l(radius)
                 .bg(rgb(palette.sidebar))
                 .border_r_1()
                 .border_color(rgb(palette.border)),
@@ -185,12 +189,14 @@ pub fn theme_tiles(
     cx: &App,
 ) -> impl IntoElement {
     let on_select = Rc::new(on_select);
-    let half = |palette: &TilePalette, offset: Pixels| {
+    let theme = cx.theme();
+    let radius = theme.radius_lg;
+    let half = |palette: &TilePalette, offset: Pixels, inner_radius: Pixels| {
         div()
             .w(relative(0.5))
             .h_full()
             .overflow_hidden()
-            .child(div().ml(offset).child(tile_drawing(palette)))
+            .child(div().ml(offset).child(tile_drawing(palette, inner_radius)))
     };
     let tiles = [
         (Appearance::Dark, "dark", "Dark"),
@@ -200,16 +206,18 @@ pub fn theme_tiles(
     h_flex()
         .gap_3()
         .children(tiles.into_iter().map(|(appearance, key, label)| {
+            let is_selected = appearance == selected;
+            let frame_border = if is_selected { px(2.) } else { px(1.) };
+            let inner_radius = (radius - frame_border).max(Pixels::ZERO);
             let drawing = match appearance {
-                Appearance::Dark => tile_drawing(&DARK_TILE),
-                Appearance::Light => tile_drawing(&LIGHT_TILE),
+                Appearance::Dark => tile_drawing(&DARK_TILE, inner_radius),
+                Appearance::Light => tile_drawing(&LIGHT_TILE, inner_radius),
                 Appearance::System => h_flex()
                     .w(TILE_WIDTH)
                     .h(TILE_HEIGHT)
-                    .child(half(&DARK_TILE, px(0.)))
-                    .child(half(&LIGHT_TILE, -TILE_WIDTH / 2.)),
+                    .child(half(&DARK_TILE, px(0.), inner_radius))
+                    .child(half(&LIGHT_TILE, -TILE_WIDTH / 2., inner_radius)),
             };
-            let is_selected = appearance == selected;
             let on_select = on_select.clone();
             v_flex()
                 .id(keyed_id("theme-tile", key))
@@ -218,13 +226,12 @@ pub fn theme_tiles(
                 .cursor_pointer()
                 .child(
                     div()
-                        .rounded(cx.theme().radius_lg)
-                        .overflow_hidden()
+                        .rounded(radius)
                         .when(is_selected, |this| {
-                            this.border_2().border_color(cx.theme().primary)
+                            this.border_2().border_color(theme.primary)
                         })
                         .when(!is_selected, |this| {
-                            this.border_1().border_color(cx.theme().border)
+                            this.border_1().border_color(theme.border)
                         })
                         .child(drawing),
                 )
