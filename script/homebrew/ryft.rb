@@ -11,6 +11,7 @@ cask "ryft" do
   auto_updates true
 
   app "Ryft.app"
+  binary "#{appdir}/Ryft.app/Contents/MacOS/ryft"
 
   zap trash: [
     "~/Library/Application Support/dev.Ryft.Ryft",

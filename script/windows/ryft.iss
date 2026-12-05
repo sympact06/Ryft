@@ -33,15 +33,20 @@ Compression=lzma2/max
 SolidCompression=yes
 CloseApplications=force
 RestartApplications=no
+; The addtopath task changes the user's PATH.
+ChangesEnvironment=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "addtopath"; Description: "Add the ryft command to PATH"; GroupDescription: "Command line:"
 
 [Files]
 Source: "..\..\target\release\ryft.exe"; DestDir: "{app}"; Flags: ignoreversion
+; The console `ryft` command; Ryft's own executable can't print to a terminal.
+Source: "..\..\target\release\ryft-cli.exe"; DestDir: "{app}\bin"; DestName: "ryft.exe"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "..\..\THIRD_PARTY_LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -53,8 +58,24 @@ Name: "{autodesktop}\Ryft"; Filename: "{app}\ryft.exe"; Tasks: desktopicon
 ; Relaunches Ryft after the updater's silent install (/RELAUNCH=1); other silent installs don't launch it.
 Filename: "{app}\ryft.exe"; Description: "{cm:LaunchProgram,Ryft}"; Flags: nowait postinstall; Check: ShouldLaunch
 
+[Registry]
+Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}\bin"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}\bin'))
+
 [Code]
 function ShouldLaunch: Boolean;
 begin
   Result := (not WizardSilent) or (ExpandConstant('{param:relaunch|0}') = '1');
+end;
+
+{ Whether the user's PATH lacks Folder, so updates don't add it again. }
+function NeedsAddPath(Folder: string): Boolean;
+var
+  Paths: string;
+begin
+  if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Paths) then
+  begin
+    Result := True;
+    exit;
+  end;
+  Result := Pos(';' + Uppercase(Folder) + ';', ';' + Uppercase(Paths) + ';') = 0;
 end;

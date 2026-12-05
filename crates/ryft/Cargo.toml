@@ -4,6 +4,7 @@ edition.workspace = true
 license.workspace = true
 version.workspace = true
 publish = false
+default-run = "ryft"
 
 [lib]
 path = "src/ryft.rs"
@@ -11,6 +12,12 @@ path = "src/ryft.rs"
 [[bin]]
 name = "ryft"
 path = "src/main.rs"
+
+# The `ryft` command for Windows terminals, where the app's GUI-subsystem
+# executable can't print. The installer ships it as bin\ryft.exe.
+[[bin]]
+name = "ryft-cli"
+path = "src/cli_main.rs"
 
 [features]
 default = ["chatgpt-plan-preview", "compose-commits-preview"]
