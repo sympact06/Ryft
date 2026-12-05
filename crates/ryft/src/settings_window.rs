@@ -2,29 +2,30 @@ use std::{cell::Cell, collections::HashMap, path::PathBuf, rc::Rc};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar,
-    WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
+    TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
     kbd::Kbd,
     notification::Notification,
+    scroll::Scrollbar,
     spinner::Spinner,
     switch::Switch,
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, Global,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    TestSupportExt as _, WeakEntity, Window, WindowBounds, WindowOptions, div,
-    prelude::FluentBuilder as _, px, size,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Context, Div, ElementId, Entity,
+    FocusHandle, Global, InteractiveElement as _, IntoElement, ParentElement as _,
+    PathPromptOptions, Point, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, TestSupportExt as _, WeakEntity, Window, WindowBounds,
+    WindowOptions, div, prelude::FluentBuilder as _, px, rems, size,
 };
 use ryft_config::{DiffInlineHighlight, DiffLayout, HttpsAccount, Profile, SecretKey};
 use ryft_telemetry::event::View;
 
 use crate::{
-    ResultExt as _, brand,
+    ResultExt as _,
     dialogs::{self, Confirmation, dialog_buttons, focus_once},
     github, keyed_id,
     profile::{self, find_profile, update_profile},
@@ -86,24 +87,21 @@ impl SettingsPage {
 
     fn description(self) -> &'static str {
         match self {
-            SettingsPage::General => "Updates, fetching and setup.",
-            SettingsPage::Appearance => "Theme, text and diffs.",
-            SettingsPage::Git => "Which git Ryft runs and its defaults.",
-            SettingsPage::Profiles => {
-                "Each profile is an identity: author, keys, accounts and GitHub."
-            }
-            SettingsPage::Shortcuts => "Every keyboard shortcut in Ryft.",
+            SettingsPage::General => "Preferences that apply across Ryft, regardless of profile.",
+            SettingsPage::Appearance => "Theme, text size, diffs and the commit graph.",
+            SettingsPage::Git => "Defaults for Git operations across your repositories.",
+            SettingsPage::Profiles => "Keep commit identities and credentials separate.",
+            SettingsPage::Shortcuts => "Shortcuts are grouped by where they work.",
         }
     }
 
-    /// The nav tile: an icon and a lane color index.
-    fn tile(self) -> (IconName, u8) {
+    fn icon(self) -> IconName {
         match self {
-            SettingsPage::General => (IconName::Settings, 4),
-            SettingsPage::Appearance => (IconName::Palette, 3),
-            SettingsPage::Git => (IconName::GitBranch, 2),
-            SettingsPage::Profiles => (IconName::Users, 0),
-            SettingsPage::Shortcuts => (IconName::Keyboard, 1),
+            SettingsPage::General => IconName::Settings,
+            SettingsPage::Appearance => IconName::Palette,
+            SettingsPage::Git => IconName::GitBranch,
+            SettingsPage::Profiles => IconName::Users,
+            SettingsPage::Shortcuts => IconName::Keyboard,
         }
     }
 }
@@ -143,6 +141,8 @@ pub fn open_settings(page: SettingsPage, cx: &mut App) {
 
 pub struct SettingsView {
     page: SettingsPage,
+    focus: FocusHandle,
+    content_scroll: ScrollHandle,
     profiles: Entity<ProfilesEditor>,
     default_branch: Entity<InputState>,
     terminal_app: Entity<InputState>,
@@ -154,6 +154,8 @@ impl SettingsView {
     pub fn new(page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) -> Self {
         crate::telemetry::view_opened(page.telemetry_view(), cx);
         window.set_window_title("Ryft Settings");
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         let profiles = cx.new(|cx| ProfilesEditor::new(window, cx));
         let branch = AppServices::global(cx).settings.default_branch_name.clone();
         let default_branch = cx.new(|cx| {
@@ -179,6 +181,8 @@ impl SettingsView {
         });
         Self {
             page,
+            focus,
+            content_scroll: ScrollHandle::new(),
             profiles,
             _subscriptions: vec![
                 cx.on_release(|_, cx| cx.set_global(SettingsWindow::default())),
@@ -224,77 +228,65 @@ impl SettingsView {
     fn set_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
         if self.page != page {
             crate::telemetry::view_opened(page.telemetry_view(), cx);
+            self.page = page;
+            self.content_scroll.set_offset(Point::default());
+            cx.notify();
         }
-        self.page = page;
-        cx.notify();
     }
 
     fn render_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let hover = theme.list_hover;
-        v_flex()
-            .w(px(220.))
+        h_flex()
+            .w_full()
             .flex_none()
-            .h_full()
-            .p_2()
-            .gap_0p5()
-            .bg(theme.sidebar)
-            .border_r_1()
+            .justify_center()
+            .gap_2()
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .children(PAGES.map(|page| {
+                Button::new(keyed_id("settings-nav", page.key()))
+                    .ghost()
+                    .selected(page == self.page)
+                    .icon(page.icon())
+                    .label(page.title())
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_page(page, cx)))
+            }))
+    }
+
+    fn render_footer(cx: &App) -> impl IntoElement {
+        let theme = cx.theme();
+        h_flex()
+            .flex_none()
+            .w_full()
+            .justify_between()
+            .px_6()
+            .py_1()
+            .border_t_1()
             .border_color(theme.border)
             .child(
-                h_flex()
-                    .gap_2()
-                    .px_2()
-                    .pt_1()
-                    .pb_3()
-                    .child(brand::title_mark("settings", false, px(18.)))
-                    .child(div().text_sm().font_semibold().child("Settings")),
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(concat!("Ryft ", env!("CARGO_PKG_VERSION"))),
             )
-            .children(PAGES.map(|page| {
-                let (icon, color) = page.tile();
-                let selected = page == self.page;
-                h_flex()
-                    .id(keyed_id("settings-nav", page.key()))
-                    .gap_2()
-                    .px_2()
-                    .py_1p5()
-                    .rounded(theme.radius)
-                    .cursor_pointer()
-                    .text_sm()
-                    .when(selected, |this| this.bg(theme.list_active).font_medium())
-                    .when(!selected, |this| this.hover(move |style| style.bg(hover)))
-                    .child(ui::icon_tile(icon, color, px(22.), cx))
-                    .child(page.title())
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_page(page, cx)))
-                    .test_support()
-            }))
-            .child(div().flex_1())
             .child(
-                v_flex()
-                    .items_start()
-                    .gap_1()
-                    .px_1()
-                    .pb_1()
+                h_flex()
+                    .gap_2()
                     .child(
                         Button::new("settings-about")
                             .ghost()
-                            .xsmall()
-                            .label("About Ryft")
+                            .small()
+                            .label("About Ryft…")
                             .on_click(|_, _, cx| crate::about::open_about(cx)),
                     )
                     .child(
                         Button::new("settings-whats-new")
                             .ghost()
-                            .xsmall()
-                            .label("What's New")
+                            .small()
+                            .label("What's New…")
                             .on_click(|_, _, cx| crate::whats_new::open_whats_new(cx)),
-                    )
-                    .child(
-                        div()
-                            .px_1()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(concat!("Version ", env!("CARGO_PKG_VERSION"))),
                     ),
             )
     }
@@ -304,16 +296,16 @@ impl SettingsView {
         let (fetch_on_open, auto_fetch) = (settings.fetch_on_open, settings.auto_fetch_minutes);
         let updates = cx
             .try_global::<Updater>()
-            .map(|updater| updates_card(updater.status(), settings.check_for_updates, cx));
-        let privacy = privacy_card(settings.telemetry, cx);
+            .map(|updater| updates_section(updater.status(), settings.check_for_updates, cx));
+        let privacy = privacy_section(settings.telemetry, cx);
         let account = AppServices::global(cx)
             .state
             .ryft_account
             .clone()
             .map(|account| {
-                ui::card(
+                section(
                     "settings-ryft-account",
-                    Some("Ryft account"),
+                    "Ryft account",
                     vec![ui::setting_row(
                         account.name.clone(),
                         Some(format!("@{} · Closed beta", account.login).into()),
@@ -326,16 +318,17 @@ impl SettingsView {
                             }),
                         cx,
                     )],
+                    cx,
                 )
             });
         v_flex()
-            .gap_6()
+            .gap_2()
             .children(account)
             .children(updates)
             .child(privacy)
-            .child(ui::card(
+            .child(section(
                 "settings-repositories",
-                Some("Repositories"),
+                "Repositories",
                 vec![
                     ui::setting_row(
                         "Fetch when opening a repository",
@@ -372,10 +365,11 @@ impl SettingsView {
                         cx,
                     ),
                 ],
+                cx,
             ))
-            .child(ui::card(
+            .child(section(
                 "settings-setup",
-                Some("Setup"),
+                "Setup",
                 vec![ui::setting_row(
                     "Setup assistant",
                     Some("Walk through identity, GitHub, keys and preferences again.".into()),
@@ -388,6 +382,7 @@ impl SettingsView {
                         }),
                     cx,
                 )],
+                cx,
             ))
             .into_any_element()
     }
@@ -395,10 +390,10 @@ impl SettingsView {
     fn render_appearance(&self, cx: &mut Context<Self>) -> AnyElement {
         let settings = AppServices::global(cx).settings.clone();
         v_flex()
-            .gap_6()
-            .child(ui::card(
+            .gap_2()
+            .child(section(
                 "settings-theme",
-                Some("Theme"),
+                "Interface",
                 vec![
                     div()
                         .py_2()
@@ -410,23 +405,20 @@ impl SettingsView {
                             cx,
                         ))
                         .into_any_element(),
+                    ui::setting_row(
+                        "Text size",
+                        None,
+                        ui::text_size_control(settings.ui_font_size, |size, window, cx| {
+                            ui::apply_text_size(size, Some(window), cx)
+                        }),
+                        cx,
+                    ),
                 ],
+                cx,
             ))
-            .child(ui::card(
-                "settings-text",
-                Some("Text"),
-                vec![ui::setting_row(
-                    "Text size",
-                    None,
-                    ui::text_size_control(settings.ui_font_size, |size, window, cx| {
-                        ui::apply_text_size(size, Some(window), cx)
-                    }),
-                    cx,
-                )],
-            ))
-            .child(ui::card(
+            .child(section(
                 "settings-diffs",
-                Some("Diffs"),
+                "Diffs",
                 vec![
                     ui::setting_row(
                         "Layout",
@@ -492,10 +484,11 @@ impl SettingsView {
                         cx,
                     ),
                 ],
+                cx,
             ))
-            .child(ui::card(
+            .child(section(
                 "settings-graph",
-                Some("Commit graph"),
+                "Commit graph",
                 vec![ui::setting_row(
                     "Show remote branches",
                     Some("Include commits that are only on remote-tracking branches.".into()),
@@ -509,6 +502,7 @@ impl SettingsView {
                         }),
                     cx,
                 )],
+                cx,
             ))
             .into_any_element()
     }
@@ -565,10 +559,10 @@ impl SettingsView {
         let branch_error = self.branch_error.clone();
         let danger = theme.danger;
         v_flex()
-            .gap_6()
-            .child(ui::card(
+            .gap_2()
+            .child(section(
                 "settings-git",
-                Some("Git"),
+                "Installation",
                 vec![
                     h_flex()
                         .w_full()
@@ -612,10 +606,11 @@ impl SettingsView {
                         cx,
                     ),
                 ],
+                cx,
             ))
-            .child(ui::card(
+            .child(section(
                 "settings-git-defaults",
-                Some("Defaults"),
+                "Defaults",
                 vec![
                     ui::setting_row(
                         "Default branch name",
@@ -651,10 +646,11 @@ impl SettingsView {
                         cx,
                     ),
                 ],
+                cx,
             ))
-            .child(ui::card(
+            .child(section(
                 "settings-git-tools",
-                Some("Tools"),
+                "Tools",
                 vec![ui::setting_row(
                     "Terminal",
                     Some(
@@ -672,6 +668,7 @@ impl SettingsView {
                     ),
                     cx,
                 )],
+                cx,
             ))
             .into_any_element()
     }
@@ -679,14 +676,13 @@ impl SettingsView {
     fn render_shortcuts(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         v_flex()
-            .gap_6()
-            .children(shortcuts::sections().into_iter().map(|section| {
-                let rows = section
+            .gap_2()
+            .children(shortcuts::sections().into_iter().map(|group| {
+                let rows = group
                     .entries
                     .iter()
                     .map(|(label, action)| {
-                        let key = match Kbd::binding_for_action(&**action, section.context, window)
-                        {
+                        let key = match Kbd::binding_for_action(&**action, group.context, window) {
                             Some(kbd) => kbd.into_any_element(),
                             None => div()
                                 .text_sm()
@@ -697,17 +693,48 @@ impl SettingsView {
                         ui::setting_row(*label, None, key, cx)
                     })
                     .collect();
-                ui::card(
-                    keyed_id("settings-shortcuts", section.title),
-                    Some(section.title),
+                section(
+                    keyed_id("settings-shortcuts", group.title),
+                    group.title,
                     rows,
+                    cx,
                 )
             }))
             .into_any_element()
     }
 }
 
-fn updates_card(status: &UpdateStatus, check_for_updates: bool, cx: &App) -> AnyElement {
+fn section(id: impl Into<ElementId>, title: &'static str, rows: Vec<AnyElement>, cx: &App) -> Div {
+    let border = cx.theme().border;
+    h_flex()
+        .w_full()
+        .items_start()
+        .gap_4()
+        .pt_2()
+        .border_t_1()
+        .border_color(border)
+        .child(
+            div()
+                .w(rems(11.))
+                .flex_none()
+                .py_2()
+                .font_semibold()
+                .child(title),
+        )
+        .child(
+            v_flex()
+                .id(id)
+                .flex_1()
+                .min_w_0()
+                .children(rows.into_iter().enumerate().map(|(index, row)| {
+                    div()
+                        .when(index > 0, |row| row.border_t_1().border_color(border))
+                        .child(row)
+                })),
+        )
+}
+
+fn updates_section(status: &UpdateStatus, check_for_updates: bool, cx: &App) -> AnyElement {
     let check_now = || {
         Button::new("settings-check-now")
             .outline()
@@ -744,9 +771,9 @@ fn updates_card(status: &UpdateStatus, check_for_updates: bool, cx: &App) -> Any
         }
         _ => check_now().into_any_element(),
     };
-    ui::card(
+    section(
         "settings-updates",
-        Some("Updates"),
+        "Updates",
         vec![
             ui::setting_row(
                 "Check for updates automatically",
@@ -768,15 +795,16 @@ fn updates_card(status: &UpdateStatus, check_for_updates: bool, cx: &App) -> Any
                 cx,
             ),
         ],
+        cx,
     )
     .into_any_element()
 }
 
-fn privacy_card(telemetry: bool, cx: &App) -> AnyElement {
+fn privacy_section(telemetry: bool, cx: &App) -> AnyElement {
     let blocked = crate::telemetry::blocker(cx).is_some();
-    ui::card(
+    section(
         "settings-privacy",
-        Some("Privacy"),
+        "Privacy",
         vec![
             ui::setting_row(
                 "Share anonymous usage data",
@@ -815,6 +843,7 @@ fn privacy_card(telemetry: bool, cx: &App) -> AnyElement {
                 cx,
             ),
         ],
+        cx,
     )
     .into_any_element()
 }
@@ -829,8 +858,9 @@ impl Render for SettingsView {
             SettingsPage::Profiles => self.profiles.clone().into_any_element(),
             SettingsPage::Shortcuts => self.render_shortcuts(window, cx),
         };
-        let (icon, color) = page.tile();
         v_flex()
+            .id("settings")
+            .track_focus(&self.focus)
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -841,53 +871,53 @@ impl Render for SettingsView {
                         .justify_center()
                         .text_sm()
                         .font_semibold()
-                        .child(page.title()),
+                        .child("Ryft Settings"),
                 ),
             )
+            .child(self.render_nav(cx))
             .child(
-                h_flex()
+                div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .items_start()
-                    .child(self.render_nav(cx))
+                    .w_full()
                     .child(
                         div()
                             .id("settings-content")
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
+                            .size_full()
                             .overflow_y_scroll()
-                            .p_6()
+                            .track_scroll(&self.content_scroll)
+                            .px_8()
+                            .py_6()
                             .child(
                                 v_flex()
                                     .w_full()
-                                    .max_w(px(680.))
-                                    .gap_6()
+                                    .max_w(rems(60.))
+                                    .mx_auto()
+                                    .gap_4()
                                     .child(
-                                        h_flex()
-                                            .gap_3()
-                                            .child(ui::icon_tile(icon, color, px(40.), cx))
+                                        v_flex()
+                                            .gap_1()
                                             .child(
-                                                v_flex()
-                                                    .child(
-                                                        div()
-                                                            .text_xl()
-                                                            .font_semibold()
-                                                            .child(page.title()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .text_color(cx.theme().muted_foreground)
-                                                            .child(page.description()),
-                                                    ),
+                                                div()
+                                                    .text_2xl()
+                                                    .font_semibold()
+                                                    .child(page.title()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(page.description()),
                                             ),
                                     )
                                     .child(content),
                             )
                             .test_support(),
-                    ),
+                    )
+                    .child(Scrollbar::vertical(&self.content_scroll)),
             )
+            .child(Self::render_footer(cx))
     }
 }
 
@@ -1157,89 +1187,50 @@ impl ProfilesEditor {
 
     fn render_profile_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let services = AppServices::global(cx);
-        let active_id = services.active_profile().id.clone();
-        let selected = self.form.as_ref().map(|form| form.profile_id.clone());
-        let profiles = services.profiles.profiles.clone();
+        let active_id = services.active_profile().id.as_str();
+        let selected = self.form.as_ref().map(|form| form.profile_id.as_str());
         let theme = cx.theme();
-        let (muted, primary, border, hover, surface, radius) = (
-            theme.muted_foreground,
-            theme.primary,
-            theme.border,
-            theme.list_hover,
-            theme.secondary,
-            theme.radius_lg,
-        );
         h_flex()
             .flex_wrap()
-            .gap_3()
-            .children(profiles.into_iter().map(|profile| {
+            .gap_2()
+            .py_2()
+            .children(services.profiles.profiles.iter().map(|profile| {
                 let id = profile.id.clone();
-                let is_selected = selected.as_deref() == Some(id.as_str());
+                let is_selected = selected == Some(id.as_str());
                 let email: SharedString = if profile.author_email.is_empty() {
                     "No author email".into()
                 } else {
                     profile.author_email.clone().into()
                 };
-                h_flex()
-                    .id(keyed_id("profile-item", id.clone()))
-                    .w(px(200.))
-                    .h(px(64.))
-                    .flex_none()
-                    .gap_3()
-                    .px_3()
-                    .rounded(radius)
-                    .cursor_pointer()
-                    .bg(surface)
-                    .when(is_selected, |this| this.border_2().border_color(primary))
-                    .when(!is_selected, |this| {
-                        this.border_1()
-                            .border_color(border)
-                            .hover(move |style| style.bg(hover))
+                Button::new(keyed_id("profile-item", id.clone()))
+                    .outline()
+                    .selected(is_selected)
+                    // The outline variant's selected fill is close to its
+                    // hover tint; the primary edge keeps selection distinct.
+                    .when(is_selected, |button| button.border_color(theme.primary))
+                    .max_w_full()
+                    .accessibility_label(profile.name.clone())
+                    .tooltip(email)
+                    .child(github::profile_avatar(profile, px(16.), cx))
+                    .child(div().min_w_0().truncate().child(profile.name.clone()))
+                    .when(id == active_id, |button| {
+                        button.child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Active"),
+                        )
                     })
-                    .child(github::profile_avatar(&profile, px(32.), cx))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .child(profile.name.clone()),
-                                    )
-                                    .when(profile.id == active_id, |this| {
-                                        this.child(
-                                            div()
-                                                .flex_none()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .child("Active"),
-                                        )
-                                    }),
-                            )
-                            .child(div().text_xs().text_color(muted).truncate().child(email)),
-                    )
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.select(id.clone(), window, cx)),
                     )
-                    .test_support()
             }))
             .child(
                 Button::new("profile-new")
                     .ghost()
                     .icon(IconName::Plus)
                     .label("New Profile")
-                    .w(px(200.))
-                    .h(px(64.))
-                    .border_1()
-                    .border_dashed()
-                    .border_color(border)
-                    .rounded(radius)
                     .on_click(cx.listener(|this, _, window, cx| this.new_profile(window, cx))),
             )
     }
@@ -1276,9 +1267,9 @@ impl ProfilesEditor {
             .into(),
         };
         let color_id = id.clone();
-        let identity = ui::card(
+        let identity = section(
             "profile-identity",
-            Some("Identity"),
+            "Identity",
             vec![
                 ui::setting_row(
                     "Profile name",
@@ -1341,6 +1332,7 @@ impl ProfilesEditor {
                     cx,
                 ),
             ],
+            cx,
         );
         let ssh_row = v_flex()
             .child(ui::setting_row(
@@ -1402,15 +1394,16 @@ impl ProfilesEditor {
                 ))
             })
             .into_any_element();
-        let keys = ui::card("profile-keys", Some("SSH"), vec![ssh_row]);
-        let signing = ui::card(
+        let keys = section("profile-keys", "SSH", vec![ssh_row], cx);
+        let signing = section(
             "profile-signing",
-            Some("Commit signing"),
-            vec![form.signing.clone().into_any_element()],
+            "Commit signing",
+            vec![div().py_2().child(form.signing.clone()).into_any_element()],
+            cx,
         );
-        let cloning = ui::card(
+        let cloning = section(
             "profile-cloning",
-            Some("Cloning"),
+            "Cloning",
             vec![ui::setting_row(
                 "Default clone folder",
                 Some(clone_label),
@@ -1436,30 +1429,44 @@ impl ProfilesEditor {
                     }),
                 cx,
             )],
+            cx,
         );
-        let github = ui::card(
+        let github = section(
             "profile-github",
-            Some("GitHub"),
-            vec![self.render_github(profile, cx).into_any_element()],
+            "GitHub",
+            vec![
+                div()
+                    .py_2()
+                    .child(self.render_github(profile, cx))
+                    .into_any_element(),
+            ],
+            cx,
         );
-        let accounts = ui::card(
+        let accounts = section(
             "profile-accounts",
-            Some("HTTPS accounts"),
-            vec![self.render_accounts(profile, cx).into_any_element()],
+            "HTTPS accounts",
+            vec![
+                div()
+                    .py_2()
+                    .child(self.render_accounts(profile, cx))
+                    .into_any_element(),
+            ],
+            cx,
         );
         v_flex()
             .id("profile-form")
             .w_full()
-            .gap_6()
+            .gap_2()
             .child(identity)
             .child(github)
             .children({
                 #[cfg(feature = "chatgpt-plan-preview")]
                 let card = Some(
-                    ui::card(
+                    section(
                         "profile-ai",
-                        Some("AI"),
+                        "AI",
                         vec![crate::chatgpt_settings::row(profile, cx).into_any_element()],
+                        cx,
                     )
                     .into_any_element(),
                 );
@@ -1694,8 +1701,13 @@ impl Render for ProfilesEditor {
         };
         v_flex()
             .w_full()
-            .gap_6()
-            .child(self.render_profile_list(cx))
+            .gap_2()
+            .child(section(
+                "profile-picker",
+                "All profiles",
+                vec![self.render_profile_list(cx).into_any_element()],
+                cx,
+            ))
             .child(form)
     }
 }
@@ -2041,8 +2053,38 @@ pub(crate) mod ui_tests {
             (handle, view)
         });
 
-        click_when_shown(cx, handle, keyed_id("settings-nav", "appearance")).await;
-        click_when_shown(cx, handle, keyed_id("theme-tile", "light")).await;
+        cx.wait_for(handle, TIMEOUT, |window, _| {
+            window
+                .try_find(keyed_id("settings-nav", "appearance"))
+                .is_some()
+        })
+        .await;
+        // Both the page buttons and the theme tiles are reachable by keyboard.
+        let tab_to_and_press =
+            |id: ElementId, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+                // Window chrome may contribute tab stops before the target.
+                for _ in 0..20 {
+                    window.press("tab", cx);
+                    if window.find(id.clone()).focused() == Some(true) {
+                        break;
+                    }
+                }
+                assert_eq!(window.find(id).focused(), Some(true));
+                window.press("enter", cx);
+            };
+        cx.update_window(handle, |_, window, cx| {
+            tab_to_and_press(keyed_id("settings-nav", "appearance"), window, cx)
+        })
+        .unwrap();
+        assert_eq!(
+            cx.update(|cx| view.read(cx).page()),
+            SettingsPage::Appearance
+        );
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            tab_to_and_press(keyed_id("theme-tile", "light"), window, cx)
+        })
+        .unwrap();
         assert_eq!(
             cx.update(|cx| AppServices::global(cx).settings.appearance),
             Appearance::Light
@@ -2079,6 +2121,16 @@ pub(crate) mod ui_tests {
             cx.update(|cx| view.read(cx).page()),
             SettingsPage::Shortcuts
         );
+        // Switching pages starts at the top, not where Profiles was scrolled to.
+        click_when_shown(cx, handle, keyed_id("settings-nav", "profiles")).await;
+        cx.wait_for(handle, TIMEOUT, |window, _| {
+            window.try_find("profile-name").is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, _| {
+            assert!(window.find("profile-name").visible());
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
