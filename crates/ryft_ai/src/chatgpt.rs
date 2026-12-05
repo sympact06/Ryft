@@ -278,15 +278,11 @@ impl SignIn {
                         .and_then(|request| self.parse_callback(&request));
                     let mut reply = || -> std::io::Result<()> {
                         stream.set_write_timeout(Some(Duration::from_millis(100)))?;
-                        let (status, text) = if callback.is_some() {
-                            ("200 OK", "Return to Ryft to see the sign-in result.")
-                        } else {
-                            ("400 Bad Request", "This sign-in callback is not valid.")
-                        };
+                        let (status, page) = callback_page(callback.as_ref());
                         write!(
                             stream,
-                            "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}",
-                            text.len()
+                            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{page}",
+                            page.len()
                         )
                     };
                     // Closing the browser must not invalidate an authenticated callback.
@@ -376,6 +372,40 @@ impl SignIn {
 struct Grant {
     code: String,
     client_id: String,
+}
+
+/// The browser's view of a callback. Ryft exchanges the code only after this
+/// reply, so an accepted callback can't promise the sign-in succeeded.
+fn callback_page(callback: Option<&Result<Grant, AiError>>) -> (&'static str, String) {
+    let (status, state, label, title, message) = match callback {
+        Some(Ok(_)) => (
+            "200 OK",
+            "",
+            "Approved in ChatGPT",
+            "Return to Ryft",
+            "Ryft is finishing your sign-in. You can close this tab.",
+        ),
+        Some(Err(_)) => (
+            "200 OK",
+            "failed",
+            "Sign-in didn’t complete",
+            "Return to Ryft",
+            "ChatGPT didn’t grant access. Close this tab and try again from Ryft.",
+        ),
+        None => (
+            "400 Bad Request",
+            "failed",
+            "Link not valid",
+            "This sign-in link isn’t valid",
+            "Start signing in to ChatGPT again from Ryft.",
+        ),
+    };
+    let page = include_str!("chatgpt/callback.html")
+        .replace("{{state}}", state)
+        .replace("{{status}}", label)
+        .replace("{{title}}", title)
+        .replace("{{message}}", message);
+    (status, page)
 }
 
 fn read_callback(
