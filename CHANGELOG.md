@@ -2,6 +2,26 @@
 
 Ryft's changes in each release, written by script/changelog.sh from the commit history. Ryft shows them in What's New.
 
+## 0.2.0 - 2026-12-05
+
+### New
+
+- Commit and push from a terminal or a coding agent with the ryft command
+- Install the ryft command with Ryft on Windows and with Homebrew
+- Add Settings → Command Line for the ryft command and coding agents
+
+### Changed
+
+- Make the ChatGPT sign-in page in the browser match Ryft
+- Redesign Settings with page buttons above one scrolling page
+
+### Fixed
+
+- Fix ChatGPT sign-in on Windows for large sessions
+- Round the corners of the theme previews inside their frame
+- Keep theme preview labels aligned when one is selected
+- Let the keyboard reach the theme previews
+
 ## 0.1.10 - 2026-12-04
 
 ### New
