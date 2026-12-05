@@ -190,8 +190,12 @@ pub fn theme_tiles(
 ) -> impl IntoElement {
     let on_select = Rc::new(on_select);
     let theme = cx.theme();
+    // Every frame has the same border width, so selecting a tile moves
+    // neither it nor its label.
+    let frame_border = px(2.);
     let radius = theme.radius_lg;
-    let half = |palette: &TilePalette, offset: Pixels, inner_radius: Pixels| {
+    let inner_radius = (radius - frame_border).max(Pixels::ZERO);
+    let half = |palette: &TilePalette, offset: Pixels| {
         div()
             .w(relative(0.5))
             .h_full()
@@ -206,18 +210,16 @@ pub fn theme_tiles(
     h_flex()
         .gap_3()
         .children(tiles.into_iter().map(|(appearance, key, label)| {
-            let is_selected = appearance == selected;
-            let frame_border = if is_selected { px(2.) } else { px(1.) };
-            let inner_radius = (radius - frame_border).max(Pixels::ZERO);
             let drawing = match appearance {
                 Appearance::Dark => tile_drawing(&DARK_TILE, inner_radius),
                 Appearance::Light => tile_drawing(&LIGHT_TILE, inner_radius),
                 Appearance::System => h_flex()
                     .w(TILE_WIDTH)
                     .h(TILE_HEIGHT)
-                    .child(half(&DARK_TILE, px(0.), inner_radius))
-                    .child(half(&LIGHT_TILE, -TILE_WIDTH / 2., inner_radius)),
+                    .child(half(&DARK_TILE, px(0.)))
+                    .child(half(&LIGHT_TILE, -TILE_WIDTH / 2.)),
             };
+            let is_selected = appearance == selected;
             let on_select = on_select.clone();
             v_flex()
                 .id(keyed_id("theme-tile", key))
@@ -227,11 +229,11 @@ pub fn theme_tiles(
                 .child(
                     div()
                         .rounded(radius)
-                        .when(is_selected, |this| {
-                            this.border_2().border_color(theme.primary)
-                        })
-                        .when(!is_selected, |this| {
-                            this.border_1().border_color(theme.border)
+                        .border_2()
+                        .border_color(if is_selected {
+                            theme.primary
+                        } else {
+                            theme.border
                         })
                         .child(drawing),
                 )
