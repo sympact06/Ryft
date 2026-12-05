@@ -25,7 +25,7 @@
 //! assistant; unset: setup counts as completed),
 //! RYFT_SCREENSHOT_SIGN_IN (set: the workspace opens on the Ryft sign-in
 //! screen; unset: a signed-in account is assumed),
-//! RYFT_SCREENSHOT_WINDOW=general|appearance|git|profiles|shortcuts (that
+//! RYFT_SCREENSHOT_WINDOW=general|appearance|git|profiles|command-line|shortcuts (that
 //! Settings page), `about` (the About window) or `whats-new` (What's New
 //! as after an update, with the newest release) instead of the workspace.
 
@@ -229,6 +229,7 @@ fn main() {
         Some("git") => Some(SettingsPage::Git),
         Some("profiles") => Some(SettingsPage::Profiles),
         Some("shortcuts") => Some(SettingsPage::Shortcuts),
+        Some("command-line") => Some(SettingsPage::CommandLine),
         _ => None,
     };
     let handle: AnyWindowHandle = match (settings_page, window.as_deref()) {

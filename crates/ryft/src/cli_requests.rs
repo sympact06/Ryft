@@ -120,6 +120,26 @@ pub fn start(cx: &mut App) {
     .detach();
 }
 
+/// The agent approvals remembered until Ryft quits, sorted for display.
+pub(crate) fn trusted(cx: &App) -> Vec<Trust> {
+    let mut trusted: Vec<Trust> = cx
+        .try_global::<Session>()
+        .map(|session| session.trusted.iter().cloned().collect())
+        .unwrap_or_default();
+    trusted.sort_by(|a, b| {
+        (&a.agent, &a.workdir, a.action as u8).cmp(&(&b.agent, &b.workdir, b.action as u8))
+    });
+    trusted
+}
+
+pub(crate) fn revoke(trust: &Trust, cx: &mut App) {
+    cx.default_global::<Session>().trusted.remove(trust);
+}
+
+pub(crate) fn forget_trusted(cx: &mut App) {
+    cx.default_global::<Session>().trusted.clear();
+}
+
 /// Answers one command line request.
 pub fn handle(caller: Caller, call: Call, cx: &mut App) -> Task<Response> {
     let session = cx.default_global::<Session>();
@@ -1672,7 +1692,9 @@ mod tests {
         repo.write("a.txt", "five\n").unwrap();
         repo.git(&["add", "a.txt"]).unwrap();
         cx.update(|cx| {
-            cx.default_global::<super::Session>().trusted.clear();
+            for trust in super::trusted(cx) {
+                super::revoke(&trust, cx);
+            }
             AppServices::update_settings(cx, |settings| settings.ask_terminal_commands = true);
         });
         let answer =

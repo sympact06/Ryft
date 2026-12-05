@@ -25,7 +25,7 @@ use ryft_config::{DiffInlineHighlight, DiffLayout, HttpsAccount, Profile, Secret
 use ryft_telemetry::event::View;
 
 use crate::{
-    ResultExt as _,
+    ResultExt as _, cli_install,
     dialogs::{self, Confirmation, dialog_buttons, focus_once},
     github, keyed_id,
     profile::{self, find_profile, update_profile},
@@ -43,14 +43,16 @@ pub enum SettingsPage {
     Appearance,
     Git,
     Profiles,
+    CommandLine,
     Shortcuts,
 }
 
-const PAGES: [SettingsPage; 5] = [
+const PAGES: [SettingsPage; 6] = [
     SettingsPage::General,
     SettingsPage::Appearance,
     SettingsPage::Git,
     SettingsPage::Profiles,
+    SettingsPage::CommandLine,
     SettingsPage::Shortcuts,
 ];
 
@@ -61,6 +63,9 @@ impl SettingsPage {
             SettingsPage::Appearance => View::SettingsAppearance,
             SettingsPage::Git => View::SettingsGit,
             SettingsPage::Profiles => View::SettingsProfiles,
+            // Reported as General until the website's allowlist knows a
+            // view for this page; it rejects batches with unknown values.
+            SettingsPage::CommandLine => View::SettingsGeneral,
             SettingsPage::Shortcuts => View::SettingsShortcuts,
         }
     }
@@ -71,6 +76,7 @@ impl SettingsPage {
             SettingsPage::Appearance => "appearance",
             SettingsPage::Git => "git",
             SettingsPage::Profiles => "profiles",
+            SettingsPage::CommandLine => "command-line",
             SettingsPage::Shortcuts => "shortcuts",
         }
     }
@@ -81,6 +87,7 @@ impl SettingsPage {
             SettingsPage::Appearance => "Appearance",
             SettingsPage::Git => "Git",
             SettingsPage::Profiles => "Profiles",
+            SettingsPage::CommandLine => "Command Line",
             SettingsPage::Shortcuts => "Shortcuts",
         }
     }
@@ -91,6 +98,9 @@ impl SettingsPage {
             SettingsPage::Appearance => "Theme, text size, diffs and the commit graph.",
             SettingsPage::Git => "Defaults for Git operations across your repositories.",
             SettingsPage::Profiles => "Keep commit identities and credentials separate.",
+            SettingsPage::CommandLine => {
+                "The ryft command, and coding agents that commit and push through it."
+            }
             SettingsPage::Shortcuts => "Shortcuts are grouped by where they work.",
         }
     }
@@ -101,6 +111,7 @@ impl SettingsPage {
             SettingsPage::Appearance => IconName::Palette,
             SettingsPage::Git => IconName::GitBranch,
             SettingsPage::Profiles => IconName::Users,
+            SettingsPage::CommandLine => IconName::SquareTerminal,
             SettingsPage::Shortcuts => IconName::Keyboard,
         }
     }
@@ -153,6 +164,9 @@ pub struct SettingsView {
 impl SettingsView {
     pub fn new(page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) -> Self {
         crate::telemetry::view_opened(page.telemetry_view(), cx);
+        if page == SettingsPage::CommandLine {
+            refresh_command_line(cx);
+        }
         window.set_window_title("Ryft Settings");
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -228,6 +242,9 @@ impl SettingsView {
     fn set_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
         if self.page != page {
             crate::telemetry::view_opened(page.telemetry_view(), cx);
+            if page == SettingsPage::CommandLine {
+                refresh_command_line(cx);
+            }
             self.page = page;
             self.content_scroll.set_offset(Point::default());
             cx.notify();
@@ -800,6 +817,494 @@ fn updates_section(status: &UpdateStatus, check_for_updates: bool, cx: &App) -> 
     .into_any_element()
 }
 
+/// What Settings knows about the `ryft` command, checked in the background
+/// because reading the login shell's PATH takes a moment.
+#[derive(Default)]
+struct CommandLineSetup {
+    state: Option<cli_install::CliState>,
+    path: Option<std::ffi::OsString>,
+    checking: bool,
+    /// Lists the agents Ryft didn't find on this computer too.
+    show_all_agents: bool,
+    _task: Option<Task<()>>,
+}
+
+impl Global for CommandLineSetup {}
+
+fn home_directory() -> PathBuf {
+    std::env::home_dir().unwrap_or_default()
+}
+
+fn refresh_command_line(cx: &mut App) {
+    if cx.default_global::<CommandLineSetup>().checking {
+        return;
+    }
+    cx.global_mut::<CommandLineSetup>().checking = true;
+    let task = cx.spawn(async move |cx| {
+        let (path, state) = cx
+            .background_executor()
+            .spawn(async move {
+                let path = cli_install::search_path();
+                let state = cli_install::check(path.as_ref(), &home_directory());
+                (path, state)
+            })
+            .await;
+        cx.update(|cx| {
+            let setup = cx.global_mut::<CommandLineSetup>();
+            setup.state = Some(state);
+            setup.path = path;
+            setup.checking = false;
+            cx.refresh_windows();
+        });
+    });
+    cx.global_mut::<CommandLineSetup>()._task = Some(task);
+}
+
+/// Runs `work` off the main thread, then shows its message in `window` and
+/// checks the command again.
+fn run_setup(
+    window: &mut Window,
+    cx: &mut App,
+    work: impl FnOnce(Option<std::ffi::OsString>) -> Result<String, String> + Send + 'static,
+) {
+    let handle = window.window_handle();
+    let path = cx.default_global::<CommandLineSetup>().path.clone();
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move { work(path) })
+            .await;
+        cx.update(|cx| {
+            handle
+                .update(cx, |_, window, cx| {
+                    let notification = match result {
+                        Ok(message) => Notification::success(message),
+                        Err(message) => Notification::error(message).autohide(false),
+                    };
+                    window.push_notification(notification, cx);
+                })
+                .log_err();
+            refresh_command_line(cx);
+        });
+    })
+    .detach();
+}
+
+fn command_line_page(cx: &mut Context<SettingsView>) -> AnyElement {
+    let settings = AppServices::global(cx).settings.clone();
+    let setup = cx.default_global::<CommandLineSetup>();
+    let state = setup.state.clone();
+    let checking = setup.checking;
+    v_flex()
+        .gap_2()
+        .child(command_card(
+            state.as_ref(),
+            checking,
+            settings.ask_terminal_commands,
+            cx,
+        ))
+        .child(agents_card(state.as_ref(), settings.allow_agents, cx))
+        .children(trusted_card(cx))
+        .children(repository_profiles_card(cx))
+        .into_any_element()
+}
+
+/// The repositories "Always use this profile" was chosen for.
+fn repository_profiles_card(cx: &App) -> Option<AnyElement> {
+    let services = AppServices::global(cx);
+    let rows: Vec<AnyElement> = services
+        .state
+        .repository_profiles
+        .iter()
+        .enumerate()
+        .map(|(ix, (path, profile_id))| {
+            let profile = services
+                .profiles
+                .find(profile_id)
+                .map_or("a deleted profile".to_string(), |profile| {
+                    profile.name.clone()
+                });
+            let name = std::path::Path::new(path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.clone());
+            let key = path.clone();
+            ui::setting_row(
+                format!("{name} uses {profile}"),
+                Some(path.clone().into()),
+                Button::new(("settings-forget-repository-profile", ix))
+                    .ghost()
+                    .small()
+                    .label("Forget")
+                    .on_click(move |_, _, cx| {
+                        let key = key.clone();
+                        AppServices::update_state(cx, |state| {
+                            state.repository_profiles.remove(&key);
+                        })
+                    }),
+                cx,
+            )
+            .into_any_element()
+        })
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    Some(
+        section(
+            "settings-repository-profiles",
+            "Profiles chosen for repositories",
+            rows,
+            cx,
+        )
+        .into_any_element(),
+    )
+}
+
+fn command_card(
+    state: Option<&cli_install::CliState>,
+    checking: bool,
+    ask_terminal: bool,
+    cx: &App,
+) -> AnyElement {
+    use cli_install::CliState;
+    let (description, button): (String, Option<&'static str>) = match state {
+        None => ("Checking…".into(), None),
+        Some(CliState::Installed(path)) => (
+            format!(
+                "Installed at {}. Try ryft status in a repository.",
+                path.display()
+            ),
+            None,
+        ),
+        Some(CliState::NotOnPath(path)) => (
+            format!(
+                "Installed at {}, but new terminals don't find it yet.",
+                path.display()
+            ),
+            Some("Add to PATH"),
+        ),
+        Some(CliState::Shadowed(path)) => (
+            format!(
+                "Another ryft at {} comes first on PATH and doesn't run this Ryft.",
+                path.display()
+            ),
+            Some("Repair"),
+        ),
+        Some(CliState::Missing) => (
+            if cfg!(windows) {
+                "Not installed.".to_string()
+            } else {
+                "Not installed. Ryft links it into ~/.local/bin and adds that folder to PATH."
+                    .to_string()
+            },
+            Some("Install"),
+        ),
+        Some(CliState::Unavailable(reason)) => (reason.clone(), None),
+    };
+    let action = match button {
+        Some(label) => Button::new("settings-install-cli")
+            .primary()
+            .small()
+            .label(label)
+            .disabled(checking)
+            .on_click(|_, window, cx| {
+                run_setup(window, cx, |path| {
+                    cli_install::install(path.as_ref(), &home_directory())
+                })
+            })
+            .into_any_element(),
+        None if checking => Spinner::new().small().into_any_element(),
+        None => Button::new("settings-check-cli")
+            .ghost()
+            .small()
+            .label("Check Again")
+            .on_click(|_, _, cx| refresh_command_line(cx))
+            .into_any_element(),
+    };
+    section(
+        "settings-command-line",
+        "Command line",
+        vec![
+            ui::setting_row("ryft command", Some(description.into()), action, cx),
+            ui::setting_row(
+                "Ask before terminal commands",
+                Some(
+                    "Show the approval dialog for commits and pushes you type in a terminal too, not only for coding agents."
+                        .into(),
+                ),
+                Switch::new("settings-ask-terminal")
+                    .checked(ask_terminal)
+                    .on_change(|checked: &bool, _, cx| {
+                        let checked = *checked;
+                        AppServices::update_settings(cx, |settings| {
+                            settings.ask_terminal_commands = checked
+                        })
+                    }),
+                cx,
+            ),
+        ],
+        cx,
+    )
+    .into_any_element()
+}
+
+fn agents_card(state: Option<&cli_install::CliState>, allow_agents: bool, cx: &App) -> AnyElement {
+    use cli_install::SkillState;
+    let home = home_directory();
+    let mut rows = vec![ui::setting_row(
+        "Allow coding agents",
+        Some(
+            "Agents can commit and push with the ryft command, with your profile and signing. You approve each request in Ryft."
+                .into(),
+        ),
+        Switch::new("settings-allow-agents")
+            .checked(allow_agents)
+            .on_change(|checked: &bool, _, cx| {
+                let checked = *checked;
+                if !checked {
+                    crate::cli_requests::forget_trusted(cx);
+                }
+                AppServices::update_settings(cx, |settings| settings.allow_agents = checked)
+            }),
+        cx,
+    )];
+    let Some(state) = state else {
+        return section("settings-agents", "Coding agents", rows, cx).into_any_element();
+    };
+    let command = cli_install::command_for_skill(state);
+    let (found, missing): (Vec<_>, Vec<_>) = cli_install::AGENTS
+        .iter()
+        .partition(|agent| agent.is_installed(&home));
+    let show_all = cx
+        .try_global::<CommandLineSetup>()
+        .is_some_and(|setup| setup.show_all_agents);
+    let to_set_up: Vec<PathBuf> = found
+        .iter()
+        .map(|agent| agent.skill_path(&home))
+        .filter(|path| {
+            matches!(
+                cli_install::skill_state(path, &command),
+                SkillState::Missing | SkillState::Outdated
+            )
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    rows.extend(
+        found
+            .iter()
+            .map(|agent| agent_row(agent, true, &home, &command, cx)),
+    );
+    if !missing.is_empty() {
+        rows.push(ui::setting_row(
+            if show_all {
+                format!("{} agents not found", missing.len())
+            } else {
+                format!("{} more agents", missing.len())
+            },
+            Some(if show_all {
+                "Ryft found none of their folders; a skill set up now is ready when you install one."
+                    .into()
+            } else {
+                missing
+                    .iter()
+                    .map(|agent| agent.name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+                    .into()
+            }),
+            Button::new("settings-agents-show-all")
+                .ghost()
+                .small()
+                .icon(if show_all {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                })
+                .label(if show_all { "Show Less" } else { "Show All" })
+                .on_click(|_, _, cx| {
+                    let setup = cx.default_global::<CommandLineSetup>();
+                    setup.show_all_agents = !setup.show_all_agents;
+                    cx.refresh_windows();
+                }),
+            cx,
+        ));
+    }
+    if show_all {
+        rows.extend(
+            missing
+                .iter()
+                .map(|agent| agent_row(agent, false, &home, &command, cx)),
+        );
+    }
+    if to_set_up.len() > 1 {
+        let command = command.clone();
+        rows.push(ui::setting_row(
+            "All agents",
+            Some(
+                format!(
+                    "Set up the {} skill files these agents read.",
+                    to_set_up.len()
+                )
+                .into(),
+            ),
+            Button::new("settings-agents-set-up-all")
+                .primary()
+                .small()
+                .label("Set Up All")
+                .on_click(move |_, window, cx| {
+                    let (command, paths) = (command.clone(), to_set_up.clone());
+                    run_setup(window, cx, move |_| {
+                        for path in &paths {
+                            cli_install::write_skill(path, &command)?;
+                        }
+                        Ok("Every coding agent found now commits through Ryft.".into())
+                    })
+                }),
+            cx,
+        ));
+    }
+    let text = cli_install::skill_text(&command);
+    rows.push(ui::setting_row(
+        if found.is_empty() {
+            "No coding agents found"
+        } else {
+            "Other agents"
+        },
+        Some("Copy the instructions into an agent's AGENTS.md or rules.".into()),
+        Button::new("settings-copy-agent-instructions")
+            .ghost()
+            .small()
+            .label("Copy Instructions")
+            .on_click(move |_, window, cx| {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
+                window.push_notification(Notification::success("Copied the instructions"), cx);
+            }),
+        cx,
+    ));
+    section("settings-agents", "Coding agents", rows, cx).into_any_element()
+}
+
+/// An agent's row in Coding agents: whether it has the skill, and the button
+/// that sets it up, updates it or removes it.
+fn agent_row(
+    agent: &'static cli_install::Agent,
+    installed: bool,
+    home: &std::path::Path,
+    command: &str,
+    cx: &App,
+) -> AnyElement {
+    use cli_install::SkillState;
+    let path = agent.skill_path(home);
+    let shown = path
+        .strip_prefix(home)
+        .map(|relative| format!("~/{}", relative.display()))
+        .unwrap_or_else(|_| path.display().to_string());
+    let skill = cli_install::skill_state(&path, command);
+    let description = match skill {
+        SkillState::Current => format!("Knows to commit through Ryft ({shown})."),
+        SkillState::Outdated => format!("The Ryft skill at {shown} is out of date."),
+        SkillState::Custom => {
+            format!("A ryft skill you edited or wrote is at {shown}; Ryft leaves it alone.")
+        }
+        SkillState::Missing if installed => {
+            "Not set up: it still commits with git directly.".into()
+        }
+        SkillState::Missing => format!("Not found on this computer. Set Up writes {shown}."),
+    };
+    let (command, path) = (command.to_string(), path.clone());
+    let button = match skill {
+        SkillState::Missing | SkillState::Outdated => Some(
+            Button::new(keyed_id("settings-agent-skill", agent.id))
+                .outline()
+                .small()
+                .label(if skill == SkillState::Missing {
+                    "Set Up"
+                } else {
+                    "Update"
+                })
+                .on_click(move |_, window, cx| {
+                    let (command, path) = (command.clone(), path.clone());
+                    run_setup(window, cx, move |_| {
+                        cli_install::write_skill(&path, &command)
+                            .map(|()| format!("Installed the Ryft skill at {}.", path.display()))
+                    })
+                }),
+        ),
+        SkillState::Current => Some(
+            Button::new(keyed_id("settings-agent-skill", agent.id))
+                .ghost()
+                .small()
+                .label("Remove")
+                .on_click(move |_, window, cx| {
+                    let path = path.clone();
+                    run_setup(window, cx, move |_| {
+                        cli_install::remove_skill(&path)
+                            .map(|()| format!("Removed the Ryft skill from {}.", path.display()))
+                    })
+                }),
+        ),
+        SkillState::Custom => None,
+    };
+    ui::setting_row(
+        agent.name,
+        Some(description.into()),
+        match button {
+            Some(button) => button.into_any_element(),
+            None => div().into_any_element(),
+        },
+        cx,
+    )
+}
+
+fn trusted_card(cx: &App) -> Option<AnyElement> {
+    let trusted = crate::cli_requests::trusted(cx);
+    if trusted.is_empty() {
+        return None;
+    }
+    let rows = trusted
+        .into_iter()
+        .enumerate()
+        .map(|(ix, trust)| {
+            let repository = trust
+                .workdir
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| trust.workdir.display().to_string());
+            let action = match trust.action {
+                crate::cli_requests::Action::Commit => "commit to",
+                crate::cli_requests::Action::Push => "push",
+            };
+            ui::setting_row(
+                format!(
+                    "{} may {action} {repository}",
+                    crate::cli::agent_display_name(&trust.agent)
+                ),
+                Some(trust.workdir.display().to_string().into()),
+                Button::new(("settings-revoke-trust", ix))
+                    .ghost()
+                    .small()
+                    .label("Revoke")
+                    .on_click(move |_, window, cx| {
+                        crate::cli_requests::revoke(&trust, cx);
+                        window.refresh();
+                    }),
+                cx,
+            )
+        })
+        .collect();
+    Some(
+        section(
+            "settings-trusted-agents",
+            "Allowed without asking until Ryft quits",
+            rows,
+            cx,
+        )
+        .into_any_element(),
+    )
+}
+
 fn privacy_section(telemetry: bool, cx: &App) -> AnyElement {
     let blocked = crate::telemetry::blocker(cx).is_some();
     section(
@@ -856,6 +1361,7 @@ impl Render for SettingsView {
             SettingsPage::Appearance => self.render_appearance(cx),
             SettingsPage::Git => self.render_git(cx),
             SettingsPage::Profiles => self.profiles.clone().into_any_element(),
+            SettingsPage::CommandLine => command_line_page(cx),
             SettingsPage::Shortcuts => self.render_shortcuts(window, cx),
         };
         v_flex()
