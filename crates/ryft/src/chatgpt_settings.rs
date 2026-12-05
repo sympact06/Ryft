@@ -785,11 +785,7 @@ pub(crate) fn remove_profile(profile: &Profile, window: &mut Window, cx: &mut Ap
                     warning = Some("Remote ChatGPT revocation was not confirmed.")
                 }
                 Ok(false) => {}
-                Err(_) => {
-                    warning = Some(
-                        "Some ChatGPT credentials could not be removed from the system keychain.",
-                    )
-                }
+                Err(_) => warning = Some("Ryft couldn’t remove some saved ChatGPT credentials."),
             }
         }
         warning

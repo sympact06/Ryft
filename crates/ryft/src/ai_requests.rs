@@ -33,6 +33,7 @@ pub(crate) fn draft_failure(error: AiError) -> SharedString {
     tracing::debug!(error = %error, "ChatGPT draft generation failed");
     match error.category {
         ErrorCategory::Authentication => "Sign in again to ChatGPT in Settings → Profiles.",
+        ErrorCategory::Storage => "Ryft couldn’t access local storage for this ChatGPT account.",
         ErrorCategory::Permission => "This ChatGPT account can’t generate drafts.",
         ErrorCategory::Limit => {
             "ChatGPT’s usage limit was reached. Check Manage usage in Settings."

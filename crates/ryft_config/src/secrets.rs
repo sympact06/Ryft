@@ -1,6 +1,12 @@
+#[cfg(windows)]
+mod windows;
+
 use std::{collections::HashMap, sync::Mutex};
 
 use crate::ConfigError;
+
+#[cfg(windows)]
+pub use windows::WindowsProtectedSecretStore;
 
 const KEYCHAIN_SERVICE: &str = "dev.ryft.Ryft";
 
@@ -8,6 +14,11 @@ pub trait SecretStore: Send + Sync {
     fn get(&self, key: &SecretKey) -> Result<Option<String>, ConfigError>;
     fn set(&self, key: &SecretKey, secret: &str) -> Result<(), ConfigError>;
     fn delete(&self, key: &SecretKey) -> Result<(), ConfigError>;
+
+    /// Remove any old backing-store copy when signing out but retaining registration metadata.
+    fn delete_legacy(&self, _key: &SecretKey) -> Result<(), ConfigError> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

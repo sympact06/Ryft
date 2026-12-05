@@ -346,6 +346,11 @@ pub fn run_app(path: Option<PathBuf>) {
             let (services, warnings) = AppServices::load(config, secrets);
             #[cfg(feature = "chatgpt-plan-preview")]
             let services = AppServices {
+                #[cfg(windows)]
+                ai_chatgpt_secrets: Arc::new(ryft_config::WindowsProtectedSecretStore::new(
+                    services.config.directory().join("chatgpt-sessions"),
+                )),
+                #[cfg(not(windows))]
                 ai_chatgpt_secrets: Arc::new(KeyringSecretStore),
                 ..services
             };

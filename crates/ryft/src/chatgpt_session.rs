@@ -40,14 +40,14 @@ impl Sessions {
     ) -> Result<Session<'_>, AiError> {
         let uuid = Uuid::parse_str(registration).map_err(|_| ErrorCategory::InvalidResponse)?;
         let registration = uuid.hyphenated().to_string();
-        fs::create_dir_all(&self.directory).map_err(|_| ErrorCategory::Rejected)?;
+        fs::create_dir_all(&self.directory).map_err(|_| ErrorCategory::Storage)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(self.directory.join(format!("{registration}.lock")))
-            .map_err(|_| ErrorCategory::Rejected)?;
+            .map_err(|_| ErrorCategory::Storage)?;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if cancelled.load(Ordering::Acquire) {
@@ -58,8 +58,7 @@ impl Sessions {
                 Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(20));
                 }
-                Err(TryLockError::WouldBlock) => return Err(ErrorCategory::Timeout.into()),
-                Err(TryLockError::Error(_)) => return Err(ErrorCategory::Rejected.into()),
+                Err(_) => return Err(ErrorCategory::Storage.into()),
             }
         }
         Ok(Session {
@@ -85,10 +84,8 @@ impl Session<'_> {
         self.sessions
             .store
             .get(&self.key)
-            .map_err(|_| ErrorCategory::Authentication)?
-            .map(|record| {
-                serde_json::from_str(&record).map_err(|_| ErrorCategory::InvalidResponse.into())
-            })
+            .map_err(|_| ErrorCategory::Storage)?
+            .map(|record| serde_json::from_str(&record).map_err(|_| ErrorCategory::Storage.into()))
             .transpose()
     }
 
@@ -97,7 +94,7 @@ impl Session<'_> {
         self.sessions
             .store
             .set(&self.key, &record)
-            .map_err(|_| ErrorCategory::Authentication.into())
+            .map_err(|_| ErrorCategory::Storage.into())
     }
 
     pub(crate) fn current(&self, cancelled: &AtomicBool) -> Result<Account, AiError> {
@@ -117,19 +114,29 @@ impl Session<'_> {
     /// Local removal is independent of the revocation result. A profile
     /// deletion also drops the retained client mapping.
     pub(crate) fn disconnect(&self, forget: bool) -> Result<bool, AiError> {
+        if forget {
+            let confirmed = match self.read() {
+                Ok(Some(account)) => chatgpt::revoke(&self.sessions.client, &account).is_ok(),
+                Ok(None) => true,
+                Err(_) => false,
+            };
+            self.sessions
+                .store
+                .delete(&self.key)
+                .map_err(|_| ErrorCategory::Storage)?;
+            return Ok(confirmed);
+        }
+
         let Some(mut account) = self.read()? else {
             return Ok(true);
         };
         let confirmed = chatgpt::revoke(&self.sessions.client, &account).is_ok();
-        if forget {
-            self.sessions
-                .store
-                .delete(&self.key)
-                .map_err(|_| ErrorCategory::Authentication)?;
-        } else {
-            account.clear_session();
-            self.write(&account)?;
-        }
+        account.clear_session();
+        self.write(&account)?;
+        self.sessions
+            .store
+            .delete_legacy(&self.key)
+            .map_err(|_| ErrorCategory::Storage)?;
         Ok(confirmed)
     }
 }
@@ -139,6 +146,24 @@ mod tests {
     use ryft_config::MemorySecretStore;
 
     use super::*;
+
+    #[test]
+    fn forgetting_an_unreadable_session_removes_it_without_claiming_revocation() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemorySecretStore::default());
+        let sessions = Sessions::new(directory.path(), store.clone(), Client::default());
+        let session = sessions
+            .lock(
+                "profile",
+                &Uuid::new_v4().to_string(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        store.set(&session.key, "corrupt record").unwrap();
+
+        assert!(!session.disconnect(true).unwrap());
+        assert_eq!(store.get(&session.key).unwrap(), None);
+    }
 
     #[test]
     fn registration_lock_never_waits_after_cancel_or_blocks_another_account() {

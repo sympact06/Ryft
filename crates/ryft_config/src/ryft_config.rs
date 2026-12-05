@@ -10,6 +10,8 @@ use std::{
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+#[cfg(windows)]
+pub use secrets::WindowsProtectedSecretStore;
 pub use secrets::{
     CachedSecretStore, KeyringSecretStore, MemorySecretStore, SecretKey, SecretStore,
 };

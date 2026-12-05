@@ -183,6 +183,7 @@ pub enum ErrorCategory {
     Connection,
     Timeout,
     Authentication,
+    Storage,
     Permission,
     Limit,
     Unavailable,
@@ -201,6 +202,7 @@ impl ErrorCategory {
             Self::Connection => "connection",
             Self::Timeout => "timeout",
             Self::Authentication => "authentication",
+            Self::Storage => "storage",
             Self::Permission => "permission",
             Self::Limit => "limit",
             Self::Unavailable => "unavailable",
@@ -299,6 +301,9 @@ impl fmt::Display for AiError {
             ErrorCategory::Connection => "Could not reach the AI provider.",
             ErrorCategory::Timeout => "The AI provider did not respond in time.",
             ErrorCategory::Authentication => "The AI provider did not accept these credentials.",
+            ErrorCategory::Storage => {
+                "Ryft couldn’t access local storage for this ChatGPT account."
+            }
             ErrorCategory::Permission => {
                 "This account or workspace is not permitted to make this request."
             }
