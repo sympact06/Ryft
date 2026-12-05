@@ -631,6 +631,8 @@ pub fn settings_changed(old: &Settings, new: &Settings, cx: &mut App) {
         terminal_app,
         telemetry,
         chatgpt_host_id: _,
+        allow_agents: _,
+        ask_terminal_commands: _,
     } = new;
     if old.telemetry && !telemetry {
         // The change itself isn't recorded: it would only be wiped.

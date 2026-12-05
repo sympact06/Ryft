@@ -233,6 +233,9 @@ pub struct AppState {
     /// sent before that.
     pub telemetry_notice_seen: bool,
     pub chatgpt_plan_notice_seen: bool,
+    /// The profile the `ryft` command commits and pushes with in a
+    /// worktree, by worktree path, chosen with "Always use this profile".
+    pub repository_profiles: BTreeMap<String, String>,
 }
 
 /// One profile's tabs.
@@ -263,6 +266,7 @@ impl Default for AppState {
             telemetry_id: None,
             telemetry_notice_seen: false,
             chatgpt_plan_notice_seen: false,
+            repository_profiles: BTreeMap::new(),
         }
     }
 }
@@ -349,6 +353,11 @@ pub struct Settings {
     pub telemetry: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chatgpt_host_id: Option<String>,
+    /// Coding agents may ask Ryft to commit and push with the `ryft`
+    /// command, after the user approves each request.
+    pub allow_agents: bool,
+    /// Ask in Ryft before commits and pushes typed in a terminal too.
+    pub ask_terminal_commands: bool,
 }
 
 impl Default for Settings {
@@ -371,6 +380,8 @@ impl Default for Settings {
             terminal_app: None,
             telemetry: true,
             chatgpt_host_id: None,
+            allow_agents: false,
+            ask_terminal_commands: false,
         }
     }
 }

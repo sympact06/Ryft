@@ -330,44 +330,62 @@ fn take_loaded<T: Default>(
     }
 }
 
-pub fn run_app(path: Option<PathBuf>) {
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            let mut startup_warnings = Vec::new();
-            let config = ConfigStore::open_default().unwrap_or_else(|error| {
-                startup_warnings.push(format!(
-                    "{error}. Settings won't be saved between sessions."
-                ));
-                ConfigStore::at(std::env::temp_dir().join("ryft-config"))
-            });
-            let secrets = Arc::new(CachedSecretStore::new(KeyringSecretStore));
-            let (services, warnings) = AppServices::load(config, secrets);
-            #[cfg(feature = "chatgpt-plan-preview")]
-            let services = AppServices {
-                #[cfg(windows)]
-                ai_chatgpt_secrets: Arc::new(ryft_config::WindowsProtectedSecretStore::new(
-                    services.config.directory().join("chatgpt-sessions"),
-                )),
-                #[cfg(not(windows))]
-                ai_chatgpt_secrets: Arc::new(KeyringSecretStore),
-                ..services
-            };
-            startup_warnings.extend(warnings);
-            init(services, cx);
-            start_askpass(cx);
-            detect_git(cx);
-            crate::updater::init(cx);
-            crate::telemetry::init(cx);
-            crate::account::init(cx);
-            crate::github::preload_repositories(cx);
-            open_main_window(path, startup_warnings, cx).log_err();
-            crate::telemetry::app_started(cx);
-            crate::telemetry::show_notice(cx);
-            crate::whats_new::show_after_update(cx);
-            cx.activate(true);
+/// `background` starts Ryft for the `ryft` command without taking focus:
+/// its window stays hidden on macOS and minimized elsewhere until a request
+/// needs the user, and Ryft quits again when it's never used.
+pub fn run_app(path: Option<PathBuf>, background: bool) {
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
+    // Clicking the Dock icon shows a window the command started hidden.
+    app.on_reopen(|cx| {
+        if let Some(window) = cx
+            .try_global::<AppServices>()
+            .and_then(|services| services.main_window)
+        {
+            window
+                .update(cx, |_, window, _| window.activate_window())
+                .log_err();
+        }
+    });
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        let mut startup_warnings = Vec::new();
+        let config = ConfigStore::open_default().unwrap_or_else(|error| {
+            startup_warnings.push(format!(
+                "{error}. Settings won't be saved between sessions."
+            ));
+            ConfigStore::at(std::env::temp_dir().join("ryft-config"))
         });
+        let secrets = Arc::new(CachedSecretStore::new(KeyringSecretStore));
+        let (services, warnings) = AppServices::load(config, secrets);
+        #[cfg(feature = "chatgpt-plan-preview")]
+        let services = AppServices {
+            #[cfg(windows)]
+            ai_chatgpt_secrets: Arc::new(ryft_config::WindowsProtectedSecretStore::new(
+                services.config.directory().join("chatgpt-sessions"),
+            )),
+            #[cfg(not(windows))]
+            ai_chatgpt_secrets: Arc::new(KeyringSecretStore),
+            ..services
+        };
+        startup_warnings.extend(warnings);
+        init(services, cx);
+        start_askpass(cx);
+        crate::cli_requests::start(cx);
+        detect_git(cx);
+        crate::updater::init(cx);
+        crate::telemetry::init(cx);
+        crate::account::init(cx);
+        crate::github::preload_repositories(cx);
+        open_main_window(path, startup_warnings, background, cx).log_err();
+        crate::telemetry::app_started(cx);
+        crate::telemetry::show_notice(cx);
+        crate::whats_new::show_after_update(cx);
+        if background {
+            crate::cli_requests::quit_when_unused(cx);
+        } else {
+            cx.activate(true);
+        }
+    });
 }
 
 /// Installs app-wide state, themes and bindings. Call after `gpui_kit::init`.
@@ -481,7 +499,7 @@ pub fn choose_git_executable(cx: &mut App) {
     .detach();
 }
 
-fn login_shell_path() -> Option<OsString> {
+pub(crate) fn login_shell_path() -> Option<OsString> {
     const MARKER: &str = "__RYFT_PATH__";
     let shell = std::env::var_os("SHELL")?;
     let mut child = Command::new(shell)
@@ -775,6 +793,7 @@ fn restored_bounds(
 fn open_main_window(
     path: Option<PathBuf>,
     warnings: Vec<String>,
+    background: bool,
     cx: &mut App,
 ) -> anyhow::Result<()> {
     let displays: Vec<Bounds<Pixels>> = cx
@@ -797,11 +816,19 @@ fn open_main_window(
             traffic_light_position: Some(point(px(13.), px(13.))),
             ..TitleBar::title_bar_options()
         }),
+        focus: !background,
+        // Only macOS shows a hidden window when it's activated later.
+        show: !(background && cfg!(target_os = "macos")),
         ..TitleBar::window_options()
     };
     let (handle, _) = gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| Workspace::new(path, warnings, window, cx))
     })?;
+    if background && !cfg!(target_os = "macos") {
+        handle
+            .update(cx, |_, window, _| window.minimize_window())
+            .log_err();
+    }
     cx.global_mut::<AppServices>().main_window = Some(handle);
     Ok(())
 }
@@ -1172,6 +1199,43 @@ impl Workspace {
             .iter()
             .map(|project| project.github.clone())
             .collect()
+    }
+
+    /// The tab open for `workdir`.
+    pub(crate) fn tab_for(&self, workdir: &Path, cx: &App) -> Option<Entity<Repository>> {
+        self.projects
+            .iter()
+            .map(|project| &project.repository)
+            .find(|repository| repository.read(cx).workdir() == workdir)
+            .cloned()
+    }
+
+    /// The tab for `location`, added without showing it when there is none,
+    /// for a request from the `ryft` command line.
+    pub(crate) fn cli_repository(
+        &mut self,
+        location: RepoLocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Repository> {
+        let ix =
+            self.install_repository(location, false, RepositorySource::CommandLine, window, cx);
+        self.projects[ix].repository.clone()
+    }
+
+    pub(crate) fn show_repository(
+        &mut self,
+        repository: &Entity<Repository>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ix) = self
+            .projects
+            .iter()
+            .position(|project| project.repository == *repository)
+        {
+            self.activate_tab(ix, window, cx);
+        }
     }
 
     /// Opens `path` in a new tab, or shows the tab it is already open in.

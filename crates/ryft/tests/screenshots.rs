@@ -12,7 +12,9 @@
 //! RYFT_SCREENSHOT_TYPE (text typed after the keys),
 //! RYFT_SCREENSHOT_STEPS (space-separated `click:<id>`, `shift-click:<id>`,
 //! `right-click:<id>`, `key:<key>`, `type:<text>`, `wait:<ms>`,
-//! `reorder:<revision>` and `shot:<name>` run after everything else),
+//! `reorder:<revision>`, `add-profile:<name>=<email>`, `agent-commit:<agent>`,
+//! `agent-push:<agent>` and
+//! `shot:<name>` run after everything else),
 //! RYFT_SCREENSHOT_AI_REVIEW (enable evidence previews using a fixture ChatGPT model;
 //! requires `chatgpt-plan-preview`, does not sign in),
 //! RYFT_SCREENSHOT_CLONE_DIR (the profile's clone directory),
@@ -290,6 +292,7 @@ fn main() {
         println!("screenshots: typed {text:?}, slowest frame {slowest:?}");
     }
     let mut prompt_replies = Vec::new();
+    let mut cli_answers = Vec::new();
     if let Ok(steps) = std::env::var("RYFT_SCREENSHOT_STEPS") {
         for step in steps.split_whitespace() {
             let Some((kind, argument)) = step.split_once(':') else {
@@ -388,6 +391,47 @@ fn main() {
                     cx.update_window(handle, |_, window, cx| window.dispatch_action(action, cx))
                         .unwrap();
                     settle(&mut cx, handle, 20);
+                }
+                // `add-profile:Name=email` adds a profile beside the active one.
+                "add-profile" => {
+                    let (profile_name, email) = argument.split_once('=').unwrap();
+                    cx.update(|cx| {
+                        AppServices::update_profiles(cx, |profiles, _| {
+                            profiles.profiles.push(ryft_config::Profile {
+                                name: profile_name.to_string(),
+                                author_name: profile_name.to_string(),
+                                author_email: email.to_string(),
+                                ..ryft_config::Profile::default()
+                            })
+                        })
+                    });
+                }
+                "agent-commit" | "agent-push" => {
+                    let repo = repository_dir.clone().unwrap();
+                    let call = if kind == "agent-commit" {
+                        ryft::cli::Call::Commit {
+                            repo,
+                            message: "Fix the crash when a diff is empty\n\nThe diff view assumed every patch has at least one hunk.".into(),
+                            profile: None,
+                        }
+                    } else {
+                        ryft::cli::Call::Push {
+                            repo,
+                            remote: None,
+                            branch: None,
+                            force_with_lease: false,
+                            profile: None,
+                        }
+                    };
+                    let caller = ryft::cli::Caller::Agent {
+                        name: argument.to_string(),
+                    };
+                    cli_answers.push(cx.update(|cx| {
+                        cx.global_mut::<AppServices>().main_window = Some(handle);
+                        AppServices::update_settings(cx, |settings| settings.allow_agents = true);
+                        ryft::cli_requests::handle(caller, call, cx)
+                    }));
+                    settle(&mut cx, handle, 40);
                 }
                 "prompt" => {
                     let prompt = match argument {

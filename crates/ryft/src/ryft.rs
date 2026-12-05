@@ -17,6 +17,10 @@ pub mod brand;
 mod chatgpt_session;
 #[cfg(feature = "chatgpt-plan-preview")]
 mod chatgpt_settings;
+pub mod cli;
+pub mod cli_install;
+pub mod cli_profile;
+pub mod cli_requests;
 #[cfg(feature = "compose-commits-preview")]
 mod commit_composer;
 pub mod conflict_view;
@@ -422,8 +426,8 @@ pub fn keyed_id(name: &'static str, key: impl Into<SharedString>) -> ElementId {
     ElementId::NamedChild(Arc::new(ElementId::from(name)), key.into())
 }
 
-/// Ryft's binary doubles as git's askpass helper and rebase editors; those
-/// modes must run before any GPUI initialization.
+/// Ryft's binary doubles as the `ryft` command line, git's askpass helper
+/// and rebase editors; those modes must run before any GPUI initialization.
 pub fn main_entry() -> ExitCode {
     let arguments: Vec<String> = std::env::args().collect();
     telemetry::PROCESS_START.get_or_init(std::time::Instant::now);
@@ -442,6 +446,9 @@ pub fn main_entry() -> ExitCode {
         }
         _ => {}
     }
+    if let Some(code) = cli::run(&arguments) {
+        return code;
+    }
     if std::env::var_os("RYFT_ASKPASS_SESSION").is_some() {
         return git_helpers::run_askpass_client(arguments.get(1..).unwrap_or_default().join(" "));
     }
@@ -452,7 +459,17 @@ pub fn main_entry() -> ExitCode {
         )
         .with_writer(std::io::stderr)
         .init();
-    let path = arguments.get(1).map(PathBuf::from);
-    workspace::run_app(path);
+    let background = arguments
+        .get(1)
+        .is_some_and(|argument| argument == "--background");
+    let path = arguments
+        .get(1)
+        .filter(|_| !background)
+        .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path)));
+    // One Ryft at a time: a running one shows the path instead.
+    if !background && cli::open_in_running_app(path.clone()) {
+        return ExitCode::SUCCESS;
+    }
+    workspace::run_app(path, background);
     ExitCode::SUCCESS
 }

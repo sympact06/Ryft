@@ -248,6 +248,21 @@ pub(crate) fn identity_from_config(config: &git2::Config) -> Option<Identity> {
     Some(Identity { name, email })
 }
 
+/// The `user.email` the repository's own configuration sets, which says
+/// which identity it belongs to; `None` when only global settings apply.
+pub fn repository_email(workdir: &Path) -> Option<String> {
+    let repository = git2::Repository::open(workdir).ok()?;
+    let config = repository
+        .config()
+        .ok()?
+        .open_level(git2::ConfigLevel::Local)
+        .ok()?;
+    config
+        .get_string("user.email")
+        .ok()
+        .filter(|email| !email.trim().is_empty())
+}
+
 pub fn head_oid(workdir: &Path) -> Result<Option<Oid>, GitError> {
     let repository = git2::Repository::open(workdir)?;
     Ok(repository.head().ok().and_then(|head| head.target()))

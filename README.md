@@ -27,6 +27,7 @@ Ryft is built with [GPUI](https://github.com/longbridge/gpui-kit). It reads repo
 - File history, blame and comparing any two commits
 - Submodules, worktrees and Git LFS
 - Profiles for separate identities, with SSH or OpenPGP commit signing
+- A `ryft` command to commit and push with your profile from the terminal, which coding agents such as Claude Code and Codex can use after you approve each request
 - GitHub pull requests, reviews, issues and Actions runs
 - Optional AI drafts (preview) for commit messages, pull request descriptions and splitting staged changes into commits, using your own ChatGPT plan
 

@@ -22,6 +22,8 @@ use ryft_telemetry::{
     },
 };
 
+use ryft_config::Profile;
+
 use crate::{
     ResultExt as _,
     git_helpers::{PendingPassphrase, PendingToken},
@@ -338,6 +340,8 @@ pub struct Repository {
     details_task: Task<()>,
     operation_task: Task<()>,
     after_operation: Option<AfterOperation>,
+    /// The profile the next operation runs with instead of the active one.
+    next_profile: Option<Profile>,
     watcher: Option<(notify::RecommendedWatcher, Task<()>)>,
     /// Whether the repository's tab is shown. Hidden tabs aren't watched:
     /// showing one re-reads it instead.
@@ -572,6 +576,7 @@ impl Repository {
             details_task: Task::ready(()),
             operation_task: Task::ready(()),
             after_operation: None,
+            next_profile: None,
             watcher: None,
             shown: false,
             load_started: false,
@@ -1330,6 +1335,20 @@ impl Repository {
         }
     }
 
+    /// Runs `operation` with `profile` instead of the active one, without
+    /// switching profiles, then calls `then` with whether it succeeded.
+    pub fn run_as_then(
+        &mut self,
+        profile: Profile,
+        operation: Operation,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Repository, bool, &mut Context<Repository>) + 'static,
+    ) {
+        self.next_profile = Some(profile);
+        self.run_then(operation, cx, then);
+        self.next_profile = None;
+    }
+
     /// Runs one mutating git command at a time. `interactive` is false for
     /// background work (auto-fetch) that must not prompt or notify.
     pub fn run_operation(
@@ -1375,7 +1394,10 @@ impl Repository {
             });
             return;
         };
-        let profile = services.active_profile().clone();
+        let profile = self
+            .next_profile
+            .take()
+            .unwrap_or_else(|| services.active_profile().clone());
         let tokens = GitHubTokens::for_app(cx);
         let askpass = services.askpass.clone();
         let signing_tools = services.signing_tools.clone();
