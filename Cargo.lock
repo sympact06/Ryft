@@ -6434,7 +6434,7 @@ dependencies = [
 
 [[package]]
 name = "ryft"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6464,7 +6464,7 @@ dependencies = [
 
 [[package]]
 name = "ryft_ai"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "ring",
@@ -6478,7 +6478,7 @@ dependencies = [
 
 [[package]]
 name = "ryft_config"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "directories",
  "keyring",
@@ -6495,7 +6495,7 @@ dependencies = [
 
 [[package]]
 name = "ryft_git"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "git2",
  "ryft_git",
@@ -6511,7 +6511,7 @@ dependencies = [
 
 [[package]]
 name = "ryft_github"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ryft_github",
  "serde",
@@ -6523,14 +6523,14 @@ dependencies = [
 
 [[package]]
 name = "ryft_graph"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "smallvec",
 ]
 
 [[package]]
 name = "ryft_telemetry"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "ryft_github",

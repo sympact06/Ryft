@@ -2,6 +2,12 @@
 
 Ryft's changes in each release, written by script/changelog.sh from the commit history. Ryft shows them in What's New.
 
+## 0.2.1 - 2026-12-06
+
+### Fixed
+
+- Opening Settings → Command Line no longer flashes a console window on Windows
+
 ## 0.2.0 - 2026-12-05
 
 ### New
