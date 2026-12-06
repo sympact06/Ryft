@@ -61,7 +61,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// main thread.
 pub fn search_path() -> Option<OsString> {
     if cfg!(windows) {
-        let user = std::process::Command::new("powershell")
+        let user = powershell()
             .args([
                 "-NoProfile",
                 "-Command",
@@ -75,6 +75,19 @@ pub fn search_path() -> Option<OsString> {
         return Some(format!("{user};{current}").into());
     }
     crate::workspace::login_shell_path().or_else(|| std::env::var_os("PATH"))
+}
+
+/// PowerShell without a console window: Ryft has no console on Windows, so
+/// PowerShell would otherwise flash one of its own.
+fn powershell() -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut command = std::process::Command::new("powershell");
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
+    }
+    command
 }
 
 pub fn check(path: Option<&OsString>, home: &Path) -> CliState {
@@ -119,7 +132,7 @@ pub fn install(path: Option<&OsString>, home: &Path) -> Result<String, String> {
         let script = format!(
             "$p=[Environment]::GetEnvironmentVariable('Path','User'); if (-not $p) {{ $p='' }}; if (($p -split ';') -notcontains '{folder}') {{ [Environment]::SetEnvironmentVariable('Path', ($p.TrimEnd(';') + ';{folder}').TrimStart(';'), 'User') }}"
         );
-        let status = std::process::Command::new("powershell")
+        let status = powershell()
             .args(["-NoProfile", "-Command", &script])
             .status()
             .map_err(|error| format!("Couldn't run PowerShell: {error}"))?;
