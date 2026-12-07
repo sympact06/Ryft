@@ -1,6 +1,6 @@
 # Contributing to Ryft
 
-Thanks for taking a look. Bug reports, fixes and features are all welcome. For larger changes, open an issue first so we can agree on the approach before you spend time on it.
+Thanks for taking a look. Bug reports, fixes and features are all welcome. For larger changes, open an issue first so we can agree on the approach before you spend time on it. Everyone taking part follows the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Setup
 
@@ -79,7 +79,7 @@ The comment at the top of the file lists every option: clicks, key presses, typi
 
 ## Commits
 
-Every commit subject can become a line in What's New and in the release notes on GitHub, because `script/changelog.sh` builds `CHANGELOG.md` from them. Write commits so that list reads well to someone who uses Ryft:
+`master` only changes through pull requests, which are merged without squashing. Every commit subject can therefore become a line in What's New and in the release notes on GitHub, because `script/changelog.sh` builds `CHANGELOG.md` from them. Write commits so that list reads well to someone who uses Ryft:
 
 - **Subject:** imperative, sentence case, no trailing period, about 72 characters at most, no `feat:`-style prefix. Describe what changes for the user, not the code: "Refuse Redo when files changed after Undo", not "Check the tracked state in undo.rs". Name features as the interface does (Settings → Profiles, Test Signing).
 - **One change per commit.** A feature, a fix and a refactor go in three commits, so each lands in the right section. Keep internal work (CI, tests, docs, refactors, release scripts) in commits of its own.
