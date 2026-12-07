@@ -94,6 +94,10 @@ const MIN_WINDOW_HEIGHT: f32 = 680.;
 /// Below this window width the network buttons in the title bar drop their
 /// labels, so the title bar still fits.
 const COMPACT_TITLE_BAR_WIDTH: f32 = 960.;
+/// Longer repository and branch names end in "…" in the title bar, so they
+/// can't push its other controls off the window.
+const TITLE_BAR_NAME_MAX_WIDTH: Pixels = px(100.);
+const COMPACT_TITLE_BAR_NAME_MAX_WIDTH: Pixels = px(40.);
 /// How many hidden tabs read their repository at the same time.
 const HIDDEN_TAB_LOADS: usize = 1;
 /// The main window's title bar is taller than the kit's 34 pixels, which
@@ -1814,6 +1818,11 @@ impl Workspace {
 
     fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let compact = window.viewport_size().width < px(COMPACT_TITLE_BAR_WIDTH);
+        let name_max_width = if compact {
+            COMPACT_TITLE_BAR_NAME_MAX_WIDTH
+        } else {
+            TITLE_BAR_NAME_MAX_WIDTH
+        };
         let title: SharedString = self
             .repository()
             .map(|repository| repository.read(cx).name())
@@ -1839,11 +1848,11 @@ impl Workspace {
             .tooltip("Home")
             .on_click(cx.listener(|this, _, window, cx| this.show_home(window, cx)));
         let repository_switcher = self
-            .render_repository_switcher(title, cx)
+            .render_repository_switcher(title, name_max_width, cx)
             .into_any_element();
         let branch_button = self
             .active_project()
-            .map(|project| self.render_branch_button(project, cx));
+            .map(|project| self.render_branch_button(project, name_max_width, cx));
         let network_buttons = self
             .active_project()
             .map(|project| self.render_network_buttons(project, compact, cx));
@@ -3671,7 +3680,12 @@ impl Workspace {
         );
     }
 
-    fn render_branch_button(&self, project: &OpenProject, cx: &mut Context<Self>) -> AnyElement {
+    fn render_branch_button(
+        &self,
+        project: &OpenProject,
+        name_max_width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let snapshot = project.repository.read(cx).snapshot().cloned();
         let (label, detached): (SharedString, bool) =
             match snapshot.as_ref().map(|snapshot| &snapshot.head) {
@@ -3692,7 +3706,7 @@ impl Workspace {
                     .ghost()
                     .small()
                     .icon(gpui_kit::assets::IconName::GitBranch)
-                    .label(label)
+                    .child(div().max_w(name_max_width).truncate().child(label))
                     .dropdown_caret(true)
                     .when(detached, |button| button.text_color(cx.theme().warning)),
             )
@@ -3714,6 +3728,7 @@ impl Workspace {
     fn render_repository_switcher(
         &self,
         title: SharedString,
+        name_max_width: Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let switcher = self.repository_switcher.clone();
@@ -3728,7 +3743,13 @@ impl Workspace {
                     .ghost()
                     .small()
                     .icon(gpui_kit::assets::IconName::FolderGit2)
-                    .child(div().font_semibold().child(title))
+                    .child(
+                        div()
+                            .max_w(name_max_width)
+                            .truncate()
+                            .font_semibold()
+                            .child(title),
+                    )
                     .dropdown_caret(true)
                     .tooltip_with_action(
                         "Switch repository",
