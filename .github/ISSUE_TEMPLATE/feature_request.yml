@@ -1,0 +1,38 @@
+name: Feature request
+description: Suggest a new feature or a change to an existing one
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please search the [existing issues](https://github.com/sympact06/Ryft/issues?q=is%3Aissue) first; a thumbs-up on an existing request helps more than a duplicate.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The task or workflow, and what makes it hard in Ryft today.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like Ryft to do?
+      description: How you picture it working. Name the parts of the interface it touches the way Ryft names them, such as Settings → Profiles or the commit graph.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: Workarounds you use now, or how the `git` command line or other Git clients handle it.
+
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contributing
+      description: For a larger change, we agree on the approach here before you start; see [CONTRIBUTING.md](https://github.com/sympact06/Ryft/blob/master/CONTRIBUTING.md).
+      options:
+        - label: I'd like to build this myself

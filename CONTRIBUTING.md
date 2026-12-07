@@ -1,6 +1,6 @@
 # Contributing to Ryft
 
-Thanks for taking a look. Bug reports, fixes and features are all welcome. For larger changes, open an issue first so we can agree on the approach before you spend time on it.
+Thanks for taking a look. Bug reports, fixes and features are all welcome. For larger changes, open an issue first so we can agree on the approach before you spend time on it. Everyone taking part follows the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Setup
 
