@@ -524,7 +524,7 @@ impl GraphView {
         Input::new(&self.search_input)
             .id("commit-search")
             .small()
-            .w(px(360.))
+            .w_full()
             .prefix(Icon::new(IconName::Search).small())
             .when_some(suffix, |input, suffix| {
                 input.suffix(

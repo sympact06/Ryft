@@ -88,6 +88,12 @@ use crate::{
 const DEFAULT_SIDEBAR_WIDTH: f32 = 260.;
 const DEFAULT_DETAIL_WIDTH: f32 = 400.;
 const TAB_MIN_WIDTH: f32 = 140.;
+/// Narrow enough for a 1080 px wide portrait display.
+const MIN_WINDOW_WIDTH: f32 = 800.;
+const MIN_WINDOW_HEIGHT: f32 = 680.;
+/// Below this window width the network buttons in the title bar drop their
+/// labels, so the title bar still fits.
+const COMPACT_TITLE_BAR_WIDTH: f32 = 960.;
 /// How many hidden tabs read their repository at the same time.
 const HIDDEN_TAB_LOADS: usize = 1;
 /// The main window's title bar is taller than the kit's 34 pixels, which
@@ -773,7 +779,7 @@ fn restored_bounds(
     placement: &WindowPlacement,
     displays: &[Bounds<Pixels>],
 ) -> Option<WindowBounds> {
-    if placement.width < 1100. || placement.height < 680. {
+    if placement.width < MIN_WINDOW_WIDTH || placement.height < MIN_WINDOW_HEIGHT {
         return None;
     }
     let bounds = Bounds {
@@ -809,7 +815,7 @@ fn open_main_window(
         .unwrap_or_else(|| WindowBounds::centered(size(px(1440.), px(900.)), cx));
     let options = WindowOptions {
         window_bounds: Some(window_bounds),
-        window_min_size: Some(size(px(1100.), px(680.))),
+        window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
         app_id: Some("dev.ryft.Ryft".into()),
         // The traffic lights stay centered in the taller title bar.
         titlebar: Some(TitlebarOptions {
@@ -1806,7 +1812,8 @@ impl Workspace {
         cx.notify();
     }
 
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let compact = window.viewport_size().width < px(COMPACT_TITLE_BAR_WIDTH);
         let title: SharedString = self
             .repository()
             .map(|repository| repository.read(cx).name())
@@ -1839,7 +1846,7 @@ impl Workspace {
             .map(|project| self.render_branch_button(project, cx));
         let network_buttons = self
             .active_project()
-            .map(|project| self.render_network_buttons(project, cx));
+            .map(|project| self.render_network_buttons(project, compact, cx));
         let search = self
             .active_project()
             .map(|project| project.graph.read(cx).render_search(cx));
@@ -1848,7 +1855,7 @@ impl Workspace {
             .pr_3()
             .gap_3()
             .child(
-                h_flex().flex_1().min_w_0().child(
+                h_flex().flex_1().child(
                     title_bar_controls()
                         .gap_2()
                         .child(home_button)
@@ -1856,10 +1863,15 @@ impl Workspace {
                         .when_some(branch_button, |this, button| this.child(button)),
                 ),
             )
-            // `min_w_0` lets the search field still shrink when the bar runs
-            // out of room.
+            // The search field is 360 px wide and gives up to 160 px of it
+            // when the bar runs out of room.
             .when_some(search, |this, search| {
-                this.child(title_bar_controls().min_w_0().child(search))
+                this.child(
+                    title_bar_controls()
+                        .flex_basis(px(360.))
+                        .min_w(px(200.))
+                        .child(search),
+                )
             })
             .child(
                 h_flex().flex_1().justify_end().child(
@@ -1881,7 +1893,12 @@ impl Workspace {
             )
     }
 
-    fn render_network_buttons(&self, project: &OpenProject, cx: &mut Context<Self>) -> AnyElement {
+    fn render_network_buttons(
+        &self,
+        project: &OpenProject,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let repository = project.repository.read(cx);
         let running = repository
             .operation()
@@ -1909,7 +1926,7 @@ impl Workspace {
                     .ghost()
                     .small()
                     .icon(gpui_kit::assets::IconName::CloudDownload)
-                    .label("Fetch")
+                    .when(!compact, |button| button.label("Fetch"))
                     .loading(is_running("Fetch"))
                     .disabled(busy)
                     .tooltip_with_action("Fetch all remotes", &crate::Fetch, Some("Workspace"))
@@ -1922,7 +1939,7 @@ impl Workspace {
                             .ghost()
                             .small()
                             .icon(gpui_kit::assets::IconName::ArrowDownToLine)
-                            .label("Pull")
+                            .when(!compact, |button| button.label("Pull"))
                             .loading(is_running("Pull"))
                             .disabled(!can_pull || busy)
                             .tooltip_with_action(
@@ -1969,7 +1986,7 @@ impl Workspace {
                             .ghost()
                             .small()
                             .icon(gpui_kit::assets::IconName::ArrowUpFromLine)
-                            .label("Push")
+                            .when(!compact, |button| button.label("Push"))
                             .loading(is_running("Push") || is_running("Force push"))
                             .disabled(busy)
                             .tooltip_with_action(
@@ -2003,7 +2020,7 @@ impl Workspace {
                     .ghost()
                     .small()
                     .icon(gpui_kit::assets::IconName::Archive)
-                    .label("Stash")
+                    .when(!compact, |button| button.label("Stash"))
                     .loading(is_running("Stash changes"))
                     .disabled(busy || !has_changes)
                     .tooltip_with_action("Stash changes", &crate::StashChanges, Some("Workspace"))
@@ -2014,7 +2031,7 @@ impl Workspace {
                     .ghost()
                     .small()
                     .icon(gpui_kit::assets::IconName::ArchiveRestore)
-                    .label("Pop")
+                    .when(!compact, |button| button.label("Pop"))
                     .disabled(busy || stash_count == 0)
                     .tooltip("Pop the latest stash")
                     .on_click(cx.listener(|this, _, _, cx| this.pop_stash(cx))),
@@ -4223,10 +4240,10 @@ impl Workspace {
                 resizable_panel()
                     .visible(self.sidebar_visible)
                     .size(px(sidebar_width))
-                    .size_range(px(200.)..px(440.))
+                    .size_range(px(160.)..px(440.))
                     .child(project.sidebar.clone()),
             )
-            .child(resizable_panel().size_range(px(480.)..px(10_000.)).child(
+            .child(resizable_panel().size_range(px(320.)..px(10_000.)).child(
                 if project.github.read(cx).log().is_some() {
                     project.log_view.clone().into_any_element()
                 } else if let Some(open) = project.repository.read(cx).open_file() {
@@ -4244,7 +4261,7 @@ impl Workspace {
             .child(
                 resizable_panel()
                     .size(px(detail_width))
-                    .size_range(px(320.)..px(640.))
+                    .size_range(px(240.)..px(640.))
                     .child(project.detail.clone()),
             )
     }
@@ -4878,7 +4895,7 @@ impl Render for Workspace {
             .child(
                 TitleBar::new()
                     .h(TITLE_BAR_HEIGHT)
-                    .child(self.render_title_bar(cx)),
+                    .child(self.render_title_bar(window, cx)),
             )
             .children(self.render_tabs(cx))
             .child(div().flex_1().min_h_0().child(body))
@@ -4951,8 +4968,13 @@ pub(crate) mod tests {
             ..placement
         };
         assert_eq!(restored_bounds(&off_screen, &displays), None);
+        let narrow = WindowPlacement {
+            width: 900.,
+            ..placement
+        };
+        assert!(restored_bounds(&narrow, &displays).is_some());
         let too_narrow = WindowPlacement {
-            width: 800.,
+            width: 700.,
             ..placement
         };
         assert_eq!(restored_bounds(&too_narrow, &displays), None);
