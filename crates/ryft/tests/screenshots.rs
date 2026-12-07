@@ -6,7 +6,8 @@
 //!     cargo test -p ryft --test screenshots
 //!
 //! Optional: RYFT_SCREENSHOT_NAME, RYFT_SCREENSHOT_HEIGHT (logical px, also
-//! for Settings windows), RYFT_SCREENSHOT_WIDTH (logical px, Settings only),
+//! for Settings windows), RYFT_SCREENSHOT_WIDTH (logical px, the workspace
+//! and Settings windows),
 //! RYFT_SCREENSHOT_CLICKS (space-separated plain or `name:key` element ids),
 //! RYFT_SCREENSHOT_KEYS (space-separated keys pressed after the clicks),
 //! RYFT_SCREENSHOT_TYPE (text typed after the keys),
@@ -112,10 +113,9 @@ fn main() {
         .ok()
         .and_then(|height| height.parse::<f32>().ok());
     let height = explicit_height.unwrap_or(900.);
-    let settings_width = std::env::var("RYFT_SCREENSHOT_WIDTH")
+    let explicit_width = std::env::var("RYFT_SCREENSHOT_WIDTH")
         .ok()
-        .and_then(|width| width.parse::<f32>().ok())
-        .unwrap_or(900.);
+        .and_then(|width| width.parse::<f32>().ok());
     let clone_directory = std::env::var_os("RYFT_SCREENSHOT_CLONE_DIR").map(PathBuf::from);
     let platform = gpui_kit::platform::current_platform(true);
     let mut cx = HeadlessAppContext::with_platform(
@@ -235,7 +235,10 @@ fn main() {
     let handle: AnyWindowHandle = match (settings_page, window.as_deref()) {
         (Some(page), _) => cx
             .open_window(
-                size(px(settings_width), px(explicit_height.unwrap_or(640.))),
+                size(
+                    px(explicit_width.unwrap_or(900.)),
+                    px(explicit_height.unwrap_or(640.)),
+                ),
                 |window, cx| {
                     let view = cx.new(|cx| SettingsView::new(page, window, cx));
                     cx.new(|cx| Root::new(view, window, cx))
@@ -261,10 +264,13 @@ fn main() {
             .unwrap()
             .into(),
         _ => cx
-            .open_window(size(px(1440.), px(height)), |window, cx| {
-                let view = cx.new(|cx| Workspace::new(repository, Vec::new(), window, cx));
-                cx.new(|cx| Root::new(view, window, cx))
-            })
+            .open_window(
+                size(px(explicit_width.unwrap_or(1440.)), px(height)),
+                |window, cx| {
+                    let view = cx.new(|cx| Workspace::new(repository, Vec::new(), window, cx));
+                    cx.new(|cx| Root::new(view, window, cx))
+                },
+            )
             .unwrap()
             .into(),
     };
