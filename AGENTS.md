@@ -20,6 +20,7 @@ Commit subjects become the lines of What's New and the release notes (`script/ch
 - Add a `Changelog:` trailer (`new`, `changed`, `fixed`, `removed` or `skip`) as the last paragraph whenever the subject's first word would put it in the wrong section. Fixes nearly always need `Changelog: fixed`; work users can't notice needs `Changelog: skip`.
 - Run `script/changelog.sh preview` before pushing and fix any line that reads badly, by amending unpushed commits.
 - Leave `CHANGELOG.md` alone outside a `Release x.y.z` commit, except to correct a released section.
+- Push to a branch and open a pull request; `master` rejects direct pushes.
 
 ## Checks
 

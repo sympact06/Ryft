@@ -8,13 +8,13 @@ To prepare a release:
 
 1. Bump the version in `Cargo.toml`.
 2. Run `script/changelog.sh` and edit the new section if a line reads badly.
-3. Commit `Cargo.toml`, `Cargo.lock` and `CHANGELOG.md` as `Release x.y.z`.
+3. Commit `Cargo.toml`, `Cargo.lock` and `CHANGELOG.md` as `Release x.y.z` and merge it into `master` through a pull request.
 
 `script/changelog.sh preview` prints the notes since the last release at any time. A test fails while the Cargo version has no notes, and another while `THIRD_PARTY_LICENSES.txt` misses a crate from `Cargo.lock`; `script/third-party-licenses.sh` rewrites that file. Every download ships it next to `LICENSE`.
 
 ## Publishing
 
-From a clean, pushed `master`, run:
+Once the release pull request is merged, from a clean `master` that matches `origin/master`, run:
 
 ```bash
 script/publish.sh [notes.md]
