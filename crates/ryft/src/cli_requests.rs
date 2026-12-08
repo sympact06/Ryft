@@ -1108,10 +1108,15 @@ fn failure_from(error: &OperationError) -> Failure {
         Some(CommandErrorKind::Rejected | CommandErrorKind::Diverged) => ErrorCode::Rejected,
         _ => ErrorCode::Failed,
     };
-    let message = if code == ErrorCode::Rejected {
-        format!("{} Pull first, then push again.", error.summary.trim_end())
-    } else {
-        error.summary.clone()
+    let message = match error.kind {
+        // The profile name only matters for sign-in and signing failures.
+        Some(CommandErrorKind::HashMismatch) => {
+            crate::workspace::failure_message(error, "")
+        }
+        _ if code == ErrorCode::Rejected => {
+            format!("{} Pull first, then push again.", error.summary.trim_end())
+        }
+        _ => error.summary.clone(),
     };
     Failure {
         code,

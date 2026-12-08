@@ -718,6 +718,7 @@ fn init_actions(cx: &mut App) {
             ),
             MenuItem::action("Undo Last Commit", crate::UndoLastCommit),
             MenuItem::action("Recover from Reflog…", crate::ShowReflog),
+            MenuItem::action("Convert Hash Algorithm…", crate::ConvertRepository),
             MenuItem::separator(),
             MenuItem::action("Switch Profile…", crate::SwitchProfile),
         ]),
@@ -2250,6 +2251,19 @@ impl Workspace {
                 Box::new(crate::ShowReflog),
                 false,
             ));
+            if let Some(snapshot) = repository.snapshot() {
+                let target = ryft_git::other_object_format(snapshot.object_format);
+                entries.push((
+                    format!(
+                        "Convert Repository to {}…",
+                        ryft_git::object_format_name(target)
+                    )
+                    .into(),
+                    IconName::RefreshCw,
+                    Box::new(crate::ConvertRepository),
+                    false,
+                ));
+            }
             if AppServices::global(cx).git_lfs.is_some() {
                 entries.push((
                     "Pull LFS Files".into(),
@@ -2430,6 +2444,57 @@ impl Workspace {
             PullMode::Rebase => PullStrategy::Rebase,
         };
         self.run(Operation::Pull(strategy), cx);
+    }
+
+    /// Asks to convert the repository to the other object format, or says
+    /// why it can't be.
+    fn convert_repository(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repository) = self.repository().cloned() else {
+            return;
+        };
+        let location = repository.read(cx).location().clone();
+        let check = cx.background_spawn(async move { ryft_git::check_conversion(&location) });
+        cx.spawn_in(window, async move |_, cx| {
+            let check = check.await;
+            cx.update(|window, cx| {
+                let check = match check {
+                    Ok(check) => check,
+                    Err(error) => {
+                        window.push_notification(
+                            Notification::error(error.to_string()).title("Convert Repository"),
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                let target = ryft_git::object_format_name(check.target);
+                if let Some(refusal) = check.refusal {
+                    window.push_notification(
+                        Notification::error(refusal).title(format!("Convert to {target}")),
+                        cx,
+                    );
+                    return;
+                }
+                dialogs::confirm(
+                    dialogs::Confirmation::new(
+                        format!("Convert this repository to {target}?"),
+                        "Convert",
+                    )
+                    .danger()
+                    .description(conversion_description(&check)),
+                    move |_, cx| {
+                        let target = check.target;
+                        repository.update(cx, |repository, cx| {
+                            repository.run(Operation::ConvertObjectFormat(target), cx)
+                        });
+                    },
+                    window,
+                    cx,
+                );
+            })
+            .log_err();
+        })
+        .detach();
     }
 
     /// Pushes `branch` (HEAD's branch when `None`) to its upstream, or
@@ -2795,6 +2860,7 @@ impl Workspace {
                             github_login: signed_in_login
                                 .clone()
                                 .filter(|_| kind == Some(CommandErrorKind::Authentication)),
+                            object_format: None,
                         };
                         crate::telemetry::error_shown(ErrorArea::Clone, error_kind, cx);
                         push_failure("Clone failed".into(), &error, window, cx);
@@ -4288,6 +4354,18 @@ impl Workspace {
     }
 }
 
+/// What converting the repository changes, for its confirmation.
+fn conversion_description(check: &ryft_git::ConversionCheck) -> String {
+    let target = ryft_git::object_format_name(check.target);
+    let mut text = format!(
+        "Every commit gets a new {target} ID. Branches, tags, stashes and your uncommitted changes stay. Commit signatures are removed, the undo history and reflog are cleared, and remote branches return with the next fetch. The old repository is kept in .git as a backup."
+    );
+    if check.has_notes {
+        text.push_str(" Git notes aren't converted.");
+    }
+    text
+}
+
 /// The actionable explanation shown for a failed git command.
 pub fn failure_message(error: &OperationError, profile_name: &str) -> String {
     let remote = error.remote.as_deref().unwrap_or("the remote");
@@ -4312,6 +4390,15 @@ pub fn failure_message(error: &OperationError, profile_name: &str) -> String {
         Some(CommandErrorKind::Rejected) => {
             "Push rejected: the remote has commits you don't have. Pull first, then push."
                 .to_string()
+        }
+        Some(CommandErrorKind::HashMismatch) => {
+            let local = error.object_format.unwrap_or(ryft_git::ObjectFormat::Sha1);
+            format!(
+                "This repository uses {}, but {remote} uses {}. Git can't push or pull between them. Convert this repository to {} to work with {remote}.",
+                ryft_git::object_format_name(local),
+                ryft_git::object_format_name(ryft_git::other_object_format(local)),
+                ryft_git::object_format_name(ryft_git::other_object_format(local)),
+            )
         }
         Some(CommandErrorKind::Diverged) => "Can't fast-forward: local and remote branches have diverged. Use Pull (merge) or Pull (rebase).".to_string(),
         Some(CommandErrorKind::WouldOverwrite) => {
@@ -4385,7 +4472,21 @@ fn push_failure(label: SharedString, error: &OperationError, window: &mut Window
     let mut notification = Notification::error(message)
         .title(label.clone())
         .autohide(false);
-    if error.kind == Some(CommandErrorKind::Rejected) && !lease_expired(error) {
+    if error.kind == Some(CommandErrorKind::HashMismatch) {
+        let target = ryft_git::object_format_name(ryft_git::other_object_format(
+            error.object_format.unwrap_or(ryft_git::ObjectFormat::Sha1),
+        ));
+        notification = notification.action(move |_, _, cx| {
+            Button::new("notification-convert")
+                .small()
+                .primary()
+                .label(format!("Convert to {target}"))
+                .on_click(cx.listener(|notification, _, window, cx| {
+                    window.dispatch_action(Box::new(crate::ConvertRepository), cx);
+                    notification.dismiss(window, cx);
+                }))
+        });
+    } else if error.kind == Some(CommandErrorKind::Rejected) && !lease_expired(error) {
         notification = notification.action(|_, _, cx| {
             Button::new("notification-pull")
                 .small()
@@ -4844,6 +4945,11 @@ impl Render for Workspace {
                         window,
                         cx,
                     )
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::ConvertRepository, window, cx| {
+                    this.convert_repository(window, cx)
                 }),
             )
             .on_action(cx.listener(|this, _: &crate::PruneWorktrees, _, cx| {

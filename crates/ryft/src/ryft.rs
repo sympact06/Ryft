@@ -91,6 +91,7 @@ gpui_kit::actions!(
         RedoOperation,
         UpdateSubmodules,
         PruneWorktrees,
+        ConvertRepository,
         PullLfsFiles,
         ToggleSidebar,
         Quit,

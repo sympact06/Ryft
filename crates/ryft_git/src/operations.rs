@@ -204,6 +204,9 @@ pub enum Operation {
         branch: String,
     },
     Pull(PullStrategy),
+    /// Rewrites the repository in `ObjectFormat`, SHA-1 or SHA-256; refused
+    /// when the repository already uses it.
+    ConvertObjectFormat(git2::ObjectFormat),
     /// With `expected_local`, the push is refused when `local_branch` no
     /// longer points at that commit, the one the user approved.
     Push {
@@ -377,6 +380,7 @@ impl Operation {
             Operation::Fetch => "fetch",
             Operation::FetchPullRequest { .. } => "fetch_pull_request",
             Operation::Pull(_) => "pull",
+            Operation::ConvertObjectFormat(_) => "convert_object_format",
             Operation::Push { .. } => "push",
             Operation::PushWithLease { .. } => "push_with_lease",
             Operation::Merge { .. } => "merge",
@@ -559,6 +563,9 @@ impl Operation {
             Operation::Fetch => "Fetch".into(),
             Operation::FetchPullRequest { number, .. } => format!("Fetch pull request #{number}"),
             Operation::Pull(_) => "Pull".into(),
+            Operation::ConvertObjectFormat(target) => {
+                format!("Convert to {}", crate::object_format_name(*target))
+            }
             Operation::Push { .. } => "Push".into(),
             Operation::PushWithLease { .. } => "Force push".into(),
             Operation::Merge {
@@ -830,6 +837,19 @@ impl Operation {
                     PullStrategy::Rebase => "--rebase",
                 };
                 runner.run(&["pull", "--progress", "--no-edit", mode])?;
+            }
+            Operation::ConvertObjectFormat(target) => {
+                crate::convert_object_format(
+                    git,
+                    location,
+                    *target,
+                    context,
+                    RunOptions {
+                        stdin: None,
+                        on_progress: runner.on_progress.take(),
+                        cancel: runner.cancel.clone(),
+                    },
+                )?;
             }
             Operation::Push {
                 remote,

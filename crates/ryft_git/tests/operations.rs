@@ -2216,3 +2216,140 @@ fn git_workflow_merge_takes_the_branch_when_a_tag_has_its_name() {
     .unwrap();
     assert_eq!(rev(&repo, "HEAD^2"), topic.to_string());
 }
+
+/// Every ref with the subjects of the commits it reaches and, for an
+/// annotated tag, its message: what a conversion must keep, minus the IDs.
+fn history_by_ref(repo: &TestRepo) -> Vec<(String, String)> {
+    let refs = repo
+        .git(&[
+            "for-each-ref",
+            "--format=%(refname) %(objecttype) %(contents:subject)",
+        ])
+        .unwrap();
+    refs.lines()
+        .map(|line| {
+            let name = line.split(' ').next().unwrap();
+            (line.to_string(), subjects(repo, name).join(" < "))
+        })
+        .collect()
+}
+
+/// `git diff` with `args`, without the `index` lines that name blob IDs.
+fn diff_without_ids(repo: &TestRepo, args: &[&str]) -> String {
+    let mut arguments = vec!["diff"];
+    arguments.extend(args);
+    repo.git(&arguments)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.starts_with("index "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn convert_object_format_keeps_refs_stashes_and_uncommitted_work() {
+    let repo = base_repo();
+    let remote = repo.bare_remote().unwrap();
+    repo.git(&["push", "-q", "-u", "origin", "main"]).unwrap();
+    repo.git(&["switch", "-q", "-c", "topic"]).unwrap();
+    repo.write("topic.txt", "topic\n").unwrap();
+    repo.commit_all("Topic").unwrap();
+    repo.git(&["switch", "-q", "main"]).unwrap();
+    repo.write("main.txt", "main\n").unwrap();
+    repo.commit_all("Main").unwrap();
+    repo.git(&["merge", "-q", "--no-ff", "topic", "-m", "Merge topic"])
+        .unwrap();
+    repo.git(&["tag", "-a", "v1", "-m", "Release one"]).unwrap();
+    repo.git(&["tag", "light", "topic"]).unwrap();
+    repo.write("modified.txt", "first stash\n").unwrap();
+    repo.git(&["stash", "push", "-q", "-m", "older"]).unwrap();
+    repo.write("partial.txt", "second stash\n").unwrap();
+    repo.git(&["stash", "push", "-q", "-m", "newer"]).unwrap();
+    repo.write("modified.txt", "staged\n").unwrap();
+    repo.git(&["add", "modified.txt"]).unwrap();
+    repo.write("modified.txt", "staged, then edited\n").unwrap();
+    repo.write("partial.txt", "unstaged\n").unwrap();
+    repo.write("untracked.txt", "untracked\n").unwrap();
+
+    let before = ryft_git::object_format(repo.workdir()).unwrap();
+    // Remote branches name commits in the old format; the next fetch from a
+    // remote of the new format brings them back.
+    let history: Vec<_> = history_by_ref(&repo)
+        .into_iter()
+        .filter(|(name, _)| !name.starts_with("refs/remotes/"))
+        .collect();
+    let stashes = repo.git(&["stash", "list", "--format=%gs"]).unwrap();
+    let stash_files = repo
+        .git(&["stash", "show", "--name-only", "stash@{1}"])
+        .unwrap();
+    let staged = diff_without_ids(&repo, &["--cached"]);
+    let unstaged = diff_without_ids(&repo, &[]);
+    assert!(staged.contains("+staged") && unstaged.contains("+unstaged"));
+
+    run(
+        &repo,
+        Operation::ConvertObjectFormat(ryft_git::other_object_format(before)),
+    )
+    .unwrap();
+
+    let after = ryft_git::object_format(repo.workdir()).unwrap();
+    assert_eq!(after, ryft_git::other_object_format(before));
+    assert_eq!(history_by_ref(&repo), history);
+    assert_eq!(
+        repo.git(&["stash", "list", "--format=%gs"]).unwrap(),
+        stashes
+    );
+    assert_eq!(
+        repo.git(&["stash", "show", "--name-only", "stash@{1}"])
+            .unwrap(),
+        stash_files
+    );
+    assert_eq!(diff_without_ids(&repo, &["--cached"]), staged);
+    assert_eq!(diff_without_ids(&repo, &[]), unstaged);
+    assert_eq!(repo.read("untracked.txt").unwrap(), "untracked\n");
+    assert_eq!(current_branch(&repo), "main");
+    assert_eq!(
+        repo.git(&["config", "--get-regexp", "^branch\\.main\\."])
+            .unwrap(),
+        "branch.main.remote origin\nbranch.main.merge refs/heads/main\n"
+    );
+    assert_eq!(
+        repo.git(&["remote", "get-url", "origin"]).unwrap().trim(),
+        remote.remote_url()
+    );
+    assert!(repo.head().unwrap().to_string().len() > 7);
+    repo.git(&["fsck", "--no-progress", "--strict"]).unwrap();
+    let backup = repo.location.git_dir.join(match before {
+        ryft_git::ObjectFormat::Sha1 => "sha1-backup",
+        ryft_git::ObjectFormat::Sha256 => "sha256-backup",
+    });
+    assert!(backup.join("HEAD").is_file(), "{}", backup.display());
+    assert!(!repo.workdir().join(".git-ryft-convert").exists());
+    assert!(
+        repo.git(&["for-each-ref", "refs/ryft-convert"])
+            .unwrap()
+            .is_empty()
+    );
+    let snapshot = load_snapshot(repo.workdir()).unwrap();
+    assert_eq!(snapshot.stashes.len(), 2);
+}
+
+#[test]
+fn convert_object_format_refuses_submodules_and_changes_nothing() {
+    let (repo, _library) = repo_with_submodule();
+    let format = ryft_git::object_format(repo.workdir()).unwrap();
+    let head = repo.head().unwrap();
+    let check = ryft_git::check_conversion(&repo.location).unwrap();
+    assert!(check.refusal.as_deref().unwrap().contains("submodules"));
+
+    let error = run(
+        &repo,
+        Operation::ConvertObjectFormat(ryft_git::other_object_format(format)),
+    )
+    .unwrap_err();
+    assert!(matches!(&error, GitError::Invalid(text) if text.contains("submodules")));
+    assert_eq!(ryft_git::object_format(repo.workdir()).unwrap(), format);
+    assert_eq!(repo.head().unwrap(), head);
+    assert!(!repo.workdir().join(".git-ryft-convert").exists());
+}
+

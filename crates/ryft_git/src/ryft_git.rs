@@ -2,6 +2,7 @@ mod cli;
 #[cfg(feature = "compose-commits-preview")]
 mod compose;
 mod conflicts;
+mod convert;
 mod diff;
 mod history;
 mod operations;
@@ -27,6 +28,10 @@ pub use compose::{
 pub use conflicts::{
     ConflictChoice, ConflictMarkerError, ConflictRegion, conflict_replacement,
     parse_conflict_markers,
+};
+pub use convert::{
+    ConversionCheck, check_conversion, convert_object_format, object_format, object_format_name,
+    other_object_format,
 };
 pub use diff::{
     AI_EVIDENCE_BYTES, AiPatches, FilePatch, ImageKind, MAX_PATCH_BYTES, ParsedPatch, PatchHunk,
@@ -164,6 +169,9 @@ pub enum CommandErrorKind {
     /// Signing a commit or tag failed: a missing key, a wrong passphrase or
     /// a signing program that couldn't run.
     Signing,
+    /// The remote uses the other object format (SHA-1 or SHA-256), so Git
+    /// can't push or fetch between them.
+    HashMismatch,
     Network,
     Other,
 }
@@ -182,6 +190,7 @@ impl CommandErrorKind {
             CommandErrorKind::NotFullyMerged => "not_fully_merged",
             CommandErrorKind::NothingToCommit => "nothing_to_commit",
             CommandErrorKind::Signing => "signing",
+            CommandErrorKind::HashMismatch => "hash_mismatch",
             CommandErrorKind::Network => "network",
             CommandErrorKind::Other => "other",
         }
