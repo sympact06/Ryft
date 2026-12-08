@@ -14,7 +14,7 @@
 //! RYFT_SCREENSHOT_STEPS (space-separated `click:<id>`, `shift-click:<id>`,
 //! `right-click:<id>`, `key:<key>`, `type:<text>`, `wait:<ms>`,
 //! `reorder:<revision>`, `add-profile:<name>=<email>`, `agent-commit:<agent>`,
-//! `agent-push:<agent>` and
+//! `agent-push:<agent>`, `action:fetch|pull|push|convert-repository|combine-histories` and
 //! `shot:<name>` run after everything else),
 //! RYFT_SCREENSHOT_AI_REVIEW (enable evidence previews using a fixture ChatGPT model;
 //! requires `chatgpt-plan-preview`, does not sign in),
@@ -367,6 +367,19 @@ fn main() {
                     })
                     .unwrap();
                     settle(&mut cx, handle, 20);
+                }
+                "action" => {
+                    let action: Box<dyn gpui_kit::Action> = match argument {
+                        "fetch" => Box::new(ryft::Fetch),
+                        "pull" => Box::new(ryft::Pull),
+                        "push" => Box::new(ryft::Push),
+                        "convert-repository" => Box::new(ryft::ConvertRepository),
+                        "combine-histories" => Box::new(ryft::CombineHistories),
+                        other => panic!("unknown action {other}"),
+                    };
+                    cx.update_window(handle, |_, window, cx| window.dispatch_action(action, cx))
+                        .unwrap();
+                    settle(&mut cx, handle, 40);
                 }
                 "merge" | "cherry-pick" | "revert" | "rebase-from" | "reorder" => {
                     let action: Box<dyn gpui_kit::Action> = if kind == "merge" {

@@ -108,7 +108,7 @@ pub fn render_pull_request(
     let Some(pull) = state.pull(number).cloned() else {
         return missing("This pull request is closed or no longer available.", cx);
     };
-    let checks = Oid::from_str(&pull.head.sha)
+    let checks = ryft_git::parse_oid(&pull.head.sha)
         .ok()
         .and_then(|oid| state.checks(oid).cloned());
     let (badge, badge_color) = if pull.draft {
@@ -740,7 +740,7 @@ pub fn render_workflow_run(
             .iter()
             .any(|job| job.state() == CheckState::Failure)
     }) || run_state == CheckState::Failure;
-    let commit = Oid::from_str(&run.head_sha).ok();
+    let commit = ryft_git::parse_oid(&run.head_sha).ok();
     let control = |id: &'static str, label: &'static str, control: RunControl| {
         let github = github.clone();
         Button::new(id)

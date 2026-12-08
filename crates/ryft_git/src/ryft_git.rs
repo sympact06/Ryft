@@ -2,6 +2,7 @@ mod cli;
 #[cfg(feature = "compose-commits-preview")]
 mod compose;
 mod conflicts;
+mod convert;
 mod diff;
 mod history;
 mod operations;
@@ -28,13 +29,17 @@ pub use conflicts::{
     ConflictChoice, ConflictMarkerError, ConflictRegion, conflict_replacement,
     parse_conflict_markers,
 };
+pub use convert::{
+    ConversionCheck, check_conversion, convert_object_format, object_format, object_format_name,
+    other_object_format,
+};
 pub use diff::{
     AI_EVIDENCE_BYTES, AiPatches, FilePatch, ImageKind, MAX_PATCH_BYTES, ParsedPatch, PatchHunk,
     PatchLine, PatchOptions, PatchScope, StagedAiEvidence, StagedAiPatch, StagedAiStamp,
     ToolSource, commit_file_patch, compare_file_patch, difftool_arguments, parse_patch,
     partial_patch, staged_ai_evidence, staged_ai_stamp, staged_file_patch, unstaged_file_patch,
 };
-pub use git2::Oid;
+pub use git2::{ObjectFormat, Oid};
 pub use history::{
     BlameLine, CommitDetails, CommitSummary, CompareDetails, CompareMode, EditRange, EditRefusal,
     FORCE_PUSH_PREVIEW_COMMITS, FileHistoryEntry, HeadReflogEntry, PrAiEvidence, PrAiTips,
@@ -70,6 +75,17 @@ pub use undo::{
     PendingUndo, UndoEntry, clear_undo_pins, index_differs_from_head, prepare_undo,
     release_undo_pins, sequence_finished,
 };
+
+/// Parses a full object ID in either format: 64 hex digits are SHA-256, the
+/// rest parse as SHA-1 like `Oid::from_str`.
+pub fn parse_oid(text: &str) -> Result<Oid, git2::Error> {
+    let format = if text.len() == 64 {
+        ObjectFormat::Sha256
+    } else {
+        ObjectFormat::Sha1
+    };
+    Oid::from_str_ext(text, format)
+}
 
 pub fn branch_name_is_valid(name: &str) -> bool {
     git2::Branch::name_is_valid(name).unwrap_or(false)
@@ -153,6 +169,12 @@ pub enum CommandErrorKind {
     /// Signing a commit or tag failed: a missing key, a wrong passphrase or
     /// a signing program that couldn't run.
     Signing,
+    /// The remote uses the other object format (SHA-1 or SHA-256), so Git
+    /// can't push or fetch between them.
+    HashMismatch,
+    /// A merge refused because the branches share no history, such as a new
+    /// local repository and a remote created with its own first commit.
+    UnrelatedHistories,
     Network,
     Other,
 }
@@ -171,6 +193,8 @@ impl CommandErrorKind {
             CommandErrorKind::NotFullyMerged => "not_fully_merged",
             CommandErrorKind::NothingToCommit => "nothing_to_commit",
             CommandErrorKind::Signing => "signing",
+            CommandErrorKind::HashMismatch => "hash_mismatch",
+            CommandErrorKind::UnrelatedHistories => "unrelated_histories",
             CommandErrorKind::Network => "network",
             CommandErrorKind::Other => "other",
         }

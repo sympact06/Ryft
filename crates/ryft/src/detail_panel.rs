@@ -356,7 +356,11 @@ impl DetailPanel {
                 h_flex()
                     .gap_2()
                     .child(
+                        // A 64-character SHA-256 ID can be wider than the
+                        // panel; it ends in “…” and Copy SHA stays in view.
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_xs()
                             .font_family(cx.theme().mono_font_family.clone())
                             .text_color(cx.theme().muted_foreground)

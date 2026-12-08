@@ -278,7 +278,7 @@ fn git_workflow_compare_from_the_merge_base_lists_only_one_side() {
     );
     // A branch that adds nothing shows nothing, not the base's changes.
     let behind = repo.git(&["rev-parse", "behind"]).unwrap();
-    let behind = Oid::from_str(behind.trim()).unwrap();
+    let behind = ryft_git::parse_oid(behind.trim()).unwrap();
     assert!(compared_paths(&repo, main, behind, CompareMode::MergeBase).is_empty());
 
     repo.git(&["switch", "-q", "--orphan", "unrelated"])
@@ -971,7 +971,7 @@ fn git_workflow_head_reflog_lists_only_the_opened_worktree() {
     repo.git_in(&linked, &["commit", "-q", "-m", "Side"])
         .unwrap();
     let side = repo.git_in(&linked, &["rev-parse", "HEAD"]).unwrap();
-    let side = Oid::from_str(side.trim()).unwrap();
+    let side = ryft_git::parse_oid(side.trim()).unwrap();
     repo.git_in(&linked, &["switch", "-q", "--detach", &first.to_string()])
         .unwrap();
 
@@ -992,7 +992,7 @@ fn git_workflow_head_reflog_lists_only_the_opened_worktree() {
     repo.git_in(&other, &["commit", "-q", "-m", "Other"])
         .unwrap();
     let other_commit = repo.git_in(&other, &["rev-parse", "HEAD"]).unwrap();
-    let other_commit = Oid::from_str(other_commit.trim()).unwrap();
+    let other_commit = ryft_git::parse_oid(other_commit.trim()).unwrap();
 
     // Each log starts with the worktree's own moves and holds no other's;
     // creating a worktree logs its first checkout once or twice.

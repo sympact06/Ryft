@@ -38,7 +38,7 @@ fn redo(repo: &TestRepo, entry: &UndoEntry) -> Result<OperationOutcome, GitError
 fn rev_parse(repo: &TestRepo, revision: &str) -> Option<Oid> {
     repo.git(&["rev-parse", "--verify", "-q", revision])
         .ok()
-        .map(|output| Oid::from_str(output.trim()).unwrap())
+        .map(|output| ryft_git::parse_oid(output.trim()).unwrap())
 }
 
 fn current_branch(repo: &TestRepo) -> String {

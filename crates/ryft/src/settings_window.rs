@@ -648,6 +648,24 @@ impl SettingsView {
                         cx,
                     ),
                     ui::setting_row(
+                        "Hash algorithm",
+                        Some(
+                            "How new repositories name commits. Pick SHA-256 only to publish to a remote created as SHA-256; Git can't push between the two."
+                                .into(),
+                        ),
+                        ui::segmented(
+                            "settings-new-repository-hash",
+                            &ui::HASH_ALGORITHM_OPTIONS,
+                            AppServices::global(cx).settings.new_repository_hash,
+                            |hash, _, cx| {
+                                AppServices::update_settings(cx, |settings| {
+                                    settings.new_repository_hash = hash
+                                })
+                            },
+                        ),
+                        cx,
+                    ),
+                    ui::setting_row(
                         "Pull",
                         Some(ui::pull_mode_explanation(pull_mode).into()),
                         ui::segmented(

@@ -226,7 +226,7 @@ async fn actions_runs_logs_and_pull_requests_come_from_github(cx: &mut TestAppCo
     })
     .await;
     let github = github_entity(&workspace, cx);
-    let head_oid = ryft_git::Oid::from_str(&head).unwrap();
+    let head_oid = ryft_git::parse_oid(&head).unwrap();
     let commit_state = cx.update(|cx| github.read(cx).checks(head_oid).map(|checks| checks.state));
     assert_eq!(commit_state, Some(ryft_github::CheckState::Failure));
 

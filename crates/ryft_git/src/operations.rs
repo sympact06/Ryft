@@ -204,6 +204,19 @@ pub enum Operation {
         branch: String,
     },
     Pull(PullStrategy),
+    /// Pulls `branch` from `remote` for a branch without an upstream, which
+    /// it then tracks. `allow_unrelated` merges a history that shares no
+    /// commit with the current branch, such as a remote created with its own
+    /// first commit.
+    PullFrom {
+        remote: String,
+        branch: String,
+        strategy: PullStrategy,
+        allow_unrelated: bool,
+    },
+    /// Rewrites the repository in `ObjectFormat`, SHA-1 or SHA-256; refused
+    /// when the repository already uses it.
+    ConvertObjectFormat(git2::ObjectFormat),
     /// With `expected_local`, the push is refused when `local_branch` no
     /// longer points at that commit, the one the user approved.
     Push {
@@ -377,6 +390,15 @@ impl Operation {
             Operation::Fetch => "fetch",
             Operation::FetchPullRequest { .. } => "fetch_pull_request",
             Operation::Pull(_) => "pull",
+            Operation::PullFrom {
+                allow_unrelated: false,
+                ..
+            } => "pull_from",
+            Operation::PullFrom {
+                allow_unrelated: true,
+                ..
+            } => "combine_histories",
+            Operation::ConvertObjectFormat(_) => "convert_object_format",
             Operation::Push { .. } => "push",
             Operation::PushWithLease { .. } => "push_with_lease",
             Operation::Merge { .. } => "merge",
@@ -558,7 +580,18 @@ impl Operation {
             }
             Operation::Fetch => "Fetch".into(),
             Operation::FetchPullRequest { number, .. } => format!("Fetch pull request #{number}"),
-            Operation::Pull(_) => "Pull".into(),
+            Operation::Pull(_)
+            | Operation::PullFrom {
+                allow_unrelated: false,
+                ..
+            } => "Pull".into(),
+            Operation::PullFrom {
+                allow_unrelated: true,
+                ..
+            } => "Combine histories".into(),
+            Operation::ConvertObjectFormat(target) => {
+                format!("Convert to {}", crate::object_format_name(*target))
+            }
             Operation::Push { .. } => "Push".into(),
             Operation::PushWithLease { .. } => "Force push".into(),
             Operation::Merge {
@@ -619,6 +652,7 @@ impl Operation {
             Operation::Fetch
                 | Operation::FetchPullRequest { .. }
                 | Operation::Pull(_)
+                | Operation::PullFrom { .. }
                 | Operation::Push { .. }
                 | Operation::PushWithLease { .. }
                 | Operation::DeleteRemoteBranch { .. }
@@ -830,6 +864,47 @@ impl Operation {
                     PullStrategy::Rebase => "--rebase",
                 };
                 runner.run(&["pull", "--progress", "--no-edit", mode])?;
+            }
+            Operation::PullFrom {
+                remote,
+                branch,
+                strategy,
+                allow_unrelated,
+            } => {
+                let mode = match (allow_unrelated, strategy) {
+                    // Rebasing onto an unrelated history would bury it under
+                    // the local commits; a merge keeps both sides as they are.
+                    (true, _) => "--no-rebase",
+                    (false, PullStrategy::FastForwardIfPossible) => "--ff",
+                    (false, PullStrategy::FastForwardOnly) => "--ff-only",
+                    (false, PullStrategy::Rebase) => "--rebase",
+                };
+                let mut arguments = vec!["pull", "--progress", "--no-edit", mode];
+                if *allow_unrelated {
+                    arguments.push("--allow-unrelated-histories");
+                }
+                arguments.extend(["--", remote, branch]);
+                runner.run(&arguments)?;
+                let head = crate::refs::head_branch_name(&location.workdir)?;
+                if let Some(head) = head
+                    && !crate::upstream_is_configured(&location.workdir, &head)?
+                {
+                    let upstream = format!("{remote}/{branch}");
+                    runner.run(&["branch", "--set-upstream-to", &upstream])?;
+                }
+            }
+            Operation::ConvertObjectFormat(target) => {
+                crate::convert_object_format(
+                    git,
+                    location,
+                    *target,
+                    context,
+                    RunOptions {
+                        stdin: None,
+                        on_progress: runner.on_progress.take(),
+                        cancel: runner.cancel.clone(),
+                    },
+                )?;
             }
             Operation::Push {
                 remote,
@@ -1490,12 +1565,21 @@ pub fn clone_repository(
     Ok(destination)
 }
 
-pub fn init_repository(git: &GitCli, path: &Path, initial_branch: &str) -> Result<(), GitError> {
+pub fn init_repository(
+    git: &GitCli,
+    path: &Path,
+    initial_branch: &str,
+    format: git2::ObjectFormat,
+) -> Result<(), GitError> {
     fs::create_dir_all(path)?;
     let branch = format!("--initial-branch={initial_branch}");
+    let format = match format {
+        git2::ObjectFormat::Sha1 => "--object-format=sha1",
+        git2::ObjectFormat::Sha256 => "--object-format=sha256",
+    };
     git.run(
         path,
-        &[OsStr::new("init"), OsStr::new(&branch)],
+        &[OsStr::new("init"), OsStr::new(&branch), OsStr::new(format)],
         &ExecContext::default(),
         RunOptions::default(),
     )?;

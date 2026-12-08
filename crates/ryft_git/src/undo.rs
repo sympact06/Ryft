@@ -252,7 +252,8 @@ pub fn prepare_undo(
         | Operation::InteractiveRebase { .. }
         | Operation::CherryPick { .. }
         | Operation::Revert { .. }
-        | Operation::Pull(_) => head_before(&repository, HeadMode::Keep)?,
+        | Operation::Pull(_)
+        | Operation::PullFrom { .. } => head_before(&repository, HeadMode::Keep)?,
         Operation::Reset {
             mode: ResetMode::Hard,
             ..
@@ -1088,7 +1089,7 @@ fn stash_create(
     let output = run_git(git, location, context, &["stash", "create"])?;
     match output.trim() {
         "" => Ok(None),
-        oid => Ok(Some(Oid::from_str(oid)?)),
+        oid => Ok(Some(crate::parse_oid(oid)?)),
     }
 }
 
@@ -1380,7 +1381,9 @@ pub(crate) fn file_state(
     };
     let blob = match capture {
         Capture::Store => repository.blob(&bytes)?,
-        Capture::Hash => Oid::hash_object(ObjectType::Blob, &bytes)?,
+        Capture::Hash => {
+            Oid::hash_object_ext(ObjectType::Blob, &bytes, repository.object_format())?
+        }
     };
     Ok(Some(Some(SavedFile { blob, kind })))
 }

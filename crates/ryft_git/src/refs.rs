@@ -5,8 +5,8 @@ use std::{
 };
 
 use git2::{
-    ErrorCode, Oid, ReferenceType, Repository, RepositoryState, SubmoduleIgnore, SubmoduleStatus,
-    WorktreeLockStatus,
+    ErrorCode, ObjectFormat, Oid, ReferenceType, Repository, RepositoryState, SubmoduleIgnore,
+    SubmoduleStatus, WorktreeLockStatus,
 };
 
 use crate::{GitError, Identity, identity_from_config, status::lossy, strip_trailing_separator};
@@ -29,6 +29,8 @@ pub struct RepoSnapshot {
     /// one, `main` or `master` when such a branch exists.
     pub default_branch: Option<String>,
     pub refs_fingerprint: u64,
+    /// SHA-1 or SHA-256: how the repository names its objects.
+    pub object_format: ObjectFormat,
 }
 
 impl RepoSnapshot {
@@ -359,6 +361,7 @@ pub fn load_snapshot(workdir: &Path) -> Result<RepoSnapshot, GitError> {
         labels_by_oid,
         default_branch,
         refs_fingerprint: fingerprint.finish(),
+        object_format: repository.object_format(),
     })
 }
 
@@ -497,6 +500,14 @@ fn head_of(repository: &Repository) -> (Option<String>, Option<Oid>) {
     };
     let branch = head.is_branch().then(|| head.shorthand_bytes()).map(lossy);
     (branch, head.target())
+}
+
+/// The checked-out branch, born or not; `None` when HEAD is detached.
+pub(crate) fn head_branch_name(workdir: &Path) -> Result<Option<String>, GitError> {
+    Ok(match head_state(&Repository::open(workdir)?)? {
+        HeadState::Branch { name, .. } | HeadState::Unborn { name } => Some(name),
+        HeadState::Detached { .. } => None,
+    })
 }
 
 fn head_state(repository: &Repository) -> Result<HeadState, GitError> {

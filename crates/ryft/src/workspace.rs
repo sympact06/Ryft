@@ -718,6 +718,7 @@ fn init_actions(cx: &mut App) {
             ),
             MenuItem::action("Undo Last Commit", crate::UndoLastCommit),
             MenuItem::action("Recover from Reflog…", crate::ShowReflog),
+            MenuItem::action("Convert Hash Algorithm…", crate::ConvertRepository),
             MenuItem::separator(),
             MenuItem::action("Switch Profile…", crate::SwitchProfile),
         ]),
@@ -2250,6 +2251,19 @@ impl Workspace {
                 Box::new(crate::ShowReflog),
                 false,
             ));
+            if let Some(snapshot) = repository.snapshot() {
+                let target = ryft_git::other_object_format(snapshot.object_format);
+                entries.push((
+                    format!(
+                        "Convert Repository to {}…",
+                        ryft_git::object_format_name(target)
+                    )
+                    .into(),
+                    IconName::RefreshCw,
+                    Box::new(crate::ConvertRepository),
+                    false,
+                ));
+            }
             if AppServices::global(cx).git_lfs.is_some() {
                 entries.push((
                     "Pull LFS Files".into(),
@@ -2417,19 +2431,113 @@ impl Workspace {
         let HeadState::Branch { name, .. } = &snapshot.head else {
             return;
         };
-        if snapshot.head_upstream().is_none() {
-            window.push_notification(
-                Notification::error(format!("{name} has no upstream branch.")).title("Pull"),
-                cx,
-            );
-            return;
-        }
         let strategy = match AppServices::global(cx).settings.pull_mode {
             PullMode::FastForwardIfPossible => PullStrategy::FastForwardIfPossible,
             PullMode::FastForwardOnly => PullStrategy::FastForwardOnly,
             PullMode::Rebase => PullStrategy::Rebase,
         };
-        self.run(Operation::Pull(strategy), cx);
+        if snapshot.head_upstream().is_some() {
+            self.run(Operation::Pull(strategy), cx);
+            return;
+        }
+        // A branch whose first push failed has no upstream yet, though the
+        // remote may already have a branch of its name to pull first.
+        match pull_source(&snapshot, name) {
+            Some((remote, branch)) => self.run(
+                Operation::PullFrom {
+                    remote,
+                    branch,
+                    strategy,
+                    allow_unrelated: false,
+                },
+                cx,
+            ),
+            None => window.push_notification(
+                Notification::error(format!("{name} has no upstream branch.")).title("Pull"),
+                cx,
+            ),
+        }
+    }
+
+    /// Merges the remote branch the current branch pulls from although the
+    /// two share no history, such as a new local repository and a remote
+    /// created with a README.
+    fn combine_histories(&mut self, cx: &mut Context<Self>) {
+        let Some(snapshot) = self
+            .repository()
+            .and_then(|repository| repository.read(cx).snapshot().cloned())
+        else {
+            return;
+        };
+        let Some(name) = snapshot.head_branch() else {
+            return;
+        };
+        let source = match snapshot.head_upstream() {
+            Some(upstream) => Some((upstream.remote.clone(), upstream.branch.clone())),
+            None => pull_source(&snapshot, name),
+        };
+        if let Some((remote, branch)) = source {
+            self.run(
+                Operation::PullFrom {
+                    remote,
+                    branch,
+                    strategy: PullStrategy::FastForwardIfPossible,
+                    allow_unrelated: true,
+                },
+                cx,
+            );
+        }
+    }
+
+    /// Asks to convert the repository to the other object format, or says
+    /// why it can't be.
+    fn convert_repository(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repository) = self.repository().cloned() else {
+            return;
+        };
+        let location = repository.read(cx).location().clone();
+        let check = cx.background_spawn(async move { ryft_git::check_conversion(&location) });
+        cx.spawn_in(window, async move |_, cx| {
+            let check = check.await;
+            cx.update(|window, cx| {
+                let check = match check {
+                    Ok(check) => check,
+                    Err(error) => {
+                        window.push_notification(
+                            Notification::error(error.to_string()).title("Convert Repository"),
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                let target = ryft_git::object_format_name(check.target);
+                if let Some(refusal) = check.refusal {
+                    window.push_notification(
+                        Notification::error(refusal).title(format!("Convert to {target}")),
+                        cx,
+                    );
+                    return;
+                }
+                dialogs::confirm(
+                    dialogs::Confirmation::new(
+                        format!("Convert this repository to {target}?"),
+                        "Convert",
+                    )
+                    .danger()
+                    .description(conversion_description(&check)),
+                    move |_, cx| {
+                        let target = check.target;
+                        repository.update(cx, |repository, cx| {
+                            repository.run(Operation::ConvertObjectFormat(target), cx)
+                        });
+                    },
+                    window,
+                    cx,
+                );
+            })
+            .log_err();
+        })
+        .detach();
     }
 
     /// Pushes `branch` (HEAD's branch when `None`) to its upstream, or
@@ -2795,6 +2903,7 @@ impl Workspace {
                             github_login: signed_in_login
                                 .clone()
                                 .filter(|_| kind == Some(CommandErrorKind::Authentication)),
+                            object_format: None,
                         };
                         crate::telemetry::error_shown(ErrorArea::Clone, error_kind, cx);
                         push_failure("Clone failed".into(), &error, window, cx);
@@ -2905,7 +3014,7 @@ impl Workspace {
             );
             return;
         };
-        let Ok(oid) = Oid::from_str(oid) else {
+        let Ok(oid) = ryft_git::parse_oid(oid) else {
             return;
         };
         let selection = if since_fork {
@@ -2982,7 +3091,7 @@ impl Workspace {
         let Some(repository) = self.repository().cloned() else {
             return;
         };
-        let oid = match Oid::from_str(oid) {
+        let oid = match ryft_git::parse_oid(oid) {
             Ok(oid) => oid,
             Err(error) => {
                 window.push_notification(Notification::error(error.to_string()), cx);
@@ -3032,7 +3141,7 @@ impl Workspace {
         let Some(repository) = self.repository().cloned() else {
             return;
         };
-        let Ok(base) = Oid::from_str(oid) else {
+        let Ok(base) = ryft_git::parse_oid(oid) else {
             return;
         };
         let workdir = repository.read(cx).workdir().to_path_buf();
@@ -3105,7 +3214,7 @@ impl Workspace {
         let Some(repository) = self.repository().cloned() else {
             return;
         };
-        let Ok(target) = Oid::from_str(oid) else {
+        let Ok(target) = ryft_git::parse_oid(oid) else {
             return;
         };
         let workdir = repository.read(cx).workdir().to_path_buf();
@@ -3228,7 +3337,7 @@ impl Workspace {
         };
         let Ok(mut targets) = oids
             .iter()
-            .map(|oid| Oid::from_str(oid))
+            .map(|oid| ryft_git::parse_oid(oid))
             .collect::<Result<Vec<_>, _>>()
         else {
             return;
@@ -3395,6 +3504,10 @@ impl Workspace {
         let services = AppServices::global(cx);
         let git = services.git.clone();
         let default_branch = services.settings.default_branch_name.clone();
+        let format = match services.settings.new_repository_hash {
+            ryft_config::HashAlgorithm::Sha1 => ryft_git::ObjectFormat::Sha1,
+            ryft_config::HashAlgorithm::Sha256 => ryft_git::ObjectFormat::Sha256,
+        };
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else {
                 return;
@@ -3408,7 +3521,7 @@ impl Workspace {
                         .spawn(async move {
                             let created = !path.join(".git").exists();
                             if created {
-                                ryft_git::init_repository(&git, &path, &default_branch)?;
+                                ryft_git::init_repository(&git, &path, &default_branch, format)?;
                             }
                             Ok::<_, GitError>((path, created))
                         })
@@ -3498,7 +3611,7 @@ impl Workspace {
         let Some(repository) = self.repository().cloned() else {
             return;
         };
-        let start = match Oid::from_str(oid) {
+        let start = match ryft_git::parse_oid(oid) {
             Ok(oid) => Some(BranchStart {
                 reference: oid.to_string(),
                 label: self.commit_label(oid, cx).into(),
@@ -3520,7 +3633,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Ok(oid) = Oid::from_str(oid) else {
+        let Ok(oid) = ryft_git::parse_oid(oid) else {
             return;
         };
         let head = self.head_name(cx);
@@ -4288,6 +4401,36 @@ impl Workspace {
     }
 }
 
+/// The remote branch a branch without an upstream pulls from: the branch of
+/// the same name on the remote that has one, preferring `origin`, or else on
+/// `origin` or the only remote, which `git pull` asks for that branch.
+fn pull_source(snapshot: &ryft_git::RepoSnapshot, name: &str) -> Option<(String, String)> {
+    let known = snapshot
+        .remote_branches
+        .iter()
+        .filter(|branch| branch.name == name)
+        .map(|branch| branch.remote.as_str());
+    let remotes = snapshot.remotes.iter().map(|remote| remote.name.as_str());
+    let pick = |names: Vec<&str>| match names.as_slice() {
+        [only] => Some(only.to_string()),
+        names => names.contains(&"origin").then(|| "origin".to_string()),
+    };
+    let remote = pick(known.collect()).or_else(|| pick(remotes.collect()))?;
+    Some((remote, name.to_string()))
+}
+
+/// What converting the repository changes, for its confirmation.
+fn conversion_description(check: &ryft_git::ConversionCheck) -> String {
+    let target = ryft_git::object_format_name(check.target);
+    let mut text = format!(
+        "Every commit gets a new {target} ID. Branches, tags, stashes and your uncommitted changes stay. Commit signatures are removed, the undo history and reflog are cleared, and remote branches return with the next fetch. The old repository is kept in .git as a backup."
+    );
+    if check.has_notes {
+        text.push_str(" Git notes aren't converted.");
+    }
+    text
+}
+
 /// The actionable explanation shown for a failed git command.
 pub fn failure_message(error: &OperationError, profile_name: &str) -> String {
     let remote = error.remote.as_deref().unwrap_or("the remote");
@@ -4313,6 +4456,18 @@ pub fn failure_message(error: &OperationError, profile_name: &str) -> String {
             "Push rejected: the remote has commits you don't have. Pull first, then push."
                 .to_string()
         }
+        Some(CommandErrorKind::HashMismatch) => {
+            let local = error.object_format.unwrap_or(ryft_git::ObjectFormat::Sha1);
+            format!(
+                "This repository uses {}, but {remote} uses {}. Git can't push or pull between them. Convert this repository to {} to work with {remote}.",
+                ryft_git::object_format_name(local),
+                ryft_git::object_format_name(ryft_git::other_object_format(local)),
+                ryft_git::object_format_name(ryft_git::other_object_format(local)),
+            )
+        }
+        Some(CommandErrorKind::UnrelatedHistories) => format!(
+            "This branch and the one on {remote} share no commits, such as when {remote} was created with its own README. Combine Histories merges both, keeping every file."
+        ),
         Some(CommandErrorKind::Diverged) => "Can't fast-forward: local and remote branches have diverged. Use Pull (merge) or Pull (rebase).".to_string(),
         Some(CommandErrorKind::WouldOverwrite) => {
             "Your local changes would be overwritten. Commit or stash them first.".to_string()
@@ -4385,7 +4540,32 @@ fn push_failure(label: SharedString, error: &OperationError, window: &mut Window
     let mut notification = Notification::error(message)
         .title(label.clone())
         .autohide(false);
-    if error.kind == Some(CommandErrorKind::Rejected) && !lease_expired(error) {
+    if error.kind == Some(CommandErrorKind::HashMismatch) {
+        let target = ryft_git::object_format_name(ryft_git::other_object_format(
+            error.object_format.unwrap_or(ryft_git::ObjectFormat::Sha1),
+        ));
+        notification = notification.action(move |_, _, cx| {
+            Button::new("notification-convert")
+                .small()
+                .primary()
+                .label(format!("Convert to {target}"))
+                .on_click(cx.listener(|notification, _, window, cx| {
+                    window.dispatch_action(Box::new(crate::ConvertRepository), cx);
+                    notification.dismiss(window, cx);
+                }))
+        });
+    } else if error.kind == Some(CommandErrorKind::UnrelatedHistories) {
+        notification = notification.action(|_, _, cx| {
+            Button::new("notification-combine")
+                .small()
+                .primary()
+                .label("Combine Histories")
+                .on_click(cx.listener(|notification, _, window, cx| {
+                    window.dispatch_action(Box::new(crate::CombineHistories), cx);
+                    notification.dismiss(window, cx);
+                }))
+        });
+    } else if error.kind == Some(CommandErrorKind::Rejected) && !lease_expired(error) {
         notification = notification.action(|_, _, cx| {
             Button::new("notification-pull")
                 .small()
@@ -4640,7 +4820,7 @@ impl Render for Workspace {
             )
             .on_action(
                 cx.listener(|this, action: &crate::CheckoutCommit, window, cx| {
-                    match ryft_git::Oid::from_str(&action.oid) {
+                    match ryft_git::parse_oid(&action.oid) {
                         Ok(oid) => this.run(Operation::Switch(SwitchTarget::Detached(oid)), cx),
                         Err(error) => window.push_notification(
                             Notification::error(error.to_string()).title("Couldn't check out"),
@@ -4845,6 +5025,14 @@ impl Render for Workspace {
                         cx,
                     )
                 }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::ConvertRepository, window, cx| {
+                    this.convert_repository(window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::CombineHistories, _, cx| this.combine_histories(cx)),
             )
             .on_action(cx.listener(|this, _: &crate::PruneWorktrees, _, cx| {
                 this.run(Operation::PruneWorktrees, cx)

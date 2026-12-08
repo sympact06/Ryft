@@ -286,24 +286,159 @@ impl GitCli {
             }));
         }
         if !status.success() {
-            let combined = format!("{stdout}\n{stderr}");
-            let summary = first_meaningful_line(&stderr)
-                .or_else(|| first_meaningful_line(&stdout))
-                .unwrap_or_default();
-            let details = if stderr.trim().is_empty() {
-                stdout
-            } else {
-                stderr
-            };
-            return Err(GitError::Command(CommandError {
-                kind: classify(&combined),
-                summary,
-                stderr: details,
-                args: arguments,
-            }));
+            return Err(command_failed(stdout, stderr, arguments));
         }
         Ok(CommandOutput { stdout, stderr })
     }
+
+    /// Runs `git <first>` with its output fed to `git <second>`, like
+    /// `git <first> | git <second>`, and reports each line the second prints
+    /// as progress. A failure reports the second command's error when it
+    /// failed and the first's otherwise.
+    pub(crate) fn pipe(
+        &self,
+        cwd: &Path,
+        first: &[&OsStr],
+        second: &[&OsStr],
+        context: &ExecContext,
+        options: RunOptions,
+    ) -> Result<(), GitError> {
+        let RunOptions {
+            stdin: _,
+            mut on_progress,
+            cancel,
+        } = options;
+        let spawn = |args: &[&OsStr], stdin: Stdio| {
+            let mut command = self.command(cwd, args, context);
+            command
+                .stdin(stdin)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+            command.spawn().map_err(GitError::Io)
+        };
+        let mut producer = spawn(first, Stdio::null())?;
+        let feed = producer.stdout.take().map_or_else(Stdio::null, Stdio::from);
+        let mut consumer = match spawn(second, feed) {
+            Ok(consumer) => consumer,
+            Err(error) => {
+                stop_process_tree(&mut producer);
+                return Err(error);
+            }
+        };
+        let producer_stderr = producer.stderr.take();
+        let consumer_stdout = consumer.stdout.take();
+        let consumer_stderr = consumer.stderr.take();
+        let mut cancelled = false;
+        let (statuses, producer_stderr, consumer_stderr) = std::thread::scope(|scope| {
+            let read_all = |pipe: Option<std::process::ChildStderr>| {
+                let mut bytes = Vec::new();
+                if let Some(mut pipe) = pipe
+                    && let Err(error) = pipe.read_to_end(&mut bytes)
+                {
+                    tracing::warn!("couldn't read git stderr: {error}");
+                }
+                String::from_utf8_lossy(&bytes).into_owned()
+            };
+            let producer_reader = scope.spawn(move || read_all(producer_stderr));
+            let consumer_reader = scope.spawn(move || read_all(consumer_stderr));
+            let progress_reader = scope.spawn(move || {
+                let Some(pipe) = consumer_stdout else {
+                    return;
+                };
+                for line in std::io::BufRead::lines(std::io::BufReader::new(pipe)) {
+                    let Ok(line) = line else {
+                        break;
+                    };
+                    if let Some(callback) = on_progress.as_mut()
+                        && !line.trim().is_empty()
+                    {
+                        callback(parse_progress(&line));
+                    }
+                }
+            });
+            let mut producer_status = None;
+            let mut consumer_status = None;
+            let statuses = loop {
+                for (child, status) in [
+                    (&mut producer, &mut producer_status),
+                    (&mut consumer, &mut consumer_status),
+                ] {
+                    if status.is_none() {
+                        match child.try_wait() {
+                            Ok(found) => *status = found,
+                            Err(error) => return (Err(error), String::new(), String::new()),
+                        }
+                    }
+                }
+                if let (Some(producer), Some(consumer)) = (producer_status, consumer_status) {
+                    break Ok((producer, consumer));
+                }
+                if !cancelled
+                    && cancel
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                {
+                    cancelled = true;
+                    stop_process_tree(&mut producer);
+                    stop_process_tree(&mut consumer);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            progress_reader.join().ok();
+            let producer_stderr = producer_reader.join().unwrap_or_default();
+            let consumer_stderr = consumer_reader.join().unwrap_or_default();
+            (statuses, producer_stderr, consumer_stderr)
+        });
+        let (producer_status, consumer_status) = statuses?;
+        let arguments = |args: &[&OsStr]| -> Vec<String> {
+            args.iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect()
+        };
+        if cancelled {
+            return Err(GitError::Command(CommandError {
+                kind: CommandErrorKind::Cancelled,
+                summary: "Cancelled".to_string(),
+                stderr: consumer_stderr,
+                args: arguments(second),
+            }));
+        }
+        if !consumer_status.success() {
+            return Err(command_failed(
+                String::new(),
+                consumer_stderr,
+                arguments(second),
+            ));
+        }
+        if !producer_status.success() {
+            return Err(command_failed(
+                String::new(),
+                producer_stderr,
+                arguments(first),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn command_failed(stdout: String, stderr: String, args: Vec<String>) -> GitError {
+    let combined = format!("{stdout}\n{stderr}");
+    let summary = first_meaningful_line(&stderr)
+        .or_else(|| first_meaningful_line(&stdout))
+        .unwrap_or_default();
+    let details = if stderr.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
+    GitError::Command(CommandError {
+        kind: classify(&combined),
+        summary,
+        stderr: details,
+        args,
+    })
 }
 
 fn stop_process_tree(child: &mut std::process::Child) {
@@ -469,7 +604,15 @@ pub fn classify(output: &str) -> CommandErrorKind {
             .iter()
             .any(|needle| text.contains(&needle.to_lowercase()))
     };
-    if contains_any(&["index.lock", ".lock': file exists"]) {
+    // Before rejections and network errors: over HTTP git also reports the
+    // push as rejected, and over SSH as a remote it couldn't read from.
+    if contains_any(&[
+        "does not support this repository's hash algorithm",
+        "does not support this repository's object format",
+        "mismatched algorithms",
+    ]) {
+        CommandErrorKind::HashMismatch
+    } else if contains_any(&["index.lock", ".lock': file exists"]) {
         CommandErrorKind::Locked
     } else if contains_any(&[
         "gpg failed to sign the data",
@@ -501,6 +644,8 @@ pub fn classify(output: &str) -> CommandErrorKind {
         "failed to push some refs",
     ]) {
         CommandErrorKind::Rejected
+    } else if contains_any(&["refusing to merge unrelated histories"]) {
+        CommandErrorKind::UnrelatedHistories
     } else if contains_any(&["Not possible to fast-forward", "have diverged"]) {
         CommandErrorKind::Diverged
     } else if contains_any(&[
@@ -596,9 +741,34 @@ mod tests {
             ),
             CommandErrorKind::Signing
         );
+        // Git 2.55 pushing a SHA-1 repository to a SHA-256 one over HTTP.
+        assert_eq!(
+            classify(
+                "fatal: the receiving end does not support this repository's hash algorithm\nfatal: the remote end hung up unexpectedly\n ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs to 'https://x/r'"
+            ),
+            CommandErrorKind::HashMismatch
+        );
+        assert_eq!(
+            classify(
+                "fatal: the receiving end does not support this repository's hash algorithm\nfatal: Could not read from remote repository."
+            ),
+            CommandErrorKind::HashMismatch
+        );
+        assert_eq!(
+            classify("fatal: mismatched algorithms: client sha1; server sha256"),
+            CommandErrorKind::HashMismatch
+        );
+        assert_eq!(
+            classify("fatal: Server does not support this repository's object format"),
+            CommandErrorKind::HashMismatch
+        );
         assert_eq!(
             classify(" ! [rejected]        main -> main (fetch first)"),
             CommandErrorKind::Rejected
+        );
+        assert_eq!(
+            classify("fatal: refusing to merge unrelated histories"),
+            CommandErrorKind::UnrelatedHistories
         );
         assert_eq!(
             classify("fatal: Not possible to fast-forward, aborting."),

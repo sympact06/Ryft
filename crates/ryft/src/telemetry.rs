@@ -20,7 +20,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{App, AppContext as _, Global, Subscription, Task};
 use ryft_config::{
-    Appearance, DiffInlineHighlight, DiffLayout, PullMode, Settings, SigningFormat, TokenSource,
+    Appearance, DiffInlineHighlight, DiffLayout, HashAlgorithm, PullMode, Settings, SigningFormat,
+    TokenSource,
 };
 use ryft_git::{
     ConflictSide, GitError, Operation, PatchKind, PullStrategy, RebaseAction, ResetMode,
@@ -626,6 +627,7 @@ pub fn settings_changed(old: &Settings, new: &Settings, cx: &mut App) {
         auto_fetch_minutes,
         pull_mode,
         default_branch_name,
+        new_repository_hash,
         check_for_updates,
         git_executable,
         terminal_app,
@@ -694,6 +696,13 @@ pub fn settings_changed(old: &Settings, new: &Settings, cx: &mut App) {
             "default_branch_name",
             name(DefaultBranch::from_setting(default_branch_name).name()),
         ));
+    }
+    if old.new_repository_hash != *new_repository_hash {
+        let value = match new_repository_hash {
+            HashAlgorithm::Sha1 => "sha1",
+            HashAlgorithm::Sha256 => "sha256",
+        };
+        changes.push(("new_repository_hash", name(value)));
     }
     if old.check_for_updates != *check_for_updates {
         changes.push(("check_for_updates", SettingValue::Bool(*check_for_updates)));

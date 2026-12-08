@@ -424,6 +424,8 @@ pub struct OperationError {
     /// The GitHub login whose sign-in the remote rejected: authentication
     /// failed on an HTTPS github.com remote of a signed-in profile.
     pub github_login: Option<String>,
+    /// The repository's object format, when the operation ran in one.
+    pub object_format: Option<ryft_git::ObjectFormat>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1390,6 +1392,7 @@ impl Repository {
                     remote,
                     is_network: operation.is_network(),
                     github_login: None,
+                    object_format: None,
                 },
             });
             return;
@@ -1617,6 +1620,15 @@ impl Repository {
         if succeeded && matches!(operation, Operation::Abort(_)) {
             self.pending_sequence = None;
         }
+        // Every commit has a new ID: the undo entries name the old ones, and
+        // the watcher still watches the git directory the conversion moved.
+        if succeeded && matches!(operation, Operation::ConvertObjectFormat(_)) {
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+            if self.shown {
+                self.watcher = self.start_watcher(cx).log_err();
+            }
+        }
         self.refresh(RefreshScope::ALL, cx);
         match result {
             Ok(OperationResult {
@@ -1721,6 +1733,10 @@ impl Repository {
                             remote,
                             is_network: operation.is_network(),
                             github_login,
+                            object_format: self
+                                .snapshot
+                                .as_ref()
+                                .map(|snapshot| snapshot.object_format),
                         };
                         if interactive {
                             cx.emit(RepositoryEvent::OperationFailed { label, error });
@@ -1875,6 +1891,7 @@ impl Repository {
             | Operation::PushWithLease { remote, .. }
             | Operation::DeleteRemoteBranch { remote, .. }
             | Operation::FetchPullRequest { remote, .. }
+            | Operation::PullFrom { remote, .. }
             | Operation::PushTag { remote, .. }
             | Operation::DeleteRemoteTag { remote, .. } => {
                 return Some(remote.clone());
@@ -2149,7 +2166,21 @@ fn success_message(
             Some(format!("Deleted {remote}/{branch}"))
         }
         Operation::Fetch => Some("Fetched".to_string()),
-        Operation::Pull(_) => Some("Pulled".to_string()),
+        Operation::Pull(_)
+        | Operation::PullFrom {
+            allow_unrelated: false,
+            ..
+        } => Some("Pulled".to_string()),
+        Operation::PullFrom {
+            remote,
+            branch,
+            allow_unrelated: true,
+            ..
+        } => Some(format!("Combined with {remote}/{branch}")),
+        Operation::ConvertObjectFormat(target) => Some(format!(
+            "Converted to {}. Fetch to bring back the remote branches.",
+            ryft_git::object_format_name(*target)
+        )),
         Operation::Push {
             remote,
             local_branch,
