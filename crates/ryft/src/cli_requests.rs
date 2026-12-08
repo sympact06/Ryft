@@ -1110,7 +1110,7 @@ fn failure_from(error: &OperationError) -> Failure {
     };
     let message = match error.kind {
         // The profile name only matters for sign-in and signing failures.
-        Some(CommandErrorKind::HashMismatch) => {
+        Some(CommandErrorKind::HashMismatch | CommandErrorKind::UnrelatedHistories) => {
             crate::workspace::failure_message(error, "")
         }
         _ if code == ErrorCode::Rejected => {

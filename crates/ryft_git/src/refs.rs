@@ -502,6 +502,14 @@ fn head_of(repository: &Repository) -> (Option<String>, Option<Oid>) {
     (branch, head.target())
 }
 
+/// The checked-out branch, born or not; `None` when HEAD is detached.
+pub(crate) fn head_branch_name(workdir: &Path) -> Result<Option<String>, GitError> {
+    Ok(match head_state(&Repository::open(workdir)?)? {
+        HeadState::Branch { name, .. } | HeadState::Unborn { name } => Some(name),
+        HeadState::Detached { .. } => None,
+    })
+}
+
 fn head_state(repository: &Repository) -> Result<HeadState, GitError> {
     match repository.head() {
         Ok(head) => {

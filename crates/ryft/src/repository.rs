@@ -1891,6 +1891,7 @@ impl Repository {
             | Operation::PushWithLease { remote, .. }
             | Operation::DeleteRemoteBranch { remote, .. }
             | Operation::FetchPullRequest { remote, .. }
+            | Operation::PullFrom { remote, .. }
             | Operation::PushTag { remote, .. }
             | Operation::DeleteRemoteTag { remote, .. } => {
                 return Some(remote.clone());
@@ -2165,7 +2166,17 @@ fn success_message(
             Some(format!("Deleted {remote}/{branch}"))
         }
         Operation::Fetch => Some("Fetched".to_string()),
-        Operation::Pull(_) => Some("Pulled".to_string()),
+        Operation::Pull(_)
+        | Operation::PullFrom {
+            allow_unrelated: false,
+            ..
+        } => Some("Pulled".to_string()),
+        Operation::PullFrom {
+            remote,
+            branch,
+            allow_unrelated: true,
+            ..
+        } => Some(format!("Combined with {remote}/{branch}")),
         Operation::ConvertObjectFormat(target) => Some(format!(
             "Converted to {}. Fetch to bring back the remote branches.",
             ryft_git::object_format_name(*target)

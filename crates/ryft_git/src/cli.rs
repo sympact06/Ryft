@@ -644,6 +644,8 @@ pub fn classify(output: &str) -> CommandErrorKind {
         "failed to push some refs",
     ]) {
         CommandErrorKind::Rejected
+    } else if contains_any(&["refusing to merge unrelated histories"]) {
+        CommandErrorKind::UnrelatedHistories
     } else if contains_any(&["Not possible to fast-forward", "have diverged"]) {
         CommandErrorKind::Diverged
     } else if contains_any(&[
@@ -763,6 +765,10 @@ mod tests {
         assert_eq!(
             classify(" ! [rejected]        main -> main (fetch first)"),
             CommandErrorKind::Rejected
+        );
+        assert_eq!(
+            classify("fatal: refusing to merge unrelated histories"),
+            CommandErrorKind::UnrelatedHistories
         );
         assert_eq!(
             classify("fatal: Not possible to fast-forward, aborting."),

@@ -92,6 +92,7 @@ gpui_kit::actions!(
         UpdateSubmodules,
         PruneWorktrees,
         ConvertRepository,
+        CombineHistories,
         PullLfsFiles,
         ToggleSidebar,
         Quit,

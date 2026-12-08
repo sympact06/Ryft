@@ -252,7 +252,8 @@ pub fn prepare_undo(
         | Operation::InteractiveRebase { .. }
         | Operation::CherryPick { .. }
         | Operation::Revert { .. }
-        | Operation::Pull(_) => head_before(&repository, HeadMode::Keep)?,
+        | Operation::Pull(_)
+        | Operation::PullFrom { .. } => head_before(&repository, HeadMode::Keep)?,
         Operation::Reset {
             mode: ResetMode::Hard,
             ..

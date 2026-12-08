@@ -172,6 +172,9 @@ pub enum CommandErrorKind {
     /// The remote uses the other object format (SHA-1 or SHA-256), so Git
     /// can't push or fetch between them.
     HashMismatch,
+    /// A merge refused because the branches share no history, such as a new
+    /// local repository and a remote created with its own first commit.
+    UnrelatedHistories,
     Network,
     Other,
 }
@@ -191,6 +194,7 @@ impl CommandErrorKind {
             CommandErrorKind::NothingToCommit => "nothing_to_commit",
             CommandErrorKind::Signing => "signing",
             CommandErrorKind::HashMismatch => "hash_mismatch",
+            CommandErrorKind::UnrelatedHistories => "unrelated_histories",
             CommandErrorKind::Network => "network",
             CommandErrorKind::Other => "other",
         }

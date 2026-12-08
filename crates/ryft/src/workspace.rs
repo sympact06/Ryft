@@ -2431,19 +2431,62 @@ impl Workspace {
         let HeadState::Branch { name, .. } = &snapshot.head else {
             return;
         };
-        if snapshot.head_upstream().is_none() {
-            window.push_notification(
-                Notification::error(format!("{name} has no upstream branch.")).title("Pull"),
-                cx,
-            );
-            return;
-        }
         let strategy = match AppServices::global(cx).settings.pull_mode {
             PullMode::FastForwardIfPossible => PullStrategy::FastForwardIfPossible,
             PullMode::FastForwardOnly => PullStrategy::FastForwardOnly,
             PullMode::Rebase => PullStrategy::Rebase,
         };
-        self.run(Operation::Pull(strategy), cx);
+        if snapshot.head_upstream().is_some() {
+            self.run(Operation::Pull(strategy), cx);
+            return;
+        }
+        // A branch whose first push failed has no upstream yet, though the
+        // remote may already have a branch of its name to pull first.
+        match pull_source(&snapshot, name) {
+            Some((remote, branch)) => self.run(
+                Operation::PullFrom {
+                    remote,
+                    branch,
+                    strategy,
+                    allow_unrelated: false,
+                },
+                cx,
+            ),
+            None => window.push_notification(
+                Notification::error(format!("{name} has no upstream branch.")).title("Pull"),
+                cx,
+            ),
+        }
+    }
+
+    /// Merges the remote branch the current branch pulls from although the
+    /// two share no history, such as a new local repository and a remote
+    /// created with a README.
+    fn combine_histories(&mut self, cx: &mut Context<Self>) {
+        let Some(snapshot) = self
+            .repository()
+            .and_then(|repository| repository.read(cx).snapshot().cloned())
+        else {
+            return;
+        };
+        let Some(name) = snapshot.head_branch() else {
+            return;
+        };
+        let source = match snapshot.head_upstream() {
+            Some(upstream) => Some((upstream.remote.clone(), upstream.branch.clone())),
+            None => pull_source(&snapshot, name),
+        };
+        if let Some((remote, branch)) = source {
+            self.run(
+                Operation::PullFrom {
+                    remote,
+                    branch,
+                    strategy: PullStrategy::FastForwardIfPossible,
+                    allow_unrelated: true,
+                },
+                cx,
+            );
+        }
     }
 
     /// Asks to convert the repository to the other object format, or says
@@ -4354,6 +4397,24 @@ impl Workspace {
     }
 }
 
+/// The remote branch a branch without an upstream pulls from: the branch of
+/// the same name on the remote that has one, preferring `origin`, or else on
+/// `origin` or the only remote, which `git pull` asks for that branch.
+fn pull_source(snapshot: &ryft_git::RepoSnapshot, name: &str) -> Option<(String, String)> {
+    let known = snapshot
+        .remote_branches
+        .iter()
+        .filter(|branch| branch.name == name)
+        .map(|branch| branch.remote.as_str());
+    let remotes = snapshot.remotes.iter().map(|remote| remote.name.as_str());
+    let pick = |names: Vec<&str>| match names.as_slice() {
+        [only] => Some(only.to_string()),
+        names => names.contains(&"origin").then(|| "origin".to_string()),
+    };
+    let remote = pick(known.collect()).or_else(|| pick(remotes.collect()))?;
+    Some((remote, name.to_string()))
+}
+
 /// What converting the repository changes, for its confirmation.
 fn conversion_description(check: &ryft_git::ConversionCheck) -> String {
     let target = ryft_git::object_format_name(check.target);
@@ -4400,6 +4461,9 @@ pub fn failure_message(error: &OperationError, profile_name: &str) -> String {
                 ryft_git::object_format_name(ryft_git::other_object_format(local)),
             )
         }
+        Some(CommandErrorKind::UnrelatedHistories) => format!(
+            "This branch and the one on {remote} share no commits, such as when {remote} was created with its own README. Combine Histories merges both, keeping every file."
+        ),
         Some(CommandErrorKind::Diverged) => "Can't fast-forward: local and remote branches have diverged. Use Pull (merge) or Pull (rebase).".to_string(),
         Some(CommandErrorKind::WouldOverwrite) => {
             "Your local changes would be overwritten. Commit or stash them first.".to_string()
@@ -4483,6 +4547,17 @@ fn push_failure(label: SharedString, error: &OperationError, window: &mut Window
                 .label(format!("Convert to {target}"))
                 .on_click(cx.listener(|notification, _, window, cx| {
                     window.dispatch_action(Box::new(crate::ConvertRepository), cx);
+                    notification.dismiss(window, cx);
+                }))
+        });
+    } else if error.kind == Some(CommandErrorKind::UnrelatedHistories) {
+        notification = notification.action(|_, _, cx| {
+            Button::new("notification-combine")
+                .small()
+                .primary()
+                .label("Combine Histories")
+                .on_click(cx.listener(|notification, _, window, cx| {
+                    window.dispatch_action(Box::new(crate::CombineHistories), cx);
                     notification.dismiss(window, cx);
                 }))
         });
@@ -4951,6 +5026,9 @@ impl Render for Workspace {
                 cx.listener(|this, _: &crate::ConvertRepository, window, cx| {
                     this.convert_repository(window, cx)
                 }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::CombineHistories, _, cx| this.combine_histories(cx)),
             )
             .on_action(cx.listener(|this, _: &crate::PruneWorktrees, _, cx| {
                 this.run(Operation::PruneWorktrees, cx)

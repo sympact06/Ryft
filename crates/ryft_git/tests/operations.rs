@@ -2217,6 +2217,13 @@ fn git_workflow_merge_takes_the_branch_when_a_tag_has_its_name() {
     assert_eq!(rev(&repo, "HEAD^2"), topic.to_string());
 }
 
+fn format_flag(format: ryft_git::ObjectFormat) -> &'static str {
+    match format {
+        ryft_git::ObjectFormat::Sha1 => "--object-format=sha1",
+        ryft_git::ObjectFormat::Sha256 => "--object-format=sha256",
+    }
+}
+
 /// Every ref with the subjects of the commits it reaches and, for an
 /// annotated tag, its message: what a conversion must keep, minus the IDs.
 fn history_by_ref(repo: &TestRepo) -> Vec<(String, String)> {
@@ -2353,3 +2360,92 @@ fn convert_object_format_refuses_submodules_and_changes_nothing() {
     assert!(!repo.workdir().join(".git-ryft-convert").exists());
 }
 
+/// A local repository pushing to a new remote of the other format that was
+/// created with its own first commit, like a GitHub repository with a README.
+#[test]
+fn git_workflow_publish_to_a_remote_of_the_other_format() {
+    let repo = base_repo();
+    let local = ryft_git::object_format(repo.workdir()).unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("remote.git");
+    repo.git_in(
+        parent.path(),
+        &[
+            "init",
+            "-q",
+            "--bare",
+            format_flag(ryft_git::other_object_format(local)),
+            &path.display().to_string(),
+        ],
+    )
+    .unwrap();
+    let url = file_url(&path);
+    // Pushed from a repository of its own: cloning an empty SHA-256
+    // repository needs Git 2.41.
+    let github = parent.path().join("github");
+    repo.git_in(
+        parent.path(),
+        &[
+            "init",
+            "-q",
+            format_flag(ryft_git::other_object_format(local)),
+            &github.display().to_string(),
+        ],
+    )
+    .unwrap();
+    std::fs::write(github.join("README.md"), "# App\n").unwrap();
+    repo.git_in(&github, &["add", "README.md"]).unwrap();
+    repo.git_in(&github, &["commit", "-q", "-m", "Initial commit"])
+        .unwrap();
+    repo.git_in(&github, &["push", "-q", &url, "HEAD:refs/heads/main"])
+        .unwrap();
+    repo.git(&["remote", "add", "origin", &url]).unwrap();
+
+    let push = Operation::Push {
+        remote: "origin".into(),
+        local_branch: "main".into(),
+        remote_branch: "main".into(),
+        set_upstream: true,
+        expected_local: None,
+    };
+    assert_eq!(
+        command_kind(run(&repo, push.clone())),
+        CommandErrorKind::HashMismatch
+    );
+    assert_eq!(
+        command_kind(run(&repo, Operation::Fetch)),
+        CommandErrorKind::HashMismatch
+    );
+
+    let remote = ryft_git::other_object_format(local);
+    run(&repo, Operation::ConvertObjectFormat(remote)).unwrap();
+    // A second click finds nothing left to convert.
+    assert!(matches!(
+        run(&repo, Operation::ConvertObjectFormat(remote)),
+        Err(GitError::Invalid(text)) if text.contains("already uses")
+    ));
+    run(&repo, Operation::Fetch).unwrap();
+    let pull = |allow_unrelated| Operation::PullFrom {
+        remote: "origin".into(),
+        branch: "main".into(),
+        strategy: PullStrategy::FastForwardIfPossible,
+        allow_unrelated,
+    };
+    assert_eq!(
+        command_kind(run(&repo, pull(false))),
+        CommandErrorKind::UnrelatedHistories
+    );
+    run(&repo, pull(true)).unwrap();
+    assert_eq!(repo.read("README.md").unwrap(), "# App\n");
+    assert_eq!(repo.read("modified.txt").unwrap(), "one\n");
+    assert_eq!(parents(&repo, "HEAD"), 2);
+
+    run(&repo, push).unwrap();
+    assert_eq!(rev(&repo, "origin/main"), repo.head().unwrap().to_string());
+    assert_eq!(
+        repo.git(&["rev-parse", "--abbrev-ref", "main@{upstream}"])
+            .unwrap()
+            .trim(),
+        "origin/main"
+    );
+}
