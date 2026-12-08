@@ -2016,7 +2016,7 @@ impl GitHubRepository {
                             ryft_github::commit_checks(&runs)
                                 .into_iter()
                                 .filter_map(|(sha, checks)| {
-                                    Some((Oid::from_str(&sha).ok()?, checks))
+                                    Some((ryft_git::parse_oid(&sha).ok()?, checks))
                                 })
                                 .collect(),
                         );
@@ -2132,7 +2132,7 @@ impl GitHubRepository {
             this.update(cx, |this, cx| match result {
                 Ok(verifications) => {
                     for (sha, verification) in verifications {
-                        if let Ok(oid) = Oid::from_str(&sha) {
+                        if let Ok(oid) = ryft_git::parse_oid(&sha) {
                             this.verifications.insert(oid, Some(verification));
                         }
                     }

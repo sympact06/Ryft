@@ -2905,7 +2905,7 @@ impl Workspace {
             );
             return;
         };
-        let Ok(oid) = Oid::from_str(oid) else {
+        let Ok(oid) = ryft_git::parse_oid(oid) else {
             return;
         };
         let selection = if since_fork {
@@ -2982,7 +2982,7 @@ impl Workspace {
         let Some(repository) = self.repository().cloned() else {
             return;
         };
-        let oid = match Oid::from_str(oid) {
+        let oid = match ryft_git::parse_oid(oid) {
             Ok(oid) => oid,
             Err(error) => {
                 window.push_notification(Notification::error(error.to_string()), cx);
@@ -3032,7 +3032,7 @@ impl Workspace {
         let Some(repository) = self.repository().cloned() else {
             return;
         };
-        let Ok(base) = Oid::from_str(oid) else {
+        let Ok(base) = ryft_git::parse_oid(oid) else {
             return;
         };
         let workdir = repository.read(cx).workdir().to_path_buf();
@@ -3105,7 +3105,7 @@ impl Workspace {
         let Some(repository) = self.repository().cloned() else {
             return;
         };
-        let Ok(target) = Oid::from_str(oid) else {
+        let Ok(target) = ryft_git::parse_oid(oid) else {
             return;
         };
         let workdir = repository.read(cx).workdir().to_path_buf();
@@ -3228,7 +3228,7 @@ impl Workspace {
         };
         let Ok(mut targets) = oids
             .iter()
-            .map(|oid| Oid::from_str(oid))
+            .map(|oid| ryft_git::parse_oid(oid))
             .collect::<Result<Vec<_>, _>>()
         else {
             return;
@@ -3498,7 +3498,7 @@ impl Workspace {
         let Some(repository) = self.repository().cloned() else {
             return;
         };
-        let start = match Oid::from_str(oid) {
+        let start = match ryft_git::parse_oid(oid) {
             Ok(oid) => Some(BranchStart {
                 reference: oid.to_string(),
                 label: self.commit_label(oid, cx).into(),
@@ -3520,7 +3520,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Ok(oid) = Oid::from_str(oid) else {
+        let Ok(oid) = ryft_git::parse_oid(oid) else {
             return;
         };
         let head = self.head_name(cx);
@@ -4640,7 +4640,7 @@ impl Render for Workspace {
             )
             .on_action(
                 cx.listener(|this, action: &crate::CheckoutCommit, window, cx| {
-                    match ryft_git::Oid::from_str(&action.oid) {
+                    match ryft_git::parse_oid(&action.oid) {
                         Ok(oid) => this.run(Operation::Switch(SwitchTarget::Detached(oid)), cx),
                         Err(error) => window.push_notification(
                             Notification::error(error.to_string()).title("Couldn't check out"),

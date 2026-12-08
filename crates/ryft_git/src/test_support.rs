@@ -100,7 +100,7 @@ impl TestRepo {
 
     pub fn head(&self) -> Result<Oid, GitError> {
         let output = self.git(&["rev-parse", "HEAD"])?;
-        Ok(Oid::from_str(output.trim())?)
+        Ok(crate::parse_oid(output.trim())?)
     }
 
     /// The merge of the local branch `branch` into HEAD the way the interface

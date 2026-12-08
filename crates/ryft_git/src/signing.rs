@@ -673,7 +673,7 @@ pub fn test_signing(
         sign,
         RunOptions::default(),
     )?;
-    let oid = Oid::from_str(commit.stdout.trim())?;
+    let oid = crate::parse_oid(commit.stdout.trim())?;
     verify_commit(git, path, oid, verify)?.ok_or_else(|| {
         GitError::Invalid("Git made the test commit without a signature.".to_string())
     })

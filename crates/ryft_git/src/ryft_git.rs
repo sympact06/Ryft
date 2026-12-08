@@ -34,7 +34,7 @@ pub use diff::{
     ToolSource, commit_file_patch, compare_file_patch, difftool_arguments, parse_patch,
     partial_patch, staged_ai_evidence, staged_ai_stamp, staged_file_patch, unstaged_file_patch,
 };
-pub use git2::Oid;
+pub use git2::{ObjectFormat, Oid};
 pub use history::{
     BlameLine, CommitDetails, CommitSummary, CompareDetails, CompareMode, EditRange, EditRefusal,
     FORCE_PUSH_PREVIEW_COMMITS, FileHistoryEntry, HeadReflogEntry, PrAiEvidence, PrAiTips,
@@ -70,6 +70,17 @@ pub use undo::{
     PendingUndo, UndoEntry, clear_undo_pins, index_differs_from_head, prepare_undo,
     release_undo_pins, sequence_finished,
 };
+
+/// Parses a full object ID in either format: 64 hex digits are SHA-256, the
+/// rest parse as SHA-1 like `Oid::from_str`.
+pub fn parse_oid(text: &str) -> Result<Oid, git2::Error> {
+    let format = if text.len() == 64 {
+        ObjectFormat::Sha256
+    } else {
+        ObjectFormat::Sha1
+    };
+    Oid::from_str_ext(text, format)
+}
 
 pub fn branch_name_is_valid(name: &str) -> bool {
     git2::Branch::name_is_valid(name).unwrap_or(false)

@@ -710,7 +710,7 @@ fn write_tree(
     cancel: &Option<Arc<AtomicBool>>,
 ) -> Result<Oid, GitError> {
     let tree = run(git, path, context, &["write-tree"], None, cancel.clone())?;
-    Ok(Oid::from_str(tree.stdout.trim())?)
+    Ok(crate::parse_oid(tree.stdout.trim())?)
 }
 
 fn run(

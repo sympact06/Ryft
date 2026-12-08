@@ -79,7 +79,7 @@ fn switch_tracks_remote_branches_and_detaches() {
     }
 
     let first = repo.git(&["rev-parse", "main"]).unwrap();
-    let first = ryft_git::Oid::from_str(first.trim()).unwrap();
+    let first = ryft_git::parse_oid(first.trim()).unwrap();
     run(&repo, Operation::Switch(SwitchTarget::Detached(first))).unwrap();
     assert_eq!(
         load_snapshot(repo.workdir()).unwrap().head,
@@ -831,7 +831,7 @@ fn push_publishes_new_branches_and_reports_rejections() {
     assert!(snapshot.head_is_published);
 
     // A commit made after the push was approved isn't published with it.
-    let approved: ryft_git::Oid = rev(&fixture.repo, "topic").parse().unwrap();
+    let approved = ryft_git::parse_oid(&rev(&fixture.repo, "topic")).unwrap();
     fixture.repo.write("topic.txt", "later\n").unwrap();
     fixture.repo.commit_all("Later topic work").unwrap();
     let push_approved = Operation::Push {
@@ -870,7 +870,7 @@ fn push_publishes_new_branches_and_reports_rejections() {
     assert_eq!(command_kind(result), CommandErrorKind::Rejected);
 
     // Someone else moved topic since this clone last fetched it.
-    let shown = rev(&fixture.repo, "origin/topic").parse().unwrap();
+    let shown = ryft_git::parse_oid(&rev(&fixture.repo, "origin/topic")).unwrap();
     fixture.other.git(&["fetch", "-q"]).unwrap();
     fixture
         .other
@@ -895,7 +895,7 @@ fn push_publishes_new_branches_and_reports_rejections() {
     );
 
     fixture.repo.git(&["fetch", "-q"]).unwrap();
-    let fetched = rev(&fixture.repo, "origin/topic").parse().unwrap();
+    let fetched = ryft_git::parse_oid(&rev(&fixture.repo, "origin/topic")).unwrap();
     let result = run(&fixture.repo, delete(shown));
     assert!(matches!(result, Err(GitError::Invalid(_))), "{result:?}");
     run(&fixture.repo, delete(fetched)).unwrap();

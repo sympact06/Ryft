@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/*"]
+exclude = ["vendor"]
 resolver = "3"
 
 [workspace.package]
@@ -12,7 +13,7 @@ anyhow = "1.0.104"
 chrono = "0.4.45"
 directories = "6.0.0"
 embed-resource = "3.0.12"
-git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
+git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2", "unstable-sha256"] }
 gpui-kit = "0.9.1"
 keyring = "4.2.0"
 notify = "8.2.2"
@@ -38,3 +39,7 @@ ryft_git = { path = "crates/ryft_git" }
 ryft_github = { path = "crates/ryft_github" }
 ryft_graph = { path = "crates/ryft_graph" }
 ryft_telemetry = { path = "crates/ryft_telemetry" }
+
+# git2 with a fix for SHA-256 support; see vendor/git2/Cargo.toml.
+[patch.crates-io]
+git2 = { path = "vendor/git2" }

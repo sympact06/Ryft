@@ -314,7 +314,7 @@ fn build_tree(
                     continue;
                 }
                 let id: SharedString = format!("pr:{}", pull.number).into();
-                let head = Oid::from_str(&pull.head.sha).unwrap_or(Oid::ZERO_SHA1);
+                let head = ryft_git::parse_oid(&pull.head.sha).unwrap_or(Oid::ZERO_SHA1);
                 pull_items.push(TreeItem::new(id.clone(), label.clone()));
                 leaves.insert(
                     id,
@@ -361,7 +361,7 @@ fn build_tree(
                         },
                         name: run_label(run),
                         label: run.display_title.clone().into(),
-                        oid: Oid::from_str(&run.head_sha).unwrap_or(Oid::ZERO_SHA1),
+                        oid: ryft_git::parse_oid(&run.head_sha).unwrap_or(Oid::ZERO_SHA1),
                     },
                 );
             }
