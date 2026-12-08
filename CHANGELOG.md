@@ -2,6 +2,16 @@
 
 Ryft's changes in each release, written by script/changelog.sh from the commit history. Ryft shows them in What's New.
 
+## 0.2.2 - 2026-12-08
+
+### Changed
+
+- Long repository and branch names in the title bar end in “…”
+
+### Fixed
+
+- The Ryft window now fits on screens down to 800 px wide
+
 ## 0.2.1 - 2026-12-06
 
 ### Fixed
