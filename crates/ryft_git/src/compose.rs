@@ -48,6 +48,9 @@ pub struct ComposeUnit {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ComposeFile {
     patch: String,
+    /// What the provider and the user see instead of the patch: for a Git
+    /// LFS file, its sizes rather than its pointer.
+    summary: Option<String>,
     parsed: Option<ParsedPatch>,
     units: Range<usize>,
 }
@@ -60,6 +63,9 @@ impl ComposeSnapshot {
     pub fn unit_patch(&self, id: u32) -> Option<String> {
         let unit = self.units.get(id.checked_sub(1)? as usize)?;
         let file = &self.files[unit.file];
+        if let Some(summary) = &file.summary {
+            return Some(summary.clone());
+        }
         match (&file.parsed, unit.hunk_index) {
             (Some(parsed), Some(index)) => {
                 String::from_utf8(partial_patch(parsed, false, |hunk, _| hunk == index)?).ok()
@@ -87,7 +93,7 @@ impl ComposeSnapshot {
                 }
             }
             output.push('\n');
-            output.push_str(&file.patch);
+            output.push_str(file.summary.as_ref().unwrap_or(&file.patch));
             if output.len() > MAX_EVIDENCE_BYTES {
                 return Err(blocked(TOO_MANY_CHANGES));
             }
@@ -228,6 +234,7 @@ pub fn compose_snapshot(
     let branch_ref = current_branch(&repository)?;
     let mut diff = repository.diff_tree_to_index(Some(&head.tree()?), Some(&index), None)?;
     diff.find_similar(Some(DiffFindOptions::new().renames(true)))?;
+    let mut summaries = Vec::with_capacity(diff.deltas().len());
     for delta in diff.deltas() {
         let old = delta.old_file();
         let new = delta.new_file();
@@ -244,22 +251,7 @@ pub fn compose_snapshot(
                 "Compose Commits cannot include renames, mode changes, symlinks or submodules.",
             ));
         }
-        for file in [delta.old_file(), delta.new_file()] {
-            if file.id().is_zero() {
-                continue;
-            }
-            let blob = repository.find_blob(file.id())?;
-            if blob
-                .content()
-                .starts_with(b"version https://git-lfs.github.com/spec/v1\n")
-                || file
-                    .path()
-                    .and_then(|path| path.to_str())
-                    .is_some_and(|path| crate::status::is_lfs(&repository, path))
-            {
-                return Err(blocked("Compose Commits cannot include Git LFS files."));
-            }
-        }
+        summaries.push(lfs_summary(&repository, &delta)?);
     }
     let patches = ai_patches(&repository, &diff, MAX_EVIDENCE_BYTES)?;
     if !patches.omitted.is_empty() {
@@ -274,9 +266,10 @@ pub fn compose_snapshot(
     }
     let mut units = Vec::new();
     let mut files = Vec::with_capacity(patches.patches.len());
-    for (delta, patch) in diff.deltas().zip(patches.patches) {
-        let parsed =
-            (delta.status() == Delta::Modified).then(|| parse_patch(patch.text.as_bytes()));
+    for ((delta, patch), summary) in diff.deltas().zip(patches.patches).zip(summaries) {
+        // Hunks of an LFS pointer aren't pointers, so an LFS file is one unit.
+        let parsed = (delta.status() == Delta::Modified && summary.is_none())
+            .then(|| parse_patch(patch.text.as_bytes()));
         let count = parsed.as_ref().map_or(1, |patch| patch.hunks.len());
         let start = units.len();
         if units.len() + count > MAX_UNITS {
@@ -292,6 +285,7 @@ pub fn compose_snapshot(
         }
         files.push(ComposeFile {
             patch: patch.text,
+            summary,
             parsed,
             units: start..units.len(),
         });
@@ -309,6 +303,46 @@ pub fn compose_snapshot(
         files,
         workdir: location.workdir.clone(),
     })
+}
+
+/// The line that stands in for a Git LFS file's patch, or `None` for a file
+/// outside LFS. A file marked for LFS whose content isn't a pointer, such as
+/// one staged without `git-lfs` or moving into LFS, blocks composing.
+fn lfs_summary(
+    repository: &Repository,
+    delta: &git2::DiffDelta<'_>,
+) -> Result<Option<String>, GitError> {
+    let file = match delta.status() {
+        Delta::Deleted => delta.old_file(),
+        _ => delta.new_file(),
+    };
+    let path = String::from_utf8_lossy(file.path_bytes().unwrap_or_default());
+    let mut marked = crate::status::is_lfs(repository, &path);
+    let mut sizes = [None, None];
+    for (size, side) in sizes.iter_mut().zip([delta.old_file(), delta.new_file()]) {
+        if side.id().is_zero() {
+            continue;
+        }
+        let blob = repository.find_blob(side.id())?;
+        marked |= blob
+            .content()
+            .starts_with(b"version https://git-lfs.github.com/spec/");
+        *size = Some(crate::restore::lfs_pointer(blob.content()).map(|(_, size)| size));
+    }
+    if !marked {
+        return Ok(None);
+    }
+    let change = match sizes {
+        [Some(Some(old)), Some(Some(new))] => format!("changed, {old} → {new} bytes"),
+        [None, Some(Some(new))] => format!("added, {new} bytes"),
+        [Some(Some(old)), None] => format!("deleted, was {old} bytes"),
+        _ => {
+            return Err(blocked(format!(
+                "Compose Commits cannot include {path}: it is marked for Git LFS but isn't stored as an LFS pointer. Commit it with the normal commit form."
+            )));
+        }
+    };
+    Ok(Some(format!("Git LFS file {path:?}: {change}\n")))
 }
 
 fn current_branch(repository: &Repository) -> Result<String, GitError> {
@@ -495,6 +529,19 @@ pub fn run_compose(
         }
         return Err(error);
     }
+    // The scratch checkout writes LFS pointers as they are: smudging would
+    // fetch or copy every LFS file in the tree only to commit pointers again.
+    // An empty `process` turns off both filter commands; Git then passes
+    // content through, which `required` would otherwise reject.
+    let mut checkout_context = context.clone();
+    checkout_context.config_overrides.extend(
+        [
+            ("filter.lfs.process", ""),
+            ("filter.lfs.smudge", ""),
+            ("filter.lfs.required", "false"),
+        ]
+        .map(|(key, value)| (key.to_owned(), value.to_owned())),
+    );
     let result = (|| {
         let scratch_repo = Repository::open(&scratch)?;
         let mut commits = Vec::with_capacity(trees.len());
@@ -504,7 +551,7 @@ pub fn run_compose(
             run(
                 git,
                 &scratch,
-                &context,
+                &checkout_context,
                 &["read-tree", "--reset", "-u", &tree.to_string()],
                 None,
                 cancel.clone(),
