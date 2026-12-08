@@ -409,3 +409,140 @@ fn stale_index_tip_or_same_tip_branch_switch_cannot_publish() {
         }
     }
 }
+
+fn lfs_pointer(object: u64, size: u64) -> String {
+    format!("version https://git-lfs.github.com/spec/v1\noid sha256:{object:064x}\nsize {size}\n")
+}
+
+#[cfg(unix)]
+#[test]
+fn composes_lfs_files_as_whole_units_without_smudging() {
+    let repo = TestRepo::new().unwrap();
+    let source = (0..32)
+        .map(|line| format!("original line {line}\n"))
+        .collect::<String>();
+    repo.write(
+        ".gitattributes",
+        "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    repo.write("app.txt", &source).unwrap();
+    repo.write("kept.bin", &lfs_pointer(1, 10)).unwrap();
+    repo.write("changed.bin", &lfs_pointer(2, 100)).unwrap();
+    repo.write("deleted.bin", &lfs_pointer(3, 7)).unwrap();
+    repo.commit_all("Initial").unwrap();
+    // A stand-in for `git lfs smudge` that leaves a trace whenever it runs.
+    let marker = repo.home().join("smudged");
+    repo.git(&[
+        "config",
+        "filter.lfs.smudge",
+        &format!("sh -c 'touch {}; cat'", marker.display()),
+    ])
+    .unwrap();
+    repo.git(&["config", "filter.lfs.clean", "cat"]).unwrap();
+    repo.git(&["config", "filter.lfs.required", "true"])
+        .unwrap();
+    repo.write(
+        "app.txt",
+        &source
+            .replace("original line 2\n", "refactored\n")
+            .replace("original line 20\n", "fixed\n"),
+    )
+    .unwrap();
+    repo.write("changed.bin", &lfs_pointer(4, 250)).unwrap();
+    repo.write("added.bin", &lfs_pointer(5, 42)).unwrap();
+    repo.git(&["rm", "-q", "deleted.bin"]).unwrap();
+    repo.git(&["add", "app.txt", "changed.bin", "added.bin"])
+        .unwrap();
+    let staged_tree = repo.git(&["write-tree"]).unwrap();
+
+    let snapshot = Arc::new(compose_snapshot(&repo.git, &repo.location).unwrap());
+    assert_eq!(
+        snapshot
+            .units()
+            .iter()
+            .map(|unit| (unit.path.as_str(), unit.hunk_index))
+            .collect::<Vec<_>>(),
+        [
+            ("added.bin", None),
+            ("app.txt", Some(0)),
+            ("app.txt", Some(1)),
+            ("changed.bin", None),
+            ("deleted.bin", None),
+        ]
+    );
+    let evidence = snapshot.evidence().unwrap();
+    for line in [
+        "Git LFS file \"added.bin\": added, 42 bytes\n",
+        "Git LFS file \"changed.bin\": changed, 100 → 250 bytes\n",
+        "Git LFS file \"deleted.bin\": deleted, was 7 bytes\n",
+    ] {
+        assert!(evidence.contains(line), "{line:?} missing from {evidence}");
+    }
+    assert!(!evidence.contains("oid sha256:") && !evidence.contains("git-lfs.github.com"));
+    assert_eq!(
+        snapshot.unit_patch(4).unwrap(),
+        "Git LFS file \"changed.bin\": changed, 100 → 250 bytes\n"
+    );
+
+    let plan = ComposePlan {
+        snapshot,
+        groups: vec![
+            group("Update assets", vec![1, 4, 5]),
+            group("Refactor the application", vec![2, 3]),
+        ],
+    };
+    let OperationOutcome::Composed(outcome) = compose(&repo, plan, RunOptions::default()).unwrap()
+    else {
+        panic!("missing result");
+    };
+    assert_eq!(outcome.commits.len(), 2);
+    assert_eq!(
+        repo.git(&["rev-parse", "HEAD^{tree}"]).unwrap(),
+        staged_tree
+    );
+    assert_eq!(
+        repo.git(&["show", "HEAD~1:changed.bin"]).unwrap(),
+        lfs_pointer(4, 250)
+    );
+    assert_eq!(
+        repo.git(&["show", "HEAD~1:added.bin"]).unwrap(),
+        lfs_pointer(5, 42)
+    );
+    assert!(repo.git(&["cat-file", "-e", "HEAD~1:deleted.bin"]).is_err());
+    assert_eq!(repo.git(&["show", "HEAD~1:app.txt"]).unwrap(), source);
+    assert!(
+        !marker.exists(),
+        "the scratch checkout ran the LFS smudge filter"
+    );
+}
+
+#[test]
+fn blocks_lfs_files_not_stored_as_pointers() {
+    for (committed, staged) in [
+        (None, "plain content\n".to_owned()),
+        (Some("plain content\n"), lfs_pointer(6, 14)),
+    ] {
+        let repo = TestRepo::new().unwrap();
+        repo.write("app.txt", "one\n").unwrap();
+        if let Some(committed) = committed {
+            repo.write("data.bin", committed).unwrap();
+        }
+        repo.commit_all("Initial").unwrap();
+        repo.write(".gitattributes", "*.bin filter=lfs -text\n")
+            .unwrap();
+        repo.write("data.bin", &staged).unwrap();
+        repo.write("app.txt", "two\n").unwrap();
+        repo.git(&["add", ".gitattributes", "data.bin", "app.txt"])
+            .unwrap();
+        let error = compose_snapshot(&repo.git, &repo.location)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(
+                "Compose Commits cannot include data.bin: it is marked for Git LFS but isn't stored as an LFS pointer."
+            ),
+            "{error}"
+        );
+    }
+}

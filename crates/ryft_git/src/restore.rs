@@ -540,7 +540,7 @@ fn compare(
 }
 
 /// The object id and size a Git LFS pointer names.
-fn lfs_pointer(content: &[u8]) -> Option<(String, u64)> {
+pub(crate) fn lfs_pointer(content: &[u8]) -> Option<(String, u64)> {
     let text = std::str::from_utf8(content).ok()?;
     let mut lines = text.lines();
     if !lines
