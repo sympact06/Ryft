@@ -2,6 +2,18 @@
 
 Ryft's changes in each release, written by script/changelog.sh from the commit history. Ryft shows them in What's New.
 
+## 0.2.3 - 2026-12-08
+
+### New
+
+- Ryft opens repositories that use SHA-256, such as new ones on GitHub
+- Convert a repository between SHA-1 and SHA-256
+- Choose SHA-1 or SHA-256 for new repositories in Settings → Git
+
+### Fixed
+
+- Pull no longer stops at “has no upstream branch” after a rejected first push
+
 ## 0.2.2 - 2026-12-08
 
 ### Changed
