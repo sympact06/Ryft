@@ -67,7 +67,12 @@ pub struct CommitSignature {
 
 /// The format of `oid`'s signature, or `None` when it isn't signed.
 pub fn signature_format(repository: &git2::Repository, oid: Oid) -> Option<SignatureFormat> {
-    let (signature, _) = repository.extract_signature(&oid, None).ok()?;
+    // Git names the header after the repository's hash algorithm.
+    let field = match repository.object_format() {
+        git2::ObjectFormat::Sha1 => "gpgsig",
+        git2::ObjectFormat::Sha256 => "gpgsig-sha256",
+    };
+    let (signature, _) = repository.extract_signature(&oid, Some(field)).ok()?;
     let text = signature.as_str().unwrap_or_default().trim_start();
     Some(if text.starts_with("-----BEGIN SSH SIGNATURE-----") {
         SignatureFormat::Ssh
