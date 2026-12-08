@@ -343,6 +343,8 @@ pub struct Settings {
     pub auto_fetch_minutes: u32,
     pub pull_mode: PullMode,
     pub default_branch_name: String,
+    /// How repositories created with New Repository name their objects.
+    pub new_repository_hash: HashAlgorithm,
     pub check_for_updates: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git_executable: Option<PathBuf>,
@@ -375,6 +377,7 @@ impl Default for Settings {
             auto_fetch_minutes: 0,
             pull_mode: PullMode::FastForwardIfPossible,
             default_branch_name: "main".to_string(),
+            new_repository_hash: HashAlgorithm::Sha1,
             check_for_updates: true,
             git_executable: None,
             terminal_app: None,
@@ -408,6 +411,15 @@ pub enum DiffInlineHighlight {
     Words,
     Characters,
     Off,
+}
+
+/// A repository's object format. SHA-1 stays the default while most hosts
+/// and tools only support it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HashAlgorithm {
+    Sha1,
+    Sha256,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

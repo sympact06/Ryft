@@ -1565,12 +1565,21 @@ pub fn clone_repository(
     Ok(destination)
 }
 
-pub fn init_repository(git: &GitCli, path: &Path, initial_branch: &str) -> Result<(), GitError> {
+pub fn init_repository(
+    git: &GitCli,
+    path: &Path,
+    initial_branch: &str,
+    format: git2::ObjectFormat,
+) -> Result<(), GitError> {
     fs::create_dir_all(path)?;
     let branch = format!("--initial-branch={initial_branch}");
+    let format = match format {
+        git2::ObjectFormat::Sha1 => "--object-format=sha1",
+        git2::ObjectFormat::Sha256 => "--object-format=sha256",
+    };
     git.run(
         path,
-        &[OsStr::new("init"), OsStr::new(&branch)],
+        &[OsStr::new("init"), OsStr::new(&branch), OsStr::new(format)],
         &ExecContext::default(),
         RunOptions::default(),
     )?;

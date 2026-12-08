@@ -19,7 +19,7 @@ use gpui_kit::{
     ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px, relative, rgb,
 };
-use ryft_config::{Appearance, PullMode};
+use ryft_config::{Appearance, HashAlgorithm, PullMode};
 
 use crate::{keyed_id, theme, theme::lane_color, workspace::AppServices};
 
@@ -340,6 +340,11 @@ pub fn apply_default_branch(name: &str, cx: &mut App) -> Option<SharedString> {
     }
     None
 }
+
+pub const HASH_ALGORITHM_OPTIONS: [(HashAlgorithm, &str, &str); 2] = [
+    (HashAlgorithm::Sha1, "sha1", "SHA-1"),
+    (HashAlgorithm::Sha256, "sha256", "SHA-256"),
+];
 
 pub const PULL_MODE_OPTIONS: [(PullMode, &str, &str); 3] = [
     (PullMode::FastForwardIfPossible, "ff", "Merge if needed"),

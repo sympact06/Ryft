@@ -1025,13 +1025,21 @@ fn init_creates_a_repository_on_the_requested_branch() {
     let repo = TestRepo::new().unwrap();
     let parent = tempfile::tempdir().unwrap();
     let path = parent.path().join("fresh");
-    init_repository(&repo.git, &path, "trunk").unwrap();
+    init_repository(&repo.git, &path, "trunk", ryft_git::ObjectFormat::Sha1).unwrap();
     let snapshot = load_snapshot(&path).unwrap();
     assert_eq!(
         snapshot.head,
         HeadState::Unborn {
             name: "trunk".into()
         }
+    );
+    // The setting wins over Git's own default, whichever that is.
+    assert_eq!(snapshot.object_format, ryft_git::ObjectFormat::Sha1);
+    let sha256 = parent.path().join("sha256");
+    init_repository(&repo.git, &sha256, "main", ryft_git::ObjectFormat::Sha256).unwrap();
+    assert_eq!(
+        load_snapshot(&sha256).unwrap().object_format,
+        ryft_git::ObjectFormat::Sha256
     );
 }
 

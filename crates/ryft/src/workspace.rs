@@ -3504,6 +3504,10 @@ impl Workspace {
         let services = AppServices::global(cx);
         let git = services.git.clone();
         let default_branch = services.settings.default_branch_name.clone();
+        let format = match services.settings.new_repository_hash {
+            ryft_config::HashAlgorithm::Sha1 => ryft_git::ObjectFormat::Sha1,
+            ryft_config::HashAlgorithm::Sha256 => ryft_git::ObjectFormat::Sha256,
+        };
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else {
                 return;
@@ -3517,7 +3521,7 @@ impl Workspace {
                         .spawn(async move {
                             let created = !path.join(".git").exists();
                             if created {
-                                ryft_git::init_repository(&git, &path, &default_branch)?;
+                                ryft_git::init_repository(&git, &path, &default_branch, format)?;
                             }
                             Ok::<_, GitError>((path, created))
                         })
