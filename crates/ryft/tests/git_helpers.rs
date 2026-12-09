@@ -36,12 +36,16 @@ fn home_with_stored_credentials() -> tempfile::TempDir {
 }
 
 fn credential_fill(home: &Path, env: Vec<(String, String)>) -> Output {
+    credential_fill_for(home, "example.com", env)
+}
+
+fn credential_fill_for(home: &Path, host: &str, env: Vec<(String, String)>) -> Output {
     let mut child = Command::new("git")
         .args([
             "-c",
             "credential.helper=store",
             "-c",
-            "credential.https://example.com.helper=",
+            &format!("credential.https://{host}.helper="),
             "-c",
             "credential.https://example.com.username=bob",
             "credential",
@@ -62,7 +66,7 @@ fn credential_fill(home: &Path, env: Vec<(String, String)>) -> Output {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"protocol=https\nhost=example.com\n\n")
+        .write_all(format!("protocol=https\nhost={host}\n\n").as_bytes())
         .unwrap();
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || sender.send(child.wait_with_output()));
@@ -138,6 +142,32 @@ fn interactive_prompt_is_answered_and_saved() {
             token: "typed".into(),
         }]
     );
+}
+
+#[test]
+fn github_logins_fail_instead_of_prompting() {
+    let home = home_with_stored_credentials();
+    let (server, prompts) = AskpassServer::start(askpass_program()).unwrap();
+    // With a known username git still asks for the password; without one it
+    // asks for the username first. Neither may reach a dialog.
+    for accounts in [
+        vec![("https://github.com".into(), "bob".into())],
+        Vec::new(),
+    ] {
+        let handle = server.register(SessionContext {
+            accounts,
+            interactive: true,
+            ..session(Vec::new())
+        });
+        let output = credential_fill_for(home.path(), "github.com", server.env(&handle));
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("could not read"), "{stderr}");
+        assert!(
+            prompts.try_recv().is_err(),
+            "a github.com login opened a dialog"
+        );
+    }
 }
 
 #[test]

@@ -293,7 +293,9 @@ fn answer_prompt(
     if let Some(answer) = auto_answer(&request.prompt, &context) {
         return Some(answer);
     }
-    if !context.interactive {
+    // github.com logins come from the profile's GitHub sign-in only: without
+    // one git fails, and the failure offers to sign in to GitHub.
+    if !context.interactive || is_github_login(&kind) {
         return None;
     }
     let (reply_sender, reply_receiver) = mpsc::sync_channel(1);
@@ -497,6 +499,15 @@ pub fn classify_prompt(prompt: &str) -> PromptKind {
     } else {
         PromptKind::Other
     }
+}
+
+fn is_github_login(kind: &PromptKind) -> bool {
+    let origin = match kind {
+        PromptKind::Username { url } => url_origin(url),
+        PromptKind::Password { origin, .. } => Some(origin.clone()),
+        _ => None,
+    };
+    origin == account_origin(crate::github::HOST)
 }
 
 /// Answers from the session's accounts and tokens, only for the exact origin

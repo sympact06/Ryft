@@ -421,9 +421,9 @@ pub struct OperationError {
     pub details: String,
     pub remote: Option<String>,
     pub is_network: bool,
-    /// The GitHub login whose sign-in the remote rejected: authentication
-    /// failed on an HTTPS github.com remote of a signed-in profile.
-    pub github_login: Option<String>,
+    /// The profile's GitHub sign-in, when authentication failed on an HTTPS
+    /// github.com remote.
+    pub github_sign_in: Option<github::GitHubSignIn>,
     /// The repository's object format, when the operation ran in one.
     pub object_format: Option<ryft_git::ObjectFormat>,
 }
@@ -1391,7 +1391,7 @@ impl Repository {
                     summary,
                     remote,
                     is_network: operation.is_network(),
-                    github_login: None,
+                    github_sign_in: None,
                     object_format: None,
                 },
             });
@@ -1717,10 +1717,10 @@ impl Repository {
                             }
                             other => (other.to_string(), other.to_string()),
                         };
-                        let github_login = (kind == Some(CommandErrorKind::Authentication))
+                        let github_sign_in = (kind == Some(CommandErrorKind::Authentication))
                             .then(|| {
                                 let url = self.snapshot.as_ref()?.remote_url(remote.as_ref()?)?;
-                                github::signed_in_login(
+                                github::github_sign_in(
                                     AppServices::global(cx).active_profile(),
                                     url,
                                 )
@@ -1732,7 +1732,7 @@ impl Repository {
                             details,
                             remote,
                             is_network: operation.is_network(),
-                            github_login,
+                            github_sign_in,
                             object_format: self
                                 .snapshot
                                 .as_ref()
@@ -1741,7 +1741,7 @@ impl Repository {
                         if interactive {
                             cx.emit(RepositoryEvent::OperationFailed { label, error });
                         } else {
-                            let reason = if error.github_login.is_some() {
+                            let reason = if error.github_sign_in.is_some() {
                                 let profile = AppServices::global(cx).active_profile();
                                 failure_message(&error, &profile.name)
                             } else {
