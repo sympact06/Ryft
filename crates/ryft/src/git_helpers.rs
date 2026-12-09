@@ -525,16 +525,22 @@ pub fn account_origin(host: &str) -> Option<String> {
 
 pub fn classify_prompt(prompt: &str) -> PromptKind {
     let trimmed = prompt.trim_end();
-    let quoted = |prefix: &str| -> Option<String> {
-        let rest = trimmed.strip_prefix(prefix)?;
-        let (inside, tail) = rest.split_once('\'')?;
+    // Git asks `Username for 'https://host': `; Git LFS, which runs the
+    // askpass helper itself, asks `Username for "https://host"`.
+    let quoted = |what: &str| -> Option<String> {
+        let rest = trimmed.strip_prefix(what)?.strip_prefix(" for ")?;
+        let quote = rest
+            .chars()
+            .next()
+            .filter(|quote| matches!(quote, '\'' | '"'))?;
+        let (inside, tail) = rest[1..].split_once(quote)?;
         let tail = tail.trim();
         (tail == ":" || tail.is_empty()).then(|| inside.to_string())
     };
-    if let Some(url) = quoted("Username for '") {
+    if let Some(url) = quoted("Username") {
         return PromptKind::Username { url };
     }
-    if let Some(url) = quoted("Password for '")
+    if let Some(url) = quoted("Password")
         && let Some((scheme, rest)) = url.split_once("://")
         && (scheme == "https" || scheme == "http")
         && let Some((username, host)) = rest.split_once('@')
@@ -811,6 +817,25 @@ mod tests {
                 host: "github.com".into(),
                 origin: "https://github.com".into(),
             }
+        );
+        // Git LFS's own wording, from `fmt.Sprintf("%s for %q", …)`.
+        assert_eq!(
+            classify_prompt("Username for \"https://github.com\""),
+            PromptKind::Username {
+                url: "https://github.com".into()
+            }
+        );
+        assert_eq!(
+            classify_prompt("Password for \"https://ada@github.com\""),
+            PromptKind::Password {
+                username: "ada".into(),
+                host: "github.com".into(),
+                origin: "https://github.com".into(),
+            }
+        );
+        assert_eq!(
+            classify_prompt("Password for \"https://ada@github.com'"),
+            PromptKind::Other
         );
         assert_eq!(
             classify_prompt("Enter passphrase for key '/Users/ada/.ssh/id_ed25519': "),

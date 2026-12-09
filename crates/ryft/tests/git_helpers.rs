@@ -189,6 +189,59 @@ fn run_askpass(
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+#[test]
+fn git_lfs_logins_are_answered_from_the_profile() {
+    let (server, prompts) = AskpassServer::start(askpass_program()).unwrap();
+    // Answers any dialog at once, so a prompt that reaches one fails the
+    // test instead of waiting for the dialog's timeout.
+    let (dialogs, opened) = mpsc::channel();
+    std::thread::spawn(move || {
+        while let Ok(request) = prompts.recv_blocking() {
+            request
+                .reply
+                .send(PromptReply {
+                    answer: Some("from-dialog".into()),
+                    ..PromptReply::default()
+                })
+                .ok();
+            dialogs.send(request.prompt).ok();
+        }
+    });
+    let signed_in = server.register(SessionContext {
+        accounts: vec![("https://github.com".into(), "bob".into())],
+        tokens: vec![("https://github.com".into(), "bob".into(), "s3cret".into())],
+        ..session(Vec::new())
+    });
+    assert_eq!(
+        run_askpass(&server, &signed_in, "Username for \"https://github.com\"").as_deref(),
+        Some("bob")
+    );
+    assert_eq!(
+        run_askpass(
+            &server,
+            &signed_in,
+            "Password for \"https://bob@github.com\""
+        )
+        .as_deref(),
+        Some("s3cret")
+    );
+    // Without a token the github.com login fails instead of asking.
+    let signed_out = server.register(session(Vec::new()));
+    assert_eq!(
+        run_askpass(
+            &server,
+            &signed_out,
+            "Password for \"https://bob@github.com\""
+        ),
+        None
+    );
+    assert_eq!(
+        opened.try_recv().ok(),
+        None,
+        "a github.com login opened a dialog"
+    );
+}
+
 /// Git LFS asks again after every rejection: a token GitHub rejects must
 /// stop being handed out, while one it accepts keeps answering.
 #[test]
