@@ -2,6 +2,17 @@
 
 Ryft's changes in each release, written by script/changelog.sh from the commit history. Ryft shows them in What's New.
 
+## 0.2.4 - 2026-12-09
+
+### Changed
+
+- Compose Commits can include Git LFS files
+
+### Fixed
+
+- Stop asking for a GitHub password when a fetch, pull or push can't sign in
+- Stop showing “Git needs input” when Git LFS needs the GitHub sign-in
+
 ## 0.2.3 - 2026-12-08
 
 ### New
