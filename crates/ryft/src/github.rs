@@ -562,6 +562,10 @@ impl GitHubTokens {
         &*self.secrets
     }
 
+    pub fn endpoints(&self) -> &Endpoints {
+        &self.endpoints
+    }
+
     /// The token of `account`; `None` when the keychain has none.
     pub fn token(
         &self,

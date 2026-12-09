@@ -170,6 +170,85 @@ fn github_logins_fail_instead_of_prompting() {
     }
 }
 
+/// Runs the askpass helper the way git and Git LFS do: the program with the
+/// prompt as its one argument, reading the answer from stdout.
+fn run_askpass(
+    server: &AskpassServer,
+    handle: &ryft::git_helpers::AskpassSessionHandle,
+    prompt: &str,
+) -> Option<String> {
+    let output = Command::new(askpass_program())
+        .arg(prompt)
+        .envs(server.env(handle))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Git LFS asks again after every rejection: a token GitHub rejects must
+/// stop being handed out, while one it accepts keeps answering.
+#[test]
+fn repeated_token_requests_stop_once_github_rejects_the_token() {
+    use ryft_github::test_support::{MockServer, reply};
+
+    let (server, _prompts) = AskpassServer::start(askpass_program()).unwrap();
+    let github = |status: u16| {
+        MockServer::start(move |_, _| match status {
+            200 => reply(200, r#"{"login":"bob","id":1,"name":null,"avatar_url":""}"#),
+            _ => reply(401, r#"{"message":"Bad credentials"}"#),
+        })
+        .unwrap()
+    };
+    let password = "Password for 'https://bob@github.com': ";
+    let register = |api: &MockServer| {
+        server.register(SessionContext {
+            accounts: vec![("https://github.com".into(), "bob".into())],
+            tokens: vec![("https://github.com".into(), "bob".into(), "s3cret".into())],
+            github_api: Some(api.endpoints()),
+            ..session(Vec::new())
+        })
+    };
+
+    let rejecting = github(401);
+    let rejected = register(&rejecting);
+    assert_eq!(
+        run_askpass(&server, &rejected, password).as_deref(),
+        Some("s3cret")
+    );
+    for _ in 0..3 {
+        assert_eq!(run_askpass(&server, &rejected, password), None);
+    }
+    assert_eq!(rejecting.requests().len(), 1, "GitHub is asked only once");
+
+    let accepting = github(200);
+    let accepted = register(&accepting);
+    for _ in 0..3 {
+        assert_eq!(
+            run_askpass(&server, &accepted, password).as_deref(),
+            Some("s3cret")
+        );
+    }
+
+    // Other hosts aren't checked, but stop after 20 answers.
+    let other = server.register(session(vec![(
+        "https://example.com".into(),
+        "bob".into(),
+        "s3cret".into(),
+    )]));
+    let other_password = "Password for 'https://bob@example.com': ";
+    for _ in 0..20 {
+        assert_eq!(
+            run_askpass(&server, &other, other_password).as_deref(),
+            Some("s3cret")
+        );
+    }
+    assert_eq!(run_askpass(&server, &other, other_password), None);
+}
+
 #[test]
 fn unknown_session_fails_without_hanging() {
     let home = home_with_stored_credentials();
