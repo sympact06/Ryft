@@ -242,10 +242,11 @@ fn git_lfs_logins_are_answered_from_the_profile() {
     );
 }
 
-/// Git LFS asks again after every rejection: a token GitHub rejects must
-/// stop being handed out, while one it accepts keeps answering.
+/// Git LFS asks again after every rejection: a token GitHub rejects, or an
+/// LFS retry loop, must stop being answered, while separate git processes
+/// that each ask once keep getting the token.
 #[test]
-fn repeated_token_requests_stop_once_github_rejects_the_token() {
+fn repeated_token_requests_stop_only_when_rejected_or_looping() {
     use ryft_github::test_support::{MockServer, reply};
 
     let (server, _prompts) = AskpassServer::start(askpass_program()).unwrap();
@@ -277,29 +278,47 @@ fn repeated_token_requests_stop_once_github_rejects_the_token() {
     }
     assert_eq!(rejecting.requests().len(), 1, "GitHub is asked only once");
 
+    // A token GitHub accepts answers every process, such as one per
+    // submodule, however many there are.
     let accepting = github(200);
     let accepted = register(&accepting);
-    for _ in 0..3 {
+    for _ in 0..25 {
         assert_eq!(
             run_askpass(&server, &accepted, password).as_deref(),
             Some("s3cret")
         );
     }
+    assert_eq!(accepting.requests().len(), 1, "GitHub is asked only once");
 
-    // Other hosts aren't checked, but stop after 20 answers.
-    let other = server.register(session(vec![(
-        "https://example.com".into(),
-        "bob".into(),
-        "s3cret".into(),
-    )]));
+    // Hosts Ryft can't check answer every git process too.
+    let other_token = || {
+        session(vec![(
+            "https://example.com".into(),
+            "bob".into(),
+            "s3cret".into(),
+        )])
+    };
+    let other = server.register(other_token());
     let other_password = "Password for 'https://bob@example.com': ";
-    for _ in 0..20 {
+    for _ in 0..25 {
         assert_eq!(
             run_askpass(&server, &other, other_password).as_deref(),
             Some("s3cret")
         );
     }
-    assert_eq!(run_askpass(&server, &other, other_password), None);
+
+    // Only Git LFS asks again after a rejection: past 20 of its requests the
+    // host is refused, including git's own, which LFS falls back to.
+    let looping = server.register(other_token());
+    let lfs_password = "Password for \"https://bob@example.com\"";
+    for _ in 0..20 {
+        assert_eq!(
+            run_askpass(&server, &looping, lfs_password).as_deref(),
+            Some("s3cret")
+        );
+    }
+    assert_eq!(run_askpass(&server, &looping, lfs_password), None);
+    assert_eq!(run_askpass(&server, &looping, other_password), None);
 }
 
 #[test]

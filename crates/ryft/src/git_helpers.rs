@@ -24,9 +24,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 /// Connections served at once; each may wait on a dialog.
 const MAX_CONNECTIONS: usize = 16;
-/// How often one operation may hand out a saved token. Git asks once per
-/// process, but Git LFS asks again after every rejection, forever.
-const MAX_TOKEN_ANSWERS: usize = 20;
+/// How often Git LFS may ask for a token the server hasn't confirmed before
+/// the operation stops answering for that host. Git asks once per process,
+/// but Git LFS asks again after every rejection, forever.
+const MAX_LFS_TOKEN_REQUESTS: usize = 20;
 
 /// What an askpass session may answer. It holds only the secrets the
 /// operation needs, because every process git starts (hooks, filters,
@@ -107,10 +108,12 @@ struct Session {
     /// Keys answered with a remembered passphrase. A second prompt for one
     /// of them means the remembered passphrase was wrong.
     answered_saved: Vec<String>,
-    /// How often each origin's saved token was handed out.
-    tokens_given: HashMap<String, usize>,
-    /// Whether the server accepted each origin's saved token, once checked.
-    tokens_checked: HashMap<String, bool>,
+    /// How often each origin's saved token was asked for, and how often of
+    /// that by Git LFS.
+    tokens_given: HashMap<String, (usize, usize)>,
+    /// Whether the server accepted each origin's saved token, once checked:
+    /// `None` when it couldn't tell, such as for hosts other than github.com.
+    tokens_checked: HashMap<String, Option<bool>>,
 }
 
 type Sessions = Arc<Mutex<HashMap<String, Session>>>;
@@ -305,7 +308,15 @@ fn answer_prompt(
     if let Some(answer) = auto_answer(&request.prompt, &context) {
         return match &kind {
             PromptKind::Password { origin, .. } => {
-                saved_token(&request.session, origin, answer, &context, sessions)
+                let from_lfs = request.prompt.starts_with("Password for \"");
+                saved_token(
+                    &request.session,
+                    origin,
+                    from_lfs,
+                    answer,
+                    &context,
+                    sessions,
+                )
             }
             _ => Some(answer),
         };
@@ -362,46 +373,53 @@ fn answer_prompt(
     reply.answer
 }
 
-/// The saved token for `origin`, unless the operation already used it and the
-/// server rejected it: Git LFS asks again after every rejection, so a
-/// rejected token would retry forever. A repeated github.com request checks
-/// the token with GitHub once; any origin gets at most `MAX_TOKEN_ANSWERS`.
+/// The saved token for `origin`, unless the server rejected it or Git LFS
+/// keeps asking: LFS asks again after every rejection, so a rejected token
+/// would retry forever. A repeated github.com request checks the token with
+/// GitHub once, and a token GitHub accepts answers every later request, such
+/// as one per submodule. For a token nobody confirmed, more than
+/// `MAX_LFS_TOKEN_REQUESTS` requests from LFS refuse the host for the rest of
+/// the operation, including git's own requests, which LFS falls back to.
 fn saved_token(
     session_id: &str,
     origin: &str,
+    from_lfs: bool,
     token: String,
     context: &SessionContext,
     sessions: &Sessions,
 ) -> Option<String> {
-    let (given, checked) = {
+    let ((given, lfs_requests), checked) = {
         let mut sessions = lock(sessions);
         let session = sessions.get_mut(session_id)?;
-        let given = session.tokens_given.entry(origin.to_string()).or_default();
-        *given += 1;
-        (*given, session.tokens_checked.get(origin).copied())
+        let counts = session.tokens_given.entry(origin.to_string()).or_default();
+        counts.0 += 1;
+        counts.1 += usize::from(from_lfs);
+        (*counts, session.tokens_checked.get(origin).copied())
     };
-    if given > MAX_TOKEN_ANSWERS {
-        return None;
-    }
     if given == 1 {
         return Some(token);
     }
     let accepted = match (checked, &context.github_api) {
         (Some(accepted), _) => accepted,
         (None, Some(api)) if Some(origin) == account_origin(crate::github::HOST).as_deref() => {
-            // Only a definite 401 refuses: a network error leaves the cap.
-            let accepted = !matches!(
-                ryft_github::GitHubClient::new(api.clone(), token.clone()).current_user(),
-                Err(ryft_github::GitHubError::Unauthorized)
-            );
+            // Only a definite answer counts: a network error leaves the cap.
+            let accepted =
+                match ryft_github::GitHubClient::new(api.clone(), token.clone()).current_user() {
+                    Ok(_) => Some(true),
+                    Err(ryft_github::GitHubError::Unauthorized) => Some(false),
+                    Err(_) => None,
+                };
             if let Some(session) = lock(sessions).get_mut(session_id) {
                 session.tokens_checked.insert(origin.to_string(), accepted);
             }
             accepted
         }
-        (None, _) => true,
+        (None, _) => None,
     };
-    accepted.then_some(token)
+    match accepted {
+        Some(accepted) => accepted.then_some(token),
+        None => (lfs_requests <= MAX_LFS_TOKEN_REQUESTS).then_some(token),
+    }
 }
 
 /// The remembered passphrase of the key a prompt asks for. A key that asks
