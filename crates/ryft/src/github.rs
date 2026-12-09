@@ -562,6 +562,10 @@ impl GitHubTokens {
         &*self.secrets
     }
 
+    pub fn endpoints(&self) -> &Endpoints {
+        &self.endpoints
+    }
+
     /// The token of `account`; `None` when the keychain has none.
     pub fn token(
         &self,
@@ -658,17 +662,28 @@ impl Credentials {
     }
 }
 
-/// The GitHub login whose token git sends to `remote_url`: an HTTPS remote on
-/// github.com of a profile signed in to GitHub. Git failing to authenticate
-/// there means GitHub rejected that sign-in.
-pub fn signed_in_login(profile: &Profile, remote_url: &str) -> Option<String> {
-    let account = profile.github.as_ref()?;
+/// The profile's GitHub sign-in as seen by git on an HTTPS github.com remote.
+/// Ryft never asks for a password there, so git failing to authenticate means
+/// GitHub rejected the sign-in, or the profile has none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GitHubSignIn {
+    /// The login whose token git sends.
+    SignedIn(String),
+    SignedOut,
+}
+
+/// The sign-in git uses for `remote_url`, or `None` when it isn't an HTTPS
+/// remote on github.com.
+pub fn github_sign_in(profile: &Profile, remote_url: &str) -> Option<GitHubSignIn> {
     let authority = remote_url.strip_prefix("https://")?.split('/').next()?;
     let host = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
     host.eq_ignore_ascii_case(HOST)
-        .then(|| account.login.clone())
+        .then(|| match &profile.github {
+            Some(account) => GitHubSignIn::SignedIn(account.login.clone()),
+            None => GitHubSignIn::SignedOut,
+        })
 }
 
 fn download_avatar(directory: &Path, login: &str, url: &str) -> Result<PathBuf, GitHubError> {
@@ -2751,7 +2766,7 @@ mod tests {
     };
 
     use super::{
-        GitHubTokens, duration_between, renewal_key, signed_in_login, store_grant,
+        GitHubSignIn, GitHubTokens, duration_between, github_sign_in, renewal_key, store_grant,
         store_https_token, token_key,
     };
 
@@ -2867,8 +2882,8 @@ mod tests {
             "https://octo@github.com/acme/widgets",
         ] {
             assert_eq!(
-                signed_in_login(&profile, url).as_deref(),
-                Some("octo"),
+                github_sign_in(&profile, url),
+                Some(GitHubSignIn::SignedIn("octo".into())),
                 "{url}"
             );
         }
@@ -2877,14 +2892,14 @@ mod tests {
             "https://gitlab.com/acme/widgets.git",
             "https://github.com.evil.example/acme/widgets",
         ] {
-            assert_eq!(signed_in_login(&profile, url), None, "{url}");
+            assert_eq!(github_sign_in(&profile, url), None, "{url}");
         }
         assert_eq!(
-            signed_in_login(
+            github_sign_in(
                 &ryft_config::Profile::default(),
                 "https://github.com/acme/widgets"
             ),
-            None
+            Some(GitHubSignIn::SignedOut)
         );
     }
 

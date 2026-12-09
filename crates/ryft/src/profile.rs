@@ -145,6 +145,7 @@ pub fn exec_context(
             passphrases,
             rememberable_keys,
             interactive,
+            github_api: Some(tokens.endpoints().clone()),
         });
         context.env.extend(server.env(&handle));
         handle

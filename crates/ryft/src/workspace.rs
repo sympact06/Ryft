@@ -65,7 +65,7 @@ use crate::{
     diff_view::DiffView,
     file_view::FileView,
     git_helpers::{AskpassServer, PendingPassphrase, PendingToken, PromptRequest},
-    github::{self, GitHubEvent, GitHubRepository, GitHubServices},
+    github::{self, GitHubEvent, GitHubRepository, GitHubServices, GitHubSignIn},
     github_view::{self, LogView},
     graph_view::{FocusGraph, GraphView, GraphViewEvent, relative_date},
     keyed_id,
@@ -2784,7 +2784,7 @@ impl Workspace {
         };
         let profile = services.active_profile().clone();
         let tokens = github::GitHubTokens::for_app(cx);
-        let signed_in_login = github::signed_in_login(&profile, &url);
+        let github_sign_in = github::github_sign_in(&profile, &url);
         let askpass = services.askpass.clone();
         let signing_tools = services.signing_tools.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2900,7 +2900,7 @@ impl Workspace {
                             details,
                             remote: None,
                             is_network: true,
-                            github_login: signed_in_login
+                            github_sign_in: github_sign_in
                                 .clone()
                                 .filter(|_| kind == Some(CommandErrorKind::Authentication)),
                             object_format: None,
@@ -4435,9 +4435,12 @@ fn conversion_description(check: &ryft_git::ConversionCheck) -> String {
 pub fn failure_message(error: &OperationError, profile_name: &str) -> String {
     let remote = error.remote.as_deref().unwrap_or("the remote");
     match error.kind {
-        Some(CommandErrorKind::Authentication) => match &error.github_login {
-            Some(login) => format!(
+        Some(CommandErrorKind::Authentication) => match &error.github_sign_in {
+            Some(GitHubSignIn::SignedIn(login)) => format!(
                 "GitHub no longer accepts the sign-in of {login} for profile “{profile_name}”. Sign in to GitHub again to fetch and push."
+            ),
+            Some(GitHubSignIn::SignedOut) => format!(
+                "Sign in to GitHub to fetch and push to {remote} with profile “{profile_name}”."
             ),
             None => format!(
                 "Authentication failed for {remote}. Check the SSH key or HTTPS token of profile “{profile_name}” in Settings → Profiles, or add your key to the agent with ssh-add."
@@ -4587,12 +4590,16 @@ fn push_failure(label: SharedString, error: &OperationError, window: &mut Window
                     notification.dismiss(window, cx);
                 }))
         });
-    } else if error.github_login.is_some() {
-        notification = notification.action(|_, _, cx| {
+    } else if let Some(sign_in) = &error.github_sign_in {
+        let label = match sign_in {
+            GitHubSignIn::SignedIn(_) => "Sign In Again",
+            GitHubSignIn::SignedOut => "Sign In to GitHub",
+        };
+        notification = notification.action(move |_, _, cx| {
             Button::new("notification-sign-in")
                 .small()
                 .primary()
-                .label("Sign In Again")
+                .label(label)
                 .on_click(cx.listener(|notification, _, window, cx| {
                     window.dispatch_action(Box::new(crate::SignInToGitHub), cx);
                     notification.dismiss(window, cx);

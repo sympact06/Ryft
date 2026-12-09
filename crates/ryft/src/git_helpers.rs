@@ -24,6 +24,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 /// Connections served at once; each may wait on a dialog.
 const MAX_CONNECTIONS: usize = 16;
+/// How often one operation may hand out a saved token. Git asks once per
+/// process, but Git LFS asks again after every rejection, forever.
+const MAX_TOKEN_ANSWERS: usize = 20;
 
 /// What an askpass session may answer. It holds only the secrets the
 /// operation needs, because every process git starts (hooks, filters,
@@ -42,6 +45,9 @@ pub struct SessionContext {
     /// Private key paths whose passphrase the user may ask Ryft to remember.
     pub rememberable_keys: Vec<String>,
     pub interactive: bool,
+    /// The GitHub API that checks the github.com token when an operation
+    /// asks for it again.
+    pub github_api: Option<ryft_github::Endpoints>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +107,10 @@ struct Session {
     /// Keys answered with a remembered passphrase. A second prompt for one
     /// of them means the remembered passphrase was wrong.
     answered_saved: Vec<String>,
+    /// How often each origin's saved token was handed out.
+    tokens_given: HashMap<String, usize>,
+    /// Whether the server accepted each origin's saved token, once checked.
+    tokens_checked: HashMap<String, bool>,
 }
 
 type Sessions = Arc<Mutex<HashMap<String, Session>>>;
@@ -231,6 +241,8 @@ impl AskpassServer {
                 pending_tokens: Vec::new(),
                 pending_passphrases: Vec::new(),
                 answered_saved: Vec::new(),
+                tokens_given: HashMap::new(),
+                tokens_checked: HashMap::new(),
             },
         );
         AskpassSessionHandle {
@@ -291,9 +303,16 @@ fn answer_prompt(
         return Some(passphrase);
     }
     if let Some(answer) = auto_answer(&request.prompt, &context) {
-        return Some(answer);
+        return match &kind {
+            PromptKind::Password { origin, .. } => {
+                saved_token(&request.session, origin, answer, &context, sessions)
+            }
+            _ => Some(answer),
+        };
     }
-    if !context.interactive {
+    // github.com logins come from the profile's GitHub sign-in only: without
+    // one git fails, and the failure offers to sign in to GitHub.
+    if !context.interactive || is_github_login(&kind) {
         return None;
     }
     let (reply_sender, reply_receiver) = mpsc::sync_channel(1);
@@ -341,6 +360,48 @@ fn answer_prompt(
         });
     }
     reply.answer
+}
+
+/// The saved token for `origin`, unless the operation already used it and the
+/// server rejected it: Git LFS asks again after every rejection, so a
+/// rejected token would retry forever. A repeated github.com request checks
+/// the token with GitHub once; any origin gets at most `MAX_TOKEN_ANSWERS`.
+fn saved_token(
+    session_id: &str,
+    origin: &str,
+    token: String,
+    context: &SessionContext,
+    sessions: &Sessions,
+) -> Option<String> {
+    let (given, checked) = {
+        let mut sessions = lock(sessions);
+        let session = sessions.get_mut(session_id)?;
+        let given = session.tokens_given.entry(origin.to_string()).or_default();
+        *given += 1;
+        (*given, session.tokens_checked.get(origin).copied())
+    };
+    if given > MAX_TOKEN_ANSWERS {
+        return None;
+    }
+    if given == 1 {
+        return Some(token);
+    }
+    let accepted = match (checked, &context.github_api) {
+        (Some(accepted), _) => accepted,
+        (None, Some(api)) if Some(origin) == account_origin(crate::github::HOST).as_deref() => {
+            // Only a definite 401 refuses: a network error leaves the cap.
+            let accepted = !matches!(
+                ryft_github::GitHubClient::new(api.clone(), token.clone()).current_user(),
+                Err(ryft_github::GitHubError::Unauthorized)
+            );
+            if let Some(session) = lock(sessions).get_mut(session_id) {
+                session.tokens_checked.insert(origin.to_string(), accepted);
+            }
+            accepted
+        }
+        (None, _) => true,
+    };
+    accepted.then_some(token)
 }
 
 /// The remembered passphrase of the key a prompt asks for. A key that asks
@@ -464,16 +525,22 @@ pub fn account_origin(host: &str) -> Option<String> {
 
 pub fn classify_prompt(prompt: &str) -> PromptKind {
     let trimmed = prompt.trim_end();
-    let quoted = |prefix: &str| -> Option<String> {
-        let rest = trimmed.strip_prefix(prefix)?;
-        let (inside, tail) = rest.split_once('\'')?;
+    // Git asks `Username for 'https://host': `; Git LFS, which runs the
+    // askpass helper itself, asks `Username for "https://host"`.
+    let quoted = |what: &str| -> Option<String> {
+        let rest = trimmed.strip_prefix(what)?.strip_prefix(" for ")?;
+        let quote = rest
+            .chars()
+            .next()
+            .filter(|quote| matches!(quote, '\'' | '"'))?;
+        let (inside, tail) = rest[1..].split_once(quote)?;
         let tail = tail.trim();
         (tail == ":" || tail.is_empty()).then(|| inside.to_string())
     };
-    if let Some(url) = quoted("Username for '") {
+    if let Some(url) = quoted("Username") {
         return PromptKind::Username { url };
     }
-    if let Some(url) = quoted("Password for '")
+    if let Some(url) = quoted("Password")
         && let Some((scheme, rest)) = url.split_once("://")
         && (scheme == "https" || scheme == "http")
         && let Some((username, host)) = rest.split_once('@')
@@ -497,6 +564,15 @@ pub fn classify_prompt(prompt: &str) -> PromptKind {
     } else {
         PromptKind::Other
     }
+}
+
+fn is_github_login(kind: &PromptKind) -> bool {
+    let origin = match kind {
+        PromptKind::Username { url } => url_origin(url),
+        PromptKind::Password { origin, .. } => Some(origin.clone()),
+        _ => None,
+    };
+    origin == account_origin(crate::github::HOST)
 }
 
 /// Answers from the session's accounts and tokens, only for the exact origin
@@ -741,6 +817,25 @@ mod tests {
                 host: "github.com".into(),
                 origin: "https://github.com".into(),
             }
+        );
+        // Git LFS's own wording, from `fmt.Sprintf("%s for %q", …)`.
+        assert_eq!(
+            classify_prompt("Username for \"https://github.com\""),
+            PromptKind::Username {
+                url: "https://github.com".into()
+            }
+        );
+        assert_eq!(
+            classify_prompt("Password for \"https://ada@github.com\""),
+            PromptKind::Password {
+                username: "ada".into(),
+                host: "github.com".into(),
+                origin: "https://github.com".into(),
+            }
+        );
+        assert_eq!(
+            classify_prompt("Password for \"https://ada@github.com'"),
+            PromptKind::Other
         );
         assert_eq!(
             classify_prompt("Enter passphrase for key '/Users/ada/.ssh/id_ed25519': "),
