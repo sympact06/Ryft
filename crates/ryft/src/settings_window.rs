@@ -921,7 +921,12 @@ fn command_line_page(cx: &mut Context<SettingsView>) -> AnyElement {
             settings.ask_terminal_commands,
             cx,
         ))
-        .child(agents_card(state.as_ref(), settings.allow_agents, cx))
+        .child(agents_card(
+            state.as_ref(),
+            settings.allow_agents,
+            settings.auto_allow_agents,
+            cx,
+        ))
         .children(trusted_card(cx))
         .children(repository_profiles_card(cx))
         .into_any_element()
@@ -1067,26 +1072,15 @@ fn command_card(
     .into_any_element()
 }
 
-fn agents_card(state: Option<&cli_install::CliState>, allow_agents: bool, cx: &App) -> AnyElement {
+fn agents_card(
+    state: Option<&cli_install::CliState>,
+    allow_agents: bool,
+    auto_allow_agents: bool,
+    cx: &App,
+) -> AnyElement {
     use cli_install::SkillState;
     let home = home_directory();
-    let mut rows = vec![ui::setting_row(
-        "Allow coding agents",
-        Some(
-            "Agents can commit and push with the ryft command, with your profile and signing. You approve each request in Ryft."
-                .into(),
-        ),
-        Switch::new("settings-allow-agents")
-            .checked(allow_agents)
-            .on_change(|checked: &bool, _, cx| {
-                let checked = *checked;
-                if !checked {
-                    crate::cli_requests::forget_trusted(cx);
-                }
-                AppServices::update_settings(cx, |settings| settings.allow_agents = checked)
-            }),
-        cx,
-    )];
+    let mut rows = agent_permission_rows(allow_agents, auto_allow_agents, cx);
     let Some(state) = state else {
         return section("settings-agents", "Coding agents", rows, cx).into_any_element();
     };
@@ -1202,6 +1196,50 @@ fn agents_card(state: Option<&cli_install::CliState>, allow_agents: bool, cx: &A
         cx,
     ));
     section("settings-agents", "Coding agents", rows, cx).into_any_element()
+}
+
+/// The switches that let agents use Ryft, and use it without asking.
+fn agent_permission_rows(allow_agents: bool, auto_allow_agents: bool, cx: &App) -> Vec<AnyElement> {
+    vec![
+        ui::setting_row(
+            "Allow coding agents",
+            Some(
+                "Agents can commit and push with the ryft command, with your profile and signing. You approve each request in Ryft unless you allow them without asking."
+                    .into(),
+            ),
+            Switch::new("settings-allow-agents")
+                .checked(allow_agents)
+                .on_change(|checked: &bool, _, cx| {
+                    let checked = *checked;
+                    if !checked {
+                        crate::cli_requests::forget_trusted(cx);
+                    }
+                    AppServices::update_settings(cx, |settings| {
+                        settings.allow_agents = checked;
+                        // Allowing agents always starts with asking.
+                        settings.auto_allow_agents = false;
+                    })
+                }),
+            cx,
+        ),
+        ui::setting_row(
+            "Allow without asking",
+            Some(
+                "Any agent can commit and push in every repository without your approval. Ryft still asks before a force push, and when it isn't sure which profile the repository belongs to."
+                    .into(),
+            ),
+            Switch::new("settings-auto-allow-agents")
+                .checked(allow_agents && auto_allow_agents)
+                .disabled(!allow_agents)
+                .on_change(|checked: &bool, _, cx| {
+                    let checked = *checked;
+                    AppServices::update_settings(cx, |settings| {
+                        settings.auto_allow_agents = checked
+                    })
+                }),
+            cx,
+        ),
+    ]
 }
 
 /// An agent's row in Coding agents: whether it has the skill, and the button
@@ -2495,8 +2533,8 @@ pub(crate) mod ui_tests {
     use std::time::Duration;
 
     use gpui_kit::{
-        AnyWindowHandle, AppContext as _, ElementId, ScrollDelta, TestAppContext, WindowOptions,
-        point, px,
+        AnyWindowHandle, AppContext as _, Context, ElementId, IntoElement, ParentElement as _,
+        Render, ScrollDelta, TestAppContext, Window, WindowOptions, div, point, px,
         test::{TestAppContextExt as _, TestWindowExt as _},
     };
     use ryft_config::{Appearance, PullMode, SigningFormat};
@@ -2655,6 +2693,47 @@ pub(crate) mod ui_tests {
             assert!(window.find("profile-name").visible());
         })
         .unwrap();
+    }
+
+    /// Only the switches: the whole page looks up the real PATH and home.
+    struct AgentSwitches;
+
+    impl Render for AgentSwitches {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let settings = &AppServices::global(cx).settings;
+            let (allow, auto_allow) = (settings.allow_agents, settings.auto_allow_agents);
+            div().children(super::agent_permission_rows(allow, auto_allow, cx))
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn turning_agents_off_also_ends_allowing_without_asking(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let config_dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_app(config_dir.path(), cx));
+        let (handle, _view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|_| AgentSwitches)
+            })
+            .unwrap()
+        });
+        let allowed = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let settings = &AppServices::global(cx).settings;
+                (settings.allow_agents, settings.auto_allow_agents)
+            })
+        };
+
+        click_when_shown(cx, handle, "settings-auto-allow-agents").await;
+        assert_eq!(allowed(cx), (false, false), "needs agents allowed first");
+        click_when_shown(cx, handle, "settings-allow-agents").await;
+        assert_eq!(allowed(cx), (true, false));
+        click_when_shown(cx, handle, "settings-auto-allow-agents").await;
+        assert_eq!(allowed(cx), (true, true));
+        click_when_shown(cx, handle, "settings-allow-agents").await;
+        assert_eq!(allowed(cx), (false, false));
+        click_when_shown(cx, handle, "settings-allow-agents").await;
+        assert_eq!(allowed(cx), (true, false));
     }
 
     #[gpui_kit::test]

@@ -358,6 +358,10 @@ pub struct Settings {
     /// Coding agents may ask Ryft to commit and push with the `ryft`
     /// command, after the user approves each request.
     pub allow_agents: bool,
+    /// Agents' commits and pushes run without asking, except force pushes
+    /// and repositories whose profile isn't certain. Only counts while
+    /// `allow_agents` is on.
+    pub auto_allow_agents: bool,
     /// Ask in Ryft before commits and pushes typed in a terminal too.
     pub ask_terminal_commands: bool,
 }
@@ -384,6 +388,7 @@ impl Default for Settings {
             telemetry: true,
             chatgpt_host_id: None,
             allow_agents: false,
+            auto_allow_agents: false,
             ask_terminal_commands: false,
         }
     }

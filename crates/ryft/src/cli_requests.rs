@@ -1,6 +1,7 @@
 //! Answers the `ryft` command line in the app: reads, and commits and pushes
 //! that run through the repository's tab like the same action in the window.
-//! Changes requested by coding agents wait for the user's approval.
+//! Changes requested by coding agents wait for the user's approval, unless
+//! the user turned on Allow without asking.
 
 use std::{
     cell::RefCell,
@@ -486,7 +487,7 @@ async fn allow(caller: &Caller, window: AnyWindowHandle, cx: &AsyncApp) -> Resul
         title: "Allow coding agents to use Ryft?".to_string(),
         note: Some("The agent's name is what it reports.".into()),
         message: Some(format!(
-            "{who} wants to commit and push with the ryft command. Agents ask you in Ryft before each change; you can turn this off in Settings → Command Line."
+            "{who} wants to commit and push with the ryft command. Agents ask you in Ryft before each change. You can turn agents off in Settings → Command Line."
         )),
         rows: Vec::new(),
         picker: None,
@@ -499,7 +500,15 @@ async fn allow(caller: &Caller, window: AnyWindowHandle, cx: &AsyncApp) -> Resul
     match ask(approval, window, cx).await {
         Ok(_) => {
             cx.update(|cx| {
-                AppServices::update_settings(cx, |settings| settings.allow_agents = true)
+                AppServices::update_settings(cx, |settings| {
+                    // Already on when the user allowed agents in Settings
+                    // while the dialog was open.
+                    if !settings.allow_agents {
+                        settings.allow_agents = true;
+                        // The dialog promised to ask before each change.
+                        settings.auto_allow_agents = false;
+                    }
+                })
             });
             Ok(())
         }
@@ -542,6 +551,8 @@ struct ProfileChoice {
     active_id: String,
     suggested: Profile,
     reason: ProfileReason,
+    /// The repository belongs to `suggested`, even when `--profile` named it.
+    certain: bool,
 }
 
 impl ProfileChoice {
@@ -565,6 +576,18 @@ async fn choose_profile(
         let services = AppServices::global(cx);
         let profiles = services.profiles.profiles.clone();
         let active = services.active_profile().clone();
+        let (suggested, reason) =
+            cli_profile::suggest(&profiles, &services.state, &active, workdir, &signals);
+        let suggested = suggested.clone();
+        // The repository's own email naming someone else outweighs every
+        // sign but the user's choice.
+        let contradicted = reason != ProfileReason::Remembered
+            && signals.email.as_ref().is_some_and(|email| {
+                !email
+                    .trim()
+                    .eq_ignore_ascii_case(suggested.author_email.trim())
+            });
+        let certain = reason.is_certain() && !contradicted;
         if let Some(name) = &requested {
             let profile = cli_profile::find_by_name(&profiles, name)
                 .cloned()
@@ -580,16 +603,16 @@ async fn choose_profile(
                 })?;
             return Ok(ProfileChoice {
                 active_id: active.id.clone(),
+                certain: certain && profile.id == suggested.id,
                 suggested: profile,
                 reason: ProfileReason::Requested,
                 profiles,
             });
         }
-        let (suggested, reason) =
-            cli_profile::suggest(&profiles, &services.state, &active, workdir, &signals);
         Ok(ProfileChoice {
             active_id: active.id.clone(),
-            suggested: suggested.clone(),
+            certain,
+            suggested,
             reason,
             profiles,
         })
@@ -631,6 +654,13 @@ async fn approve(
         && !choice.needs_choice()
         && cx.update(|cx| is_trusted(caller, workdir, action, &choice.suggested, cx))
     {
+        return Ok((Approval::Trusted, choice.suggested));
+    }
+    let auto_allowed = cx.update(|cx| {
+        let settings = &AppServices::global(cx).settings;
+        settings.allow_agents && settings.auto_allow_agents
+    });
+    if !always_ask && is_agent && choice.certain && auto_allowed {
         return Ok((Approval::Trusted, choice.suggested));
     }
     let guard = cx.update(|cx| cx.default_global::<Session>().approvals.clone());
@@ -1714,9 +1744,103 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn auto_allow_still_asks_for_force_pushes_and_unclear_profiles(cx: &mut TestAppContext) {
+        let (_config, repo, window, _workspace) = open_staged(cx).await;
+        let remote = repo.bare_remote().unwrap();
+        cx.update(|cx| {
+            AppServices::update_settings(cx, |settings| settings.auto_allow_agents = true)
+        });
+        let push = |force_with_lease| Call::Push {
+            repo: repo.workdir().to_path_buf(),
+            remote: None,
+            branch: None,
+            force_with_lease,
+            profile: None,
+        };
+
+        let answer = cx.update(|cx| answer_call(agent("codex"), commit_call(&repo, "Auto"), cx));
+        assert_eq!(committed(answer.await).approval, Approval::Trusted);
+        let answer = cx.update(|cx| answer_call(agent("omp"), push(false), cx));
+        let response = answer.await;
+        assert!(response.ok, "{:?}", response.error);
+        let result: PushResult = serde_json::from_value(response.result.unwrap()).unwrap();
+        assert_eq!(result.approval, Some(Approval::Trusted));
+        let pushed = remote.git(&["rev-parse", "main"]).unwrap();
+        assert_eq!(pushed.trim(), result.pushed);
+
+        // Replacing commits on the remote still needs the user.
+        repo.git(&["commit", "--amend", "-m", "Rewritten"]).unwrap();
+        let answer = cx.update(|cx| answer_call(agent("codex"), push(true), cx));
+        wait_for_dialog(window, cx).await;
+        click(window, "cli-decline", cx);
+        assert_eq!(error_code(&answer.await), ErrorCode::Declined);
+        assert_eq!(remote.git(&["rev-parse", "main"]).unwrap(), pushed);
+
+        // So does a repository set up for someone else's email.
+        repo.git(&["config", "user.email", "someone@else.example"])
+            .unwrap();
+        repo.write("a.txt", "three\n").unwrap();
+        repo.git(&["add", "a.txt"]).unwrap();
+        let answer = cx.update(|cx| answer_call(agent("codex"), commit_call(&repo, "Who"), cx));
+        wait_for_dialog(window, cx).await;
+        click(window, "cli-decline", cx);
+        assert_eq!(error_code(&answer.await), ErrorCode::Declined);
+
+        // And a repository nothing ties to one of several profiles.
+        cx.update(|cx| {
+            AppServices::update_profiles(cx, |profiles, _| {
+                profiles.profiles.push(ryft_config::Profile {
+                    id: "work".into(),
+                    name: "Work".into(),
+                    author_name: "Ada Work".into(),
+                    author_email: "ada@work.example".into(),
+                    ..ryft_config::Profile::default()
+                })
+            })
+        });
+        let other = TestRepo::new().unwrap();
+        other.write("b.txt", "b\n").unwrap();
+        other.git(&["add", "b.txt"]).unwrap();
+        let active = cx.update(|cx| AppServices::global(cx).active_profile().name.clone());
+        let commit_as = |profile: Option<&str>| Call::Commit {
+            repo: other.workdir().to_path_buf(),
+            message: "b".into(),
+            profile: profile.map(str::to_string),
+        };
+        // The first request adds it to the active profile's tabs, and an
+        // agent can name any profile; neither makes the next one certain.
+        for profile in [None, None, Some("Work"), Some(active.as_str())] {
+            let answer = cx.update(|cx| answer_call(agent("codex"), commit_as(profile), cx));
+            wait_for_dialog(window, cx).await;
+            click(window, "cli-decline", cx);
+            assert_eq!(error_code(&answer.await), ErrorCode::Declined);
+        }
+        assert!(other.git(&["rev-parse", "--verify", "HEAD"]).is_err());
+
+        // Once the repository points at a profile, only another one asks.
+        other
+            .git(&["config", "user.email", "ada@work.example"])
+            .unwrap();
+        let answer = cx.update(|cx| answer_call(agent("codex"), commit_as(Some(&active)), cx));
+        wait_for_dialog(window, cx).await;
+        click(window, "cli-decline", cx);
+        assert_eq!(error_code(&answer.await), ErrorCode::Declined);
+        let answer = cx.update(|cx| answer_call(agent("codex"), commit_as(Some("Work")), cx));
+        let result = committed(answer.await);
+        assert_eq!(result.approval, Approval::Trusted);
+        assert_eq!(result.author, "Ada Work <ada@work.example>");
+    }
+
+    #[gpui_kit::test]
     async fn agents_ask_to_be_allowed_first(cx: &mut TestAppContext) {
         let (_config, repo, window, _workspace) = open_staged(cx).await;
-        cx.update(|cx| AppServices::update_settings(cx, |settings| settings.allow_agents = false));
+        cx.update(|cx| {
+            AppServices::update_settings(cx, |settings| {
+                settings.allow_agents = false;
+                // Left over in the file; allowing agents must not revive it.
+                settings.auto_allow_agents = true;
+            })
+        });
 
         let answer = cx.update(|cx| answer_call(agent("codex"), commit_call(&repo, "Hi"), cx));
         wait_for_dialog(window, cx).await;

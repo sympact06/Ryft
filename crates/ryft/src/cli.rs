@@ -1,7 +1,8 @@
 //! The `ryft` command line. `ryft commit`, `ryft push` and the other
 //! commands ask the running app over loopback TCP, so every change runs with
 //! the profile, signing, credentials and undo of the app. Coding agents use
-//! the same commands; the app asks the user to approve their requests.
+//! the same commands; the app asks the user to approve their requests, unless
+//! the user allowed them without asking.
 //!
 //! The app writes `<config>/cli/endpoint.json` with its address and a token
 //! that changes every launch. Each connection carries one JSON request line
@@ -223,8 +224,8 @@ pub enum Approval {
     Terminal,
     /// Approved in Ryft's dialog.
     Dialog,
-    /// The user allowed this agent to do this in this repository until
-    /// Ryft quits.
+    /// The user allowed it without asking: this agent in this repository
+    /// until Ryft quits, or every agent with the setting.
     Trusted,
 }
 
@@ -500,7 +501,8 @@ Options:
   --agent <name>    The coding agent running the command, such as codex
   --json            Print Ryft's answer as JSON
 
-Changes requested by coding agents wait for your approval in Ryft.
+Changes requested by coding agents wait for your approval in Ryft, unless
+Settings → Command Line allows them without asking.
 Exit status: 0 done, 1 failed, 2 declined, 3 Ryft unavailable, 4 busy,
 5 changed since approval, 6 pass --profile.
 ";
