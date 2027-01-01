@@ -261,11 +261,17 @@ pub fn start_askpass(cx: &mut App) {
 /// else the main window. Dropping the request without a window answers the
 /// prompt with "no answer".
 fn show_prompt(request: PromptRequest, cx: &mut App) {
-    let Some(window) = cx.active_window().or(AppServices::global(cx).main_window) else {
+    let active = cx.active_window();
+    let Some(window) = active.or(AppServices::global(cx).main_window) else {
         return;
     };
     window
         .update(cx, |_, window, cx| {
+            // A command can run while Ryft is hidden or behind other apps.
+            if active.is_none() {
+                window.activate_window();
+                window.request_attention();
+            }
             dialogs::open_prompt(request, window, cx)
         })
         .log_err();
