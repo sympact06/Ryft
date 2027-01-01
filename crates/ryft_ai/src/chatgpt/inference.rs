@@ -436,21 +436,19 @@ fn provider_error(code: Option<&str>, status: Option<u16>, request_id: Option<St
     ]
     .into_iter()
     .find(|(name, _)| Some(*name) == code);
-    let (provider_code, category) = known.map_or_else(
-        || {
-            (
-                None,
-                match status {
-                    Some(401) => Category::Authentication,
-                    Some(403) => Category::Permission,
-                    Some(429) => Category::Limit,
-                    Some(500..=599) => Category::Unavailable,
-                    _ => Category::Rejected,
-                },
-            )
-        },
-        |(name, category)| (Some(name), category),
-    );
+    let (provider_code, category) = match known {
+        Some((name, category)) => (Some(name), category),
+        None => (
+            None,
+            match status {
+                Some(401) => Category::Authentication,
+                Some(403) => Category::Permission,
+                Some(429) => Category::Limit,
+                Some(500..=599) => Category::Unavailable,
+                _ => Category::Rejected,
+            },
+        ),
+    };
     let mut error: AiError = category.into();
     error.status = status;
     error.provider_code = provider_code;

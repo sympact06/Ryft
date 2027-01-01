@@ -46,6 +46,21 @@ impl ProfileReason {
         }
     }
 
+    /// Whether the profile is sure enough to use without asking. `Requested`
+    /// and `Recent` aren't, since an agent's own request causes them: it
+    /// names the profile, and Ryft adds the repository to the active
+    /// profile's tabs to answer it.
+    pub fn is_certain(self) -> bool {
+        matches!(
+            self,
+            ProfileReason::Remembered
+                | ProfileReason::RepositoryEmail
+                | ProfileReason::CloneFolder
+                | ProfileReason::GitHubOwner
+                | ProfileReason::OnlyProfile
+        )
+    }
+
     /// Whether the repository itself points at the profile, rather than
     /// Ryft falling back to the active one.
     pub fn is_signal(self) -> bool {
